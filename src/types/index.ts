@@ -1,0 +1,695 @@
+import { Timestamp } from 'firebase/firestore';
+
+export type BusinessType = 'shop' | 'cyber' | 'supermarket';
+export type UserRole = 'super_admin' | 'owner' | 'manager' | 'attendant';
+export type SubscriptionStatus = 'trial' | 'active' | 'expired' | 'locked';
+export type PaymentSubmissionStatus = 'pending' | 'approved' | 'rejected';
+export type PaymentMethod = 'cash' | 'mpesa' | 'card' | 'credit' | 'split';
+export type PaperSize = '58mm' | '80mm' | 'A4';
+
+export interface StaffPermissions {
+  makeSales: boolean;
+  editPrices: boolean;
+  giveDiscounts: boolean;
+  voidSales: boolean;
+  manageStock: boolean;
+  viewReports: boolean;
+  manageExpenses: boolean;
+  manageCustomersSuppliers: boolean;
+}
+
+export const DEFAULT_OWNER_PERMISSIONS: StaffPermissions = {
+  makeSales: true,
+  editPrices: true,
+  giveDiscounts: true,
+  voidSales: true,
+  manageStock: true,
+  viewReports: true,
+  manageExpenses: true,
+  manageCustomersSuppliers: true,
+};
+
+export const DEFAULT_MANAGER_PERMISSIONS: StaffPermissions = {
+  makeSales: true,
+  editPrices: true,
+  giveDiscounts: true,
+  voidSales: true,
+  manageStock: true,
+  viewReports: true,
+  manageExpenses: true,
+  manageCustomersSuppliers: true,
+};
+
+export const DEFAULT_ATTENDANT_PERMISSIONS: StaffPermissions = {
+  makeSales: true,
+  editPrices: false,
+  giveDiscounts: false,
+  voidSales: false,
+  manageStock: false,
+  viewReports: false,
+  manageExpenses: false,
+  manageCustomersSuppliers: false,
+};
+
+export interface BusinessSettings {
+  vatRate: number;
+  vatEnabled: boolean;
+  currency: 'KES';
+  receiptFooter: string;
+  paperSize: PaperSize;
+  cyberEnabled: boolean;
+  cyberRatePerHour: number;
+  cyberMinCharge: number;
+  cyberRoundingMinutes: number;
+  paymentMethods: string[];
+  units: string[];
+  allowNegativeStock?: boolean;
+  onboardingDismissed?: boolean;
+  onboardingProfileConfirmed?: boolean;
+  onboardingReceiptConfigured?: boolean;
+  onboardingCatalogStarted?: boolean;
+  categories?: string[];
+  loyaltyEnabled?: boolean;
+  loyaltyKesPerPoint?: number;
+  loyaltyPointValueKes?: number;
+  defaultCreditLimit?: number;
+  creditDueDays?: number;
+  expenseCategories?: string[];
+  archivedExpenseCategories?: string[];
+}
+
+export interface Business {
+  id: string;
+  name: string;
+  type: BusinessType;
+  location: string;
+  phone: string;
+  email: string;
+  kraPin: string;
+  logoUrl: string;
+  ownerUid: string;
+  settings: BusinessSettings;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface SubscriptionDoc {
+  businessId: string;
+  status: SubscriptionStatus;
+  trialEndsAt: Timestamp;
+  currentPeriodStart: Timestamp;
+  currentPeriodEnd: Timestamp;
+  manualLocked: boolean;
+  createdAt?: Timestamp | null;
+  updatedAt: Timestamp | null;
+  updatedBy: string;
+}
+
+export interface UserProfile {
+  uid: string;
+  email: string;
+  name: string;
+  phone: string;
+  businessId: string;
+  activeBranchId: string;
+  lastLoginAt: Timestamp | null;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface BusinessMember {
+  uid: string;
+  businessId: string;
+  name: string;
+  email: string;
+  phone: string;
+  role: 'owner' | 'manager' | 'attendant';
+  active: boolean;
+  branchId: string;
+  permissions: StaffPermissions;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface StaffInvite {
+  id: string;
+  businessId: string;
+  businessName: string;
+  email: string;
+  name: string;
+  phone: string;
+  role: 'manager' | 'attendant';
+  branchId: string;
+  permissions: StaffPermissions;
+  status: 'pending' | 'accepted';
+  acceptedByUid: string;
+  acceptedAt: string;
+  createdBy: string;
+  createdAt: Timestamp | null;
+}
+
+export interface Branch {
+  id: string;
+  businessId: string;
+  name: string;
+  location: string;
+  phone: string;
+  isMain: boolean;
+  active: boolean;
+  receiptSeq?: number;
+  branchCode?: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface Product {
+  id: string;
+  businessId: string;
+  branchId: string;
+  name: string;
+  sku: string;
+  barcode: string;
+  category: string;
+  buyingPrice: number;
+  sellingPrice: number;
+  stockQty: number;
+  reorderLevel: number;
+  unit: string;
+  supplierId: string;
+  imageUrl: string;
+  expiryDate: string;
+  active: boolean;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface StockMovement {
+  id: string;
+  businessId: string;
+  branchId: string;
+  productId: string;
+  productName: string;
+  type: 'in' | 'out' | 'adjustment' | 'sale' | 'void' | 'stocktake';
+  qtyChange: number;
+  previousQty: number;
+  newQty: number;
+  reason: string;
+  referenceId: string;
+  userId: string;
+  userName: string;
+  createdAt: Timestamp | null;
+}
+
+export interface SaleLineItem {
+  productId: string;
+  name: string;
+  qty: number;
+  unitPrice: number;
+  buyingPrice: number;
+  discount: number;
+  total: number;
+  unit?: string;
+  isCyber?: boolean;
+}
+
+export interface SaleItemDoc {
+  id: string;
+  businessId: string;
+  branchId: string;
+  saleId: string;
+  receiptNumber: string;
+  productId: string;
+  name: string;
+  qty: number;
+  unitPrice: number;
+  buyingPrice: number;
+  discount: number;
+  total: number;
+  unit: string;
+  isCyber: boolean;
+  cashierUid: string;
+  createdAt: Timestamp | null;
+}
+
+export interface CashierShift {
+  id: string;
+  businessId: string;
+  branchId: string;
+  cashierUid: string;
+  cashierName: string;
+  openingFloat: number;
+  closingCashCount: number;
+  expectedCash: number;
+  cashSalesTotal: number;
+  mpesaSalesTotal: number;
+  cardSalesTotal: number;
+  salesCount: number;
+  variance: number;
+  status: 'open' | 'closed';
+  notes: string;
+  openedAt: string;
+  closedAt: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface PaymentSplit {
+  cash: number;
+  mpesa: number;
+  card: number;
+  credit: number;
+}
+
+export interface Sale {
+  id: string;
+  businessId: string;
+  branchId: string;
+  receiptNumber: string;
+  items: SaleLineItem[];
+  subtotal: number;
+  discountTotal: number;
+  vatAmount: number;
+  totalAmount: number;
+  profitTotal: number;
+  paymentMethod: PaymentMethod;
+  paymentSplit: PaymentSplit;
+  mpesaRef: string;
+  amountPaid: number;
+  changeGiven: number;
+  customerId: string;
+  customerName: string;
+  cashierUid: string;
+  cashierName: string;
+  status: 'completed' | 'held' | 'voided' | 'refunded';
+  voidReason: string;
+  voidedBy: string;
+  clientTimestamp: string;
+  loyaltyPointsEarned?: number;
+  loyaltyPointsRedeemed?: number;
+  loyaltyDiscount?: number;
+  creditDueDate?: string;
+  creditOverrideReason?: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface Customer {
+  id: string;
+  businessId: string;
+  branchId: string;
+  name: string;
+  phone: string;
+  email: string;
+  address?: string;
+  notes: string;
+  creditLimit?: number;
+  loyaltyPoints?: number;
+  totalSpent: number;
+  creditBalance: number;
+  creditDueDate?: string;
+  lastCreditSaleAt?: string;
+  active?: boolean;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface DebtPayment {
+  id: string;
+  businessId: string;
+  branchId: string;
+  customerId: string;
+  customerName: string;
+  amount: number;
+  method: 'cash' | 'mpesa' | 'card';
+  mpesaRef: string;
+  notes: string;
+  recordedBy: string;
+  recordedByName?: string;
+  receiptNumber?: string;
+  createdAt: Timestamp | null;
+}
+
+export interface Supplier {
+  id: string;
+  businessId: string;
+  name: string;
+  contactPerson?: string;
+  phone: string;
+  email: string;
+  location: string;
+  productsSupplied?: string;
+  paymentTerms?: string;
+  notes: string;
+  balanceOwed: number;
+  active?: boolean;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface PurchaseItem {
+  productId: string;
+  productName: string;
+  qty: number;
+  receivedQty?: number;
+  unitCost: number;
+  total: number;
+}
+
+export type PurchaseStatus =
+  | 'draft'
+  | 'sent'
+  | 'partially_received'
+  | 'received'
+  | 'cancelled'
+  | 'ordered'
+  | 'partial'
+  | 'paid';
+
+export interface Purchase {
+  id: string;
+  businessId: string;
+  branchId: string;
+  supplierId: string;
+  supplierName: string;
+  poNumber: string;
+  items: PurchaseItem[];
+  totalAmount: number;
+  amountPaid: number;
+  status: PurchaseStatus;
+  notes: string;
+  expectedDate?: string;
+  receivedDate: string;
+  updateBuyingPrices?: boolean;
+  receivedBy?: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface SupplierPayment {
+  id: string;
+  businessId: string;
+  supplierId: string;
+  supplierName: string;
+  amount: number;
+  method: 'cash' | 'mpesa' | 'bank';
+  reference: string;
+  notes: string;
+  voucherNumber: string;
+  recordedBy: string;
+  recordedByName: string;
+  createdAt: Timestamp | null;
+}
+
+export interface Expense {
+  id: string;
+  businessId: string;
+  branchId: string;
+  category: string;
+  amount: number;
+  date: string;
+  paymentMethod?: 'cash' | 'mpesa' | 'bank' | 'card';
+  payee?: string;
+  supplierId?: string;
+  recurringId?: string;
+  notes: string;
+  receiptUrl: string;
+  recordedBy: string;
+  recordedByName: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface RecurringExpense {
+  id: string;
+  businessId: string;
+  branchId: string;
+  category: string;
+  amount: number;
+  paymentMethod: 'cash' | 'mpesa' | 'bank' | 'card';
+  payee: string;
+  notes: string;
+  frequency: 'weekly' | 'monthly';
+  nextDueDate: string;
+  active: boolean;
+  lastPostedDate: string;
+  createdBy: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface AttendanceRecord {
+  id: string;
+  businessId: string;
+  branchId: string;
+  uid: string;
+  staffName: string;
+  date: string;
+  clockIn: string;
+  clockOut: string;
+  notes: string;
+  editedBy?: string;
+  editedByName?: string;
+  editReason?: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface StaffHRProfile {
+  uid: string;
+  businessId: string;
+  branchId: string;
+  idNumber: string;
+  payType: 'monthly' | 'daily';
+  payRate: number;
+  startDate: string;
+  notes: string;
+  updatedBy: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface ScheduleRow {
+  uid: string;
+  staffName: string;
+  mon: string;
+  tue: string;
+  wed: string;
+  thu: string;
+  fri: string;
+  sat: string;
+  sun: string;
+}
+
+export interface BranchSchedule {
+  id: string;
+  businessId: string;
+  branchId: string;
+  shifts: ScheduleRow[];
+  updatedBy: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface PayrollNote {
+  id: string;
+  businessId: string;
+  uid: string;
+  staffName: string;
+  month: string;
+  type: 'advance' | 'deduction' | 'bonus' | 'salary_paid';
+  amount: number;
+  notes: string;
+  expenseId?: string;
+  recordedBy: string;
+  recordedByName: string;
+  createdAt: Timestamp | null;
+}
+
+export const DEFAULT_EXPENSE_CATEGORIES = [
+  'Rent',
+  'Electricity',
+  'Water',
+  'Internet/Data',
+  'Salaries',
+  'Transport',
+  'Stock purchases',
+  'Maintenance',
+  'License/KRA',
+  'Airtime',
+  'Security',
+  'Marketing',
+  'Other',
+];
+
+export interface CyberStation {
+  id: string;
+  businessId: string;
+  branchId: string;
+  name: string;
+  status: 'free' | 'in_use' | 'reserved' | 'offline';
+  ratePerHour: number;
+  minCharge: number;
+  currentSessionId: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface CyberSessionServiceItem {
+  serviceId: string;
+  name: string;
+  qty: number;
+  unitPrice: number;
+  total: number;
+}
+
+export interface CyberSession {
+  id: string;
+  businessId: string;
+  branchId: string;
+  stationId: string;
+  stationName: string;
+  customerId: string;
+  customerName: string;
+  mode: 'postpaid' | 'prepaid';
+  packageName: string;
+  prepaidMinutes: number;
+  prepaidAmount: number;
+  startedAt: string;
+  endedAt: string;
+  durationMinutes: number;
+  ratePerHour: number;
+  minCharge: number;
+  timeCost: number;
+  services: CyberSessionServiceItem[];
+  servicesTotal: number;
+  totalCost: number;
+  status: 'active' | 'completed' | 'paid';
+  saleId: string;
+  attendantUid: string;
+  attendantName: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface CyberService {
+  id: string;
+  businessId: string;
+  name: string;
+  category: string;
+  price: number;
+  unit: string;
+  active: boolean;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface AuditLog {
+  id: string;
+  businessId: string;
+  actorUid: string;
+  actorName: string;
+  action: string;
+  targetType: string;
+  targetId: string;
+  details: string;
+  createdAt: Timestamp | null;
+}
+
+export interface SubscriptionPayment {
+  id: string;
+  businessId: string;
+  businessName: string;
+  ownerEmail: string;
+  ownerPhone: string;
+  amount: number;
+  mpesaTransactionCode: string;
+  phoneUsed: string;
+  submittedAt: Timestamp | null;
+  submittedBy: string;
+  status: PaymentSubmissionStatus;
+  approvedBy: string;
+  approvedAt: string;
+  notes: string;
+}
+
+export interface AdminUser {
+  uid: string;
+  email: string;
+  name: string;
+  createdAt: Timestamp | null;
+}
+
+export const SUPER_ADMIN_BOOT_EMAIL = 'customertym@gmail.com';
+export const MPESA_PAY_NUMBER = '0769060973';
+export const MONTHLY_PRICE_KES = 1000;
+
+export function formatKES(amount: number): string {
+  const safe = Number.isFinite(amount) ? amount : 0;
+  return `KES ${safe.toLocaleString('en-KE', {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
+export function generateId(prefix = 'id'): string {
+  const rand = typeof crypto !== 'undefined' && crypto.randomUUID
+    ? crypto.randomUUID().replace(/-/g, '').slice(0, 14)
+    : Math.random().toString(36).slice(2, 12) + Date.now().toString(36);
+  return `${prefix}_${rand}`;
+}
+
+export function normalizeEmail(email: string): string {
+  return email.trim().toLowerCase();
+}
+
+export function emailToInviteId(email: string): string {
+  return email.trim().toLowerCase();
+}
+
+export function defaultSettingsForType(type: BusinessType): BusinessSettings {
+  return {
+    vatRate: 16,
+    vatEnabled: false,
+    currency: 'KES',
+    receiptFooter: 'Thank you for shopping with us! Goods once sold are not returnable without receipt.',
+    paperSize: '80mm',
+    cyberEnabled: type === 'cyber',
+    cyberRatePerHour: 60,
+    cyberMinCharge: 20,
+    cyberRoundingMinutes: 5,
+    paymentMethods: ['cash', 'mpesa', 'card', 'credit'],
+    units: ['pcs', 'kg', 'g', 'litre', 'ml', 'pack', 'box', 'page', 'min'],
+    allowNegativeStock: false,
+    onboardingDismissed: false,
+    onboardingProfileConfirmed: false,
+    onboardingReceiptConfigured: false,
+    onboardingCatalogStarted: false,
+    loyaltyEnabled: false,
+    loyaltyKesPerPoint: 100,
+    loyaltyPointValueKes: 1,
+    defaultCreditLimit: 0,
+    creditDueDays: 30,
+    expenseCategories: [
+      'Rent',
+      'Electricity',
+      'Water',
+      'Internet/Data',
+      'Salaries',
+      'Transport',
+      'Stock purchases',
+      'Maintenance',
+      'License/KRA',
+      'Airtime',
+      'Security',
+      'Marketing',
+      'Other',
+    ],
+    archivedExpenseCategories: [],
+    categories:
+      type === 'supermarket'
+        ? ['Groceries', 'Fresh Produce', 'Dairy & Bakery', 'Beverages', 'Household', 'Personal Care']
+        : type === 'cyber'
+        ? ['Stationery', 'Accessories', 'Airtime & Bundles']
+        : ['General', 'Groceries', 'Beverages', 'Toiletries', 'Stationery'],
+  };
+}

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="112" fill="#1E3A8A"/>
+  <path d="M128 336C128 242 204 166 298 166C358 166 406 202 422 254" stroke="#16A34A" stroke-width="36" stroke-linecap="round"/>
+  <path d="M388 188L434 260L356 266" stroke="#16A34A" stroke-width="32" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="256" y="318" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-weight="800" font-size="148" fill="#FFFFFF" letter-spacing="-4">360</text>
+  <text x="256" y="138" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-weight="800" font-size="52" fill="#FBBF24" letter-spacing="4">JEFF</text>
+</svg>

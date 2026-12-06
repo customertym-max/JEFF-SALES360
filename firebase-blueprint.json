@@ -1,0 +1,773 @@
+{
+  "entities": {
+    "Admin": {
+      "title": "Admin",
+      "description": "Platform super administrator record.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 200 },
+        "name": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "name", "createdAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "User account profile mapping to a business.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 200 },
+        "name": { "type": "string", "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "activeBranchId": { "type": "string", "maxLength": 128 },
+        "lastLoginAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "name", "phone", "businessId", "activeBranchId", "createdAt", "updatedAt"]
+    },
+    "StaffInvite": {
+      "title": "StaffInvite",
+      "description": "Email-keyed invitation under a business allowing invited staff to claim their role.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 200 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "businessName": { "type": "string", "maxLength": 150 },
+        "email": { "type": "string", "maxLength": 200 },
+        "name": { "type": "string", "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "role": { "type": "string", "enum": ["manager", "attendant"] },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "permissions": { "type": "object" },
+        "status": { "type": "string", "enum": ["pending", "accepted"] },
+        "acceptedByUid": { "type": "string", "maxLength": 128 },
+        "acceptedAt": { "type": "string", "maxLength": 40 },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "businessName", "email", "name", "phone", "role", "branchId", "permissions", "status", "acceptedByUid", "acceptedAt", "createdBy", "createdAt"]
+    },
+    "PhoneIndex": {
+      "title": "PhoneIndex",
+      "description": "Create-only normalized Kenyan phone registry preventing duplicate free trials.",
+      "type": "object",
+      "properties": {
+        "phone": { "type": "string", "pattern": "^\\+254[17][0-9]{8}$", "maxLength": 13, "minLength": 13 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["phone", "businessId", "uid", "createdAt"]
+    },
+    "InviteLookup": {
+      "title": "InviteLookup",
+      "description": "Direct O(1) lowercase email pointer to the inviting business.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "maxLength": 200 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "businessName": { "type": "string", "maxLength": 150 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "businessId", "businessName", "createdAt"]
+    },
+    "Business": {
+      "title": "Business",
+      "description": "Tenant business profile and configuration.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 150 },
+        "type": { "type": "string", "enum": ["shop", "cyber", "supermarket"] },
+        "location": { "type": "string", "maxLength": 200 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "email": { "type": "string", "maxLength": 200 },
+        "kraPin": { "type": "string", "maxLength": 30 },
+        "logoUrl": { "type": "string", "maxLength": 150000 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "settings": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "type", "location", "phone", "email", "kraPin", "logoUrl", "ownerUid", "settings", "createdAt", "updatedAt"]
+    },
+    "Subscription": {
+      "title": "Subscription",
+      "description": "Authoritative subscription status and period timestamps writable only by super admin after trial creation.",
+      "type": "object",
+      "properties": {
+        "businessId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["trial", "active", "expired", "locked"] },
+        "trialEndsAt": { "type": "string", "format": "date-time" },
+        "currentPeriodStart": { "type": "string", "format": "date-time" },
+        "currentPeriodEnd": { "type": "string", "format": "date-time" },
+        "manualLocked": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["businessId", "status", "trialEndsAt", "currentPeriodStart", "currentPeriodEnd", "manualLocked", "createdAt", "updatedAt", "updatedBy"]
+    },
+    "Member": {
+      "title": "Member",
+      "description": "Business staff member with RBAC role and granular permissions.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "maxLength": 200 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "role": { "type": "string", "enum": ["owner", "manager", "attendant"] },
+        "active": { "type": "boolean" },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "permissions": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "businessId", "name", "email", "phone", "role", "active", "branchId", "permissions", "createdAt", "updatedAt"]
+    },
+    "Branch": {
+      "title": "Branch",
+      "description": "Physical branch or outlet of a business.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 120 },
+        "location": { "type": "string", "maxLength": 200 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "isMain": { "type": "boolean" },
+        "active": { "type": "boolean" },
+        "receiptSeq": { "type": "number" },
+        "branchCode": { "type": "string", "maxLength": 12 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "name", "location", "phone", "isMain", "active", "createdAt", "updatedAt"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Inventory item sold at POS.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 150 },
+        "sku": { "type": "string", "maxLength": 64 },
+        "barcode": { "type": "string", "maxLength": 64 },
+        "category": { "type": "string", "maxLength": 80 },
+        "buyingPrice": { "type": "number" },
+        "sellingPrice": { "type": "number" },
+        "stockQty": { "type": "number" },
+        "reorderLevel": { "type": "number" },
+        "unit": { "type": "string", "maxLength": 30 },
+        "supplierId": { "type": "string", "maxLength": 128 },
+        "imageUrl": { "type": "string", "maxLength": 100000 },
+        "expiryDate": { "type": "string", "maxLength": 30 },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "branchId", "name", "sku", "barcode", "category", "buyingPrice", "sellingPrice", "stockQty", "reorderLevel", "unit", "supplierId", "imageUrl", "expiryDate", "active", "createdAt", "updatedAt"]
+    },
+    "StockMovement": {
+      "title": "StockMovement",
+      "description": "Audit ledger for stock quantity changes.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "productId": { "type": "string", "maxLength": 128 },
+        "productName": { "type": "string", "maxLength": 150 },
+        "type": { "type": "string", "enum": ["in", "out", "adjustment", "sale", "void", "stocktake"] },
+        "qtyChange": { "type": "number" },
+        "previousQty": { "type": "number" },
+        "newQty": { "type": "number" },
+        "reason": { "type": "string", "maxLength": 240 },
+        "referenceId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "userName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "branchId", "productId", "productName", "type", "qtyChange", "previousQty", "newQty", "reason", "referenceId", "userId", "userName", "createdAt"]
+    },
+    "Sale": {
+      "title": "Sale",
+      "description": "Completed, held, or voided POS transaction.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "receiptNumber": { "type": "string", "maxLength": 64 },
+        "items": { "type": "array" },
+        "subtotal": { "type": "number" },
+        "discountTotal": { "type": "number" },
+        "vatAmount": { "type": "number" },
+        "totalAmount": { "type": "number" },
+        "profitTotal": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["cash", "mpesa", "card", "credit", "split"] },
+        "paymentSplit": { "type": "object" },
+        "mpesaRef": { "type": "string", "maxLength": 40 },
+        "amountPaid": { "type": "number" },
+        "changeGiven": { "type": "number" },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "cashierUid": { "type": "string", "maxLength": 128 },
+        "cashierName": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "enum": ["completed", "held", "voided", "refunded"] },
+        "voidReason": { "type": "string", "maxLength": 240 },
+        "voidedBy": { "type": "string", "maxLength": 128 },
+        "clientTimestamp": { "type": "string", "maxLength": 40 },
+        "loyaltyPointsEarned": { "type": "number" },
+        "loyaltyPointsRedeemed": { "type": "number" },
+        "loyaltyDiscount": { "type": "number" },
+        "creditDueDate": { "type": "string", "maxLength": 30 },
+        "creditOverrideReason": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "branchId", "receiptNumber", "items", "subtotal", "discountTotal", "vatAmount", "totalAmount", "profitTotal", "paymentMethod", "paymentSplit", "mpesaRef", "amountPaid", "changeGiven", "customerId", "customerName", "cashierUid", "cashierName", "status", "voidReason", "voidedBy", "clientTimestamp", "createdAt", "updatedAt"]
+    },
+    "SaleItem": {
+      "title": "SaleItem",
+      "description": "Normalized individual line item sold as part of a POS or Quick Bill transaction.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "saleId": { "type": "string", "maxLength": 128 },
+        "receiptNumber": { "type": "string", "maxLength": 64 },
+        "productId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 150 },
+        "qty": { "type": "number" },
+        "unitPrice": { "type": "number" },
+        "buyingPrice": { "type": "number" },
+        "discount": { "type": "number" },
+        "total": { "type": "number" },
+        "unit": { "type": "string", "maxLength": 30 },
+        "isCyber": { "type": "boolean" },
+        "cashierUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "branchId", "saleId", "receiptNumber", "productId", "name", "qty", "unitPrice", "buyingPrice", "discount", "total", "unit", "isCyber", "cashierUid", "createdAt"]
+    },
+    "CashierShift": {
+      "title": "CashierShift",
+      "description": "Supermarket cashier drawer shift with opening float, closing cash count, and variance.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "cashierUid": { "type": "string", "maxLength": 128 },
+        "cashierName": { "type": "string", "maxLength": 120 },
+        "openingFloat": { "type": "number" },
+        "closingCashCount": { "type": "number" },
+        "expectedCash": { "type": "number" },
+        "cashSalesTotal": { "type": "number" },
+        "mpesaSalesTotal": { "type": "number" },
+        "cardSalesTotal": { "type": "number" },
+        "salesCount": { "type": "number" },
+        "variance": { "type": "number" },
+        "status": { "type": "string", "enum": ["open", "closed"] },
+        "notes": { "type": "string", "maxLength": 240 },
+        "openedAt": { "type": "string", "maxLength": 40 },
+        "closedAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "branchId", "cashierUid", "cashierName", "openingFloat", "closingCashCount", "expectedCash", "cashSalesTotal", "mpesaSalesTotal", "cardSalesTotal", "salesCount", "variance", "status", "notes", "openedAt", "closedAt", "createdAt", "updatedAt"]
+    },
+    "Customer": {
+      "title": "Customer",
+      "description": "Shop or cyber customer with optional credit balance.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "email": { "type": "string", "maxLength": 200 },
+        "address": { "type": "string", "maxLength": 200 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "creditLimit": { "type": "number" },
+        "loyaltyPoints": { "type": "number" },
+        "totalSpent": { "type": "number" },
+        "creditBalance": { "type": "number" },
+        "creditDueDate": { "type": "string", "maxLength": 30 },
+        "lastCreditSaleAt": { "type": "string", "maxLength": 30 },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "branchId", "name", "phone", "email", "notes", "totalSpent", "creditBalance", "createdAt", "updatedAt"]
+    },
+    "DebtPayment": {
+      "title": "DebtPayment",
+      "description": "Customer credit repayment record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "amount": { "type": "number" },
+        "method": { "type": "string", "enum": ["cash", "mpesa", "card"] },
+        "mpesaRef": { "type": "string", "maxLength": 40 },
+        "notes": { "type": "string", "maxLength": 240 },
+        "recordedBy": { "type": "string", "maxLength": 128 },
+        "recordedByName": { "type": "string", "maxLength": 120 },
+        "receiptNumber": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "branchId", "customerId", "customerName", "amount", "method", "mpesaRef", "notes", "recordedBy", "createdAt"]
+    },
+    "Supplier": {
+      "title": "Supplier",
+      "description": "Wholesale supplier and payable balance.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 150 },
+        "contactPerson": { "type": "string", "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "email": { "type": "string", "maxLength": 200 },
+        "location": { "type": "string", "maxLength": 200 },
+        "productsSupplied": { "type": "string", "maxLength": 240 },
+        "paymentTerms": { "type": "string", "maxLength": 120 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "balanceOwed": { "type": "number" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "name", "phone", "email", "location", "notes", "balanceOwed", "createdAt", "updatedAt"]
+    },
+    "Purchase": {
+      "title": "Purchase",
+      "description": "Purchase order and goods received record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "supplierId": { "type": "string", "maxLength": 128 },
+        "supplierName": { "type": "string", "maxLength": 150 },
+        "poNumber": { "type": "string", "maxLength": 64 },
+        "items": { "type": "array" },
+        "totalAmount": { "type": "number" },
+        "amountPaid": { "type": "number" },
+        "status": { "type": "string", "enum": ["draft", "sent", "partially_received", "received", "cancelled", "ordered", "partial", "paid"] },
+        "notes": { "type": "string", "maxLength": 300 },
+        "expectedDate": { "type": "string", "maxLength": 30 },
+        "receivedDate": { "type": "string", "maxLength": 40 },
+        "updateBuyingPrices": { "type": "boolean" },
+        "receivedBy": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "branchId", "supplierId", "supplierName", "poNumber", "items", "totalAmount", "amountPaid", "status", "notes", "receivedDate", "createdAt", "updatedAt"]
+    },
+    "SupplierPayment": {
+      "title": "SupplierPayment",
+      "description": "Payment made to a supplier against payables.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "supplierId": { "type": "string", "maxLength": 128 },
+        "supplierName": { "type": "string", "maxLength": 150 },
+        "amount": { "type": "number" },
+        "method": { "type": "string", "enum": ["cash", "mpesa", "bank"] },
+        "reference": { "type": "string", "maxLength": 60 },
+        "notes": { "type": "string", "maxLength": 240 },
+        "voucherNumber": { "type": "string", "maxLength": 40 },
+        "recordedBy": { "type": "string", "maxLength": 128 },
+        "recordedByName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "supplierId", "supplierName", "amount", "method", "reference", "notes", "voucherNumber", "recordedBy", "recordedByName", "createdAt"]
+    },
+    "Expense": {
+      "title": "Expense",
+      "description": "Operational expense per branch.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "category": { "type": "string", "maxLength": 80 },
+        "amount": { "type": "number" },
+        "date": { "type": "string", "maxLength": 30 },
+        "paymentMethod": { "type": "string", "enum": ["cash", "mpesa", "bank", "card"] },
+        "payee": { "type": "string", "maxLength": 150 },
+        "supplierId": { "type": "string", "maxLength": 128 },
+        "recurringId": { "type": "string", "maxLength": 128 },
+        "notes": { "type": "string", "maxLength": 400 },
+        "receiptUrl": { "type": "string", "maxLength": 100000 },
+        "recordedBy": { "type": "string", "maxLength": 128 },
+        "recordedByName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "branchId", "category", "amount", "date", "notes", "receiptUrl", "recordedBy", "recordedByName", "createdAt", "updatedAt"]
+    },
+    "RecurringExpense": {
+      "title": "RecurringExpense",
+      "description": "Scheduled recurring operational expense template.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "category": { "type": "string", "maxLength": 80 },
+        "amount": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["cash", "mpesa", "bank", "card"] },
+        "payee": { "type": "string", "maxLength": 150 },
+        "notes": { "type": "string", "maxLength": 400 },
+        "frequency": { "type": "string", "enum": ["weekly", "monthly"] },
+        "nextDueDate": { "type": "string", "maxLength": 20 },
+        "active": { "type": "boolean" },
+        "lastPostedDate": { "type": "string", "maxLength": 20 },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "branchId", "category", "amount", "paymentMethod", "payee", "notes", "frequency", "nextDueDate", "active", "lastPostedDate", "createdBy", "createdAt", "updatedAt"]
+    },
+    "Attendance": {
+      "title": "Attendance",
+      "description": "Staff shift clock-in and clock-out record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "staffName": { "type": "string", "maxLength": 120 },
+        "date": { "type": "string", "maxLength": 20 },
+        "clockIn": { "type": "string", "maxLength": 40 },
+        "clockOut": { "type": "string", "maxLength": 40 },
+        "notes": { "type": "string", "maxLength": 240 },
+        "editedBy": { "type": "string", "maxLength": 128 },
+        "editedByName": { "type": "string", "maxLength": 120 },
+        "editReason": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "branchId", "uid", "staffName", "date", "clockIn", "clockOut", "notes", "createdAt", "updatedAt"]
+    },
+    "StaffHRProfile": {
+      "title": "StaffHRProfile",
+      "description": "Manager/Owner-only staff HR profile containing ID number and pay rate.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "idNumber": { "type": "string", "maxLength": 40 },
+        "payType": { "type": "string", "enum": ["monthly", "daily"] },
+        "payRate": { "type": "number" },
+        "startDate": { "type": "string", "maxLength": 20 },
+        "notes": { "type": "string", "maxLength": 300 },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "businessId", "branchId", "idNumber", "payType", "payRate", "startDate", "notes", "updatedBy", "createdAt", "updatedAt"]
+    },
+    "BranchSchedule": {
+      "title": "BranchSchedule",
+      "description": "Weekly staff shift roster per branch.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "shifts": { "type": "array" },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "branchId", "shifts", "updatedBy", "createdAt", "updatedAt"]
+    },
+    "PayrollNote": {
+      "title": "PayrollNote",
+      "description": "Manager/Owner-only staff advances, deductions, bonuses, and salary paid records.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "staffName": { "type": "string", "maxLength": 120 },
+        "month": { "type": "string", "maxLength": 10 },
+        "type": { "type": "string", "enum": ["advance", "deduction", "bonus", "salary_paid"] },
+        "amount": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 240 },
+        "expenseId": { "type": "string", "maxLength": 128 },
+        "recordedBy": { "type": "string", "maxLength": 128 },
+        "recordedByName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "uid", "staffName", "month", "type", "amount", "notes", "recordedBy", "recordedByName", "createdAt"]
+    },
+    "CyberStation": {
+      "title": "CyberStation",
+      "description": "Cyber cafe workstation PC.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 60 },
+        "status": { "type": "string", "enum": ["free", "in_use", "reserved", "offline"] },
+        "ratePerHour": { "type": "number" },
+        "minCharge": { "type": "number" },
+        "currentSessionId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "branchId", "name", "status", "ratePerHour", "minCharge", "currentSessionId", "createdAt", "updatedAt"]
+    },
+    "CyberSession": {
+      "title": "CyberSession",
+      "description": "Timed cyber cafe session and bundled digital services.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "stationId": { "type": "string", "maxLength": 128 },
+        "stationName": { "type": "string", "maxLength": 60 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "mode": { "type": "string", "enum": ["postpaid", "prepaid"] },
+        "packageName": { "type": "string", "maxLength": 80 },
+        "prepaidMinutes": { "type": "number" },
+        "prepaidAmount": { "type": "number" },
+        "startedAt": { "type": "string", "maxLength": 40 },
+        "endedAt": { "type": "string", "maxLength": 40 },
+        "durationMinutes": { "type": "number" },
+        "ratePerHour": { "type": "number" },
+        "minCharge": { "type": "number" },
+        "timeCost": { "type": "number" },
+        "services": { "type": "array" },
+        "servicesTotal": { "type": "number" },
+        "totalCost": { "type": "number" },
+        "status": { "type": "string", "enum": ["active", "completed", "paid"] },
+        "saleId": { "type": "string", "maxLength": 128 },
+        "attendantUid": { "type": "string", "maxLength": 128 },
+        "attendantName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "branchId", "stationId", "stationName", "customerId", "customerName", "mode", "packageName", "prepaidMinutes", "prepaidAmount", "startedAt", "endedAt", "durationMinutes", "ratePerHour", "minCharge", "timeCost", "services", "servicesTotal", "totalCost", "status", "saleId", "attendantUid", "attendantName", "createdAt", "updatedAt"]
+    },
+    "CyberService": {
+      "title": "CyberService",
+      "description": "Catalog of cyber cafe services (printing, scanning, eCitizen, lamination).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 120 },
+        "category": { "type": "string", "maxLength": 80 },
+        "price": { "type": "number" },
+        "unit": { "type": "string", "maxLength": 30 },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "name", "category", "price", "unit", "active", "createdAt", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable audit trail for sensitive business and admin actions.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "actorName": { "type": "string", "maxLength": 120 },
+        "action": { "type": "string", "maxLength": 80 },
+        "targetType": { "type": "string", "maxLength": 60 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "details": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "actorUid", "actorName", "action", "targetType", "targetId", "details", "createdAt"]
+    },
+    "SubscriptionPayment": {
+      "title": "SubscriptionPayment",
+      "description": "Manual M-Pesa subscription payment submission.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "businessName": { "type": "string", "maxLength": 150 },
+        "ownerEmail": { "type": "string", "maxLength": 200 },
+        "ownerPhone": { "type": "string", "maxLength": 30 },
+        "amount": { "type": "number" },
+        "mpesaTransactionCode": { "type": "string", "pattern": "^[A-Z0-9]{10}$", "maxLength": 10, "minLength": 10 },
+        "phoneUsed": { "type": "string", "maxLength": 30 },
+        "submittedAt": { "type": "string", "format": "date-time" },
+        "submittedBy": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "approvedBy": { "type": "string", "maxLength": 128 },
+        "approvedAt": { "type": "string", "maxLength": 40 },
+        "notes": { "type": "string", "maxLength": 300 }
+      },
+      "required": ["id", "businessId", "businessName", "ownerEmail", "ownerPhone", "amount", "mpesaTransactionCode", "phoneUsed", "submittedAt", "submittedBy", "status", "approvedBy", "approvedAt", "notes"]
+    },
+    "PaymentCode": {
+      "title": "PaymentCode",
+      "description": "Uniqueness lock document preventing M-Pesa code reuse.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "pattern": "^[A-Z0-9]{10}$", "maxLength": 10, "minLength": 10 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "paymentId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "businessId", "paymentId", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/Admin" },
+      "description": "Super admin accounts."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Authenticated user profile linking to business."
+    },
+    "/phoneIndex/{normalizedPhone}": {
+      "schema": { "$ref": "#/entities/PhoneIndex" },
+      "description": "Create-only normalized Kenyan phone registry preventing duplicate trials."
+    },
+    "/inviteLookup/{inviteEmail}": {
+      "schema": { "$ref": "#/entities/InviteLookup" },
+      "description": "Direct email pointer for pending staff invitations."
+    },
+    "/payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/SubscriptionPayment" },
+      "description": "Subscription M-Pesa payment submissions."
+    },
+    "/paymentCodes/{code}": {
+      "schema": { "$ref": "#/entities/PaymentCode" },
+      "description": "Lock collection ensuring M-Pesa codes cannot be reused."
+    },
+    "/businesses/{businessId}": {
+      "schema": { "$ref": "#/entities/Business" },
+      "description": "Tenant business root document."
+    },
+    "/businesses/{businessId}/subscription/{subId}": {
+      "schema": { "$ref": "#/entities/Subscription" },
+      "description": "Singleton subscription document (current)."
+    },
+    "/businesses/{businessId}/invites/{inviteEmail}": {
+      "schema": { "$ref": "#/entities/StaffInvite" },
+      "description": "Per-business email-keyed staff invitations."
+    },
+    "/businesses/{businessId}/members/{memberId}": {
+      "schema": { "$ref": "#/entities/Member" },
+      "description": "Business members and RBAC permissions."
+    },
+    "/businesses/{businessId}/branches/{branchId}": {
+      "schema": { "$ref": "#/entities/Branch" },
+      "description": "Business branches."
+    },
+    "/businesses/{businessId}/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Branch inventory products."
+    },
+    "/businesses/{businessId}/stockMovements/{movementId}": {
+      "schema": { "$ref": "#/entities/StockMovement" },
+      "description": "Stock movement audit trail."
+    },
+    "/businesses/{businessId}/sales/{saleId}": {
+      "schema": { "$ref": "#/entities/Sale" },
+      "description": "POS and cyber combined sales."
+    },
+    "/businesses/{businessId}/saleItems/{itemId}": {
+      "schema": { "$ref": "#/entities/SaleItem" },
+      "description": "Normalized individual sale line items."
+    },
+    "/businesses/{businessId}/cashierShifts/{shiftId}": {
+      "schema": { "$ref": "#/entities/CashierShift" },
+      "description": "Supermarket cashier drawer shifts and variance logs."
+    },
+    "/businesses/{businessId}/customers/{customerId}": {
+      "schema": { "$ref": "#/entities/Customer" },
+      "description": "Customer profiles and credit debt."
+    },
+    "/businesses/{businessId}/debtPayments/{paymentId}": {
+      "schema": { "$ref": "#/entities/DebtPayment" },
+      "description": "Customer credit repayments."
+    },
+    "/businesses/{businessId}/suppliers/{supplierId}": {
+      "schema": { "$ref": "#/entities/Supplier" },
+      "description": "Business suppliers."
+    },
+    "/businesses/{businessId}/purchases/{purchaseId}": {
+      "schema": { "$ref": "#/entities/Purchase" },
+      "description": "Supplier purchase orders and goods received."
+    },
+    "/businesses/{businessId}/supplierPayments/{paymentId}": {
+      "schema": { "$ref": "#/entities/SupplierPayment" },
+      "description": "Supplier payable repayments and payment vouchers."
+    },
+    "/businesses/{businessId}/expenses/{expenseId}": {
+      "schema": { "$ref": "#/entities/Expense" },
+      "description": "Branch expenses."
+    },
+    "/businesses/{businessId}/recurringExpenses/{recurringId}": {
+      "schema": { "$ref": "#/entities/RecurringExpense" },
+      "description": "Recurring expense templates."
+    },
+    "/businesses/{businessId}/attendance/{recordId}": {
+      "schema": { "$ref": "#/entities/Attendance" },
+      "description": "Staff shift clock-in/out logs."
+    },
+    "/businesses/{businessId}/staffHR/{staffUid}": {
+      "schema": { "$ref": "#/entities/StaffHRProfile" },
+      "description": "Confidential staff HR details and pay rates (Manager/Owner only)."
+    },
+    "/businesses/{businessId}/staffSchedules/{branchId}": {
+      "schema": { "$ref": "#/entities/BranchSchedule" },
+      "description": "Weekly branch shift roster."
+    },
+    "/businesses/{businessId}/payrollNotes/{noteId}": {
+      "schema": { "$ref": "#/entities/PayrollNote" },
+      "description": "Confidential staff advances, deductions, bonuses, and salary records (Manager/Owner only)."
+    },
+    "/businesses/{businessId}/cyberStations/{stationId}": {
+      "schema": { "$ref": "#/entities/CyberStation" },
+      "description": "Cyber cafe PCs/workstations."
+    },
+    "/businesses/{businessId}/cyberSessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/CyberSession" },
+      "description": "Active and completed cyber sessions."
+    },
+    "/businesses/{businessId}/services/{serviceId}": {
+      "schema": { "$ref": "#/entities/CyberService" },
+      "description": "Cyber cafe service price list."
+    },
+    "/businesses/{businessId}/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Business security and activity audit logs."
+    }
+  }
+}
