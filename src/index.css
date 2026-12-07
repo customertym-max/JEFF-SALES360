@@ -8,6 +8,11 @@
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
   }
 
+  html {
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+  }
+
   body {
     font-family: var(--font-sans);
   }
@@ -23,6 +28,11 @@
 
   .tabular-nums {
     font-variant-numeric: tabular-nums;
+  }
+
+  .pos-touch-surface {
+    overscroll-behavior-y: contain;
+    touch-action: manipulation;
   }
 }
 

@@ -1,0 +1,54 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Global default-deny
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isActiveMember(businessId) {
+      return isSignedIn() && (
+        (
+          firestore.exists(/databases/ai-studio-30864c6c-9c9a-458e-95a1-67d732579beb/documents/businesses/$(businessId)/members/$(request.auth.uid)) &&
+          firestore.get(/databases/ai-studio-30864c6c-9c9a-458e-95a1-67d732579beb/documents/businesses/$(businessId)/members/$(request.auth.uid)).data.active == true
+        ) || (
+          firestore.exists(/databases/(default)/documents/businesses/$(businessId)/members/$(request.auth.uid)) &&
+          firestore.get(/databases/(default)/documents/businesses/$(businessId)/members/$(request.auth.uid)).data.active == true
+        )
+      );
+    }
+
+    function hasActiveSub(businessId) {
+      return (
+        firestore.exists(/databases/ai-studio-30864c6c-9c9a-458e-95a1-67d732579beb/documents/businesses/$(businessId)/subscription/current) &&
+        !firestore.get(/databases/ai-studio-30864c6c-9c9a-458e-95a1-67d732579beb/documents/businesses/$(businessId)/subscription/current).data.manualLocked
+      ) || (
+        firestore.exists(/databases/(default)/documents/businesses/$(businessId)/subscription/current) &&
+        !firestore.get(/databases/(default)/documents/businesses/$(businessId)/subscription/current).data.manualLocked
+      );
+    }
+
+    function isValidImageUpload() {
+      return request.resource != null &&
+        request.resource.size > 0 &&
+        request.resource.size < 5 * 1024 * 1024 &&
+        request.resource.contentType.matches('image/.*');
+    }
+
+    // Tenant-isolated business media (logos, product photos, expense receipts)
+    match /businesses/{businessId}/{folder}/{fileName} {
+      allow read: if isActiveMember(businessId) &&
+        folder in ['logos', 'products', 'receipts'];
+      allow create, update: if isActiveMember(businessId) &&
+        hasActiveSub(businessId) &&
+        folder in ['logos', 'products', 'receipts'] &&
+        isValidImageUpload();
+      allow delete: if false;
+    }
+  }
+}

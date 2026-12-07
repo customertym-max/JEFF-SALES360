@@ -15,10 +15,14 @@ import {
   increment,
   serverTimestamp,
   Timestamp,
+  startAfter,
+  QueryDocumentSnapshot,
+  DocumentData,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { notifyPendingWrite } from '../hooks/useOnlineStatus';
 import {
+  AdminAuditLog,
   AdminUser,
   AttendanceRecord,
   AuditLog,
@@ -29,6 +33,7 @@ import {
   BusinessSettings,
   BusinessType,
   CashierShift,
+  ClosureRequest,
   Customer,
   CyberBillingMode,
   CyberPackage,
@@ -38,14 +43,20 @@ import {
   CyberStationStatus,
   CyberStationType,
   CyberVoucher,
+  DailyClosingReport,
+  DailyProductStat,
+  DailyStaffStat,
+  DailyStat,
   DebtPayment,
   DEFAULT_OWNER_PERMISSIONS,
   defaultSettingsForType,
+  ErrorLogEntry,
   Expense,
   generateId,
   MONTHLY_PRICE_KES,
   normalizeEmail,
   PayrollNote,
+  PlatformConfig,
   PrintJob,
   Product,
   Purchase,
@@ -65,7 +76,16 @@ import {
   UserProfile,
   WalletTransaction,
 } from '../types';
+import { getDeviceCode, nextDeviceReceiptNumber } from '../utils/offlineQueue';
 import { normalizeKenyanPhone, ParsedCSVProductRow } from '../utils/validation';
+import {
+  DEFAULT_BUSINESS_TIMEZONE,
+  extractSalePaymentSplits,
+  getBusinessDateISO,
+  sanitizeStatDocKeyPart,
+  splitSaleRevenueCategories,
+  toCompactDateKey,
+} from '../utils/reporting';
 
 export async function logAudit(
   businessId: string,
@@ -93,6 +113,245 @@ export async function logAudit(
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+type MergeSetFn = (ref: ReturnType<typeof doc>, data: Record<string, unknown>) => void;
+
+interface DailyStatDeltaFields {
+  salesTotal?: number;
+  transactionCount?: number;
+  costOfGoods?: number;
+  grossProfit?: number;
+  discountsTotal?: number;
+  vatTotal?: number;
+  voidsCount?: number;
+  voidsTotal?: number;
+  cashTotal?: number;
+  mpesaTotal?: number;
+  cardTotal?: number;
+  creditTotal?: number;
+  walletTotal?: number;
+  expensesTotal?: number;
+  cyberTimeRevenue?: number;
+  servicesRevenue?: number;
+  itemsRevenue?: number;
+  pagesPrinted?: number;
+  cyberSessionsCount?: number;
+  debtPaymentsTotal?: number;
+  supplierPaymentsTotal?: number;
+  stockMovementsCount?: number;
+}
+
+function writeDailyStatDelta(params: {
+  mergeSet: MergeSetFn;
+  businessId: string;
+  branchId: string;
+  dateIso: string;
+  deltas: DailyStatDeltaFields;
+}): void {
+  const dateIso = params.dateIso.slice(0, 10);
+  const branchKey = sanitizeStatDocKeyPart(params.branchId);
+  const statId = `${branchKey}_${toCompactDateKey(dateIso)}`.slice(0, 128);
+  const payload: Record<string, unknown> = {
+    id: statId,
+    businessId: params.businessId,
+    branchId: params.branchId,
+    date: dateIso,
+    updatedAt: serverTimestamp(),
+  };
+
+  let hasDelta = false;
+  (Object.keys(params.deltas) as Array<keyof DailyStatDeltaFields>).forEach((key) => {
+    const val = Number(params.deltas[key] || 0);
+    if (val !== 0 && Number.isFinite(val)) {
+      payload[key] = increment(Number(val.toFixed(3)));
+      hasDelta = true;
+    }
+  });
+
+  if (!hasDelta) return;
+  params.mergeSet(doc(db, 'businesses', params.businessId, 'dailyStats', statId), payload);
+}
+
+function writeDailyStaffDelta(params: {
+  mergeSet: MergeSetFn;
+  businessId: string;
+  branchId: string;
+  dateIso: string;
+  uid: string;
+  staffName: string;
+  deltas: {
+    salesCount?: number;
+    salesTotal?: number;
+    voidsCount?: number;
+    voidsTotal?: number;
+    discountsTotal?: number;
+    pagesPrinted?: number;
+    cyberSessionsCount?: number;
+  };
+}): void {
+  if (!params.uid) return;
+  const dateIso = params.dateIso.slice(0, 10);
+  const branchKey = sanitizeStatDocKeyPart(params.branchId);
+  const uidKey = sanitizeStatDocKeyPart(params.uid);
+  const statId = `${branchKey}_${toCompactDateKey(dateIso)}_${uidKey}`.slice(0, 128);
+  const payload: Record<string, unknown> = {
+    id: statId,
+    businessId: params.businessId,
+    branchId: params.branchId,
+    date: dateIso,
+    uid: params.uid,
+    staffName: (params.staffName || 'Staff').slice(0, 120) || 'Staff',
+    updatedAt: serverTimestamp(),
+  };
+
+  let hasDelta = false;
+  (Object.keys(params.deltas) as Array<keyof typeof params.deltas>).forEach((key) => {
+    const val = Number(params.deltas[key] || 0);
+    if (val !== 0 && Number.isFinite(val)) {
+      payload[key] = increment(Number(val.toFixed(2)));
+      hasDelta = true;
+    }
+  });
+
+  if (!hasDelta) return;
+  params.mergeSet(doc(db, 'businesses', params.businessId, 'dailyStaffStats', statId), payload);
+}
+
+function writeSaleSummaryMutations(params: {
+  mergeSet: MergeSetFn;
+  businessId: string;
+  sale: Omit<Sale, 'createdAt' | 'updatedAt'> | Sale;
+  productsMap: Map<string, Product>;
+  direction: 1 | -1;
+  timezone?: string;
+  countAsVoid?: boolean;
+}): void {
+  const dir = params.direction;
+  const tz = params.timezone || DEFAULT_BUSINESS_TIMEZONE;
+  const dateIso = getBusinessDateISO(params.sale.clientTimestamp, tz);
+  const compactDate = toCompactDateKey(dateIso);
+  const branchKey = sanitizeStatDocKeyPart(params.sale.branchId);
+
+  const splits = extractSalePaymentSplits(params.sale as Sale);
+  const cats = splitSaleRevenueCategories(params.sale as Sale);
+  const totalAmt = Number(params.sale.totalAmount || 0);
+  const nonCyberMovements = (params.sale.items || []).filter(
+    (it) => !it.isCyber && params.productsMap.has(it.productId)
+  ).length;
+
+  writeDailyStatDelta({
+    mergeSet: params.mergeSet,
+    businessId: params.businessId,
+    branchId: params.sale.branchId,
+    dateIso,
+    deltas: {
+      salesTotal: dir * totalAmt,
+      transactionCount: dir * 1,
+      costOfGoods: dir * cats.costOfGoods,
+      grossProfit: dir * Number(params.sale.profitTotal || 0),
+      discountsTotal: dir * Number(params.sale.discountTotal || 0),
+      vatTotal: dir * Number(params.sale.vatAmount || 0),
+      cashTotal: dir * splits.cash,
+      mpesaTotal: dir * splits.mpesa,
+      cardTotal: dir * splits.card,
+      creditTotal: dir * splits.credit,
+      walletTotal: dir * splits.wallet,
+      cyberTimeRevenue: dir * cats.cyberTimeRevenue,
+      servicesRevenue: dir * cats.servicesRevenue,
+      itemsRevenue: dir * cats.itemsRevenue,
+      voidsCount: dir === -1 && params.countAsVoid !== false ? 1 : 0,
+      voidsTotal: dir === -1 && params.countAsVoid !== false ? totalAmt : 0,
+      stockMovementsCount: nonCyberMovements,
+    },
+  });
+
+  writeDailyStaffDelta({
+    mergeSet: params.mergeSet,
+    businessId: params.businessId,
+    branchId: params.sale.branchId,
+    dateIso,
+    uid: params.sale.cashierUid,
+    staffName: params.sale.cashierName,
+    deltas: {
+      salesCount: dir * 1,
+      salesTotal: dir * totalAmt,
+      discountsTotal: dir * Number(params.sale.discountTotal || 0),
+      voidsCount: dir === -1 && params.countAsVoid !== false ? 1 : 0,
+      voidsTotal: dir === -1 && params.countAsVoid !== false ? totalAmt : 0,
+    },
+  });
+
+  // Group cart items by productId so each dailyProductStats doc is written at most once per batch/tx
+  const groupedItems = new Map<
+    string,
+    {
+      productId: string;
+      productName: string;
+      category: string;
+      isCyber: boolean;
+      qty: number;
+      revenue: number;
+      cogs: number;
+      discount: number;
+    }
+  >();
+
+  for (const it of params.sale.items || []) {
+    const pid = (it.productId || 'misc').slice(0, 128);
+    const prod = params.productsMap.get(pid);
+    const existing = groupedItems.get(pid);
+    const qty = Number(it.qty || 0);
+    const rev = Number(it.total || 0);
+    const cogs = Number(it.buyingPrice || 0) * qty;
+    const disc = Number(it.discount || 0);
+
+    if (existing) {
+      existing.qty += qty;
+      existing.revenue += rev;
+      existing.cogs += cogs;
+      existing.discount += disc;
+    } else {
+      const category = (
+        prod?.category ||
+        (it.isCyber
+          ? pid.startsWith('cyber_time_')
+            ? 'Station Time'
+            : 'Cyber Services'
+          : 'General')
+      ).slice(0, 80) || 'General';
+      groupedItems.set(pid, {
+        productId: pid,
+        productName: (it.name || 'Item').slice(0, 150) || 'Item',
+        category,
+        isCyber: Boolean(it.isCyber),
+        qty,
+        revenue: rev,
+        cogs,
+        discount: disc,
+      });
+    }
+  }
+
+  for (const grp of groupedItems.values()) {
+    const prodKey = sanitizeStatDocKeyPart(grp.productId);
+    const statId = `${branchKey}_${compactDate}_${prodKey}`.slice(0, 128);
+    params.mergeSet(doc(db, 'businesses', params.businessId, 'dailyProductStats', statId), {
+      id: statId,
+      businessId: params.businessId,
+      branchId: params.sale.branchId,
+      date: dateIso,
+      productId: grp.productId,
+      productName: grp.productName,
+      category: grp.category,
+      isCyber: grp.isCyber,
+      qtySold: increment(Number((dir * grp.qty).toFixed(3))),
+      revenue: increment(Number((dir * grp.revenue).toFixed(2))),
+      costOfGoods: increment(Number((dir * grp.cogs).toFixed(2))),
+      discountTotal: increment(Number((dir * grp.discount).toFixed(2))),
+      updatedAt: serverTimestamp(),
+    });
   }
 }
 
@@ -540,6 +799,7 @@ export async function adjustStock(params: {
   userId: string;
   userName: string;
   referenceId?: string;
+  timezone?: string;
 }): Promise<void> {
   const movementId = generateId('mov');
   const batch = writeBatch(db);
@@ -567,10 +827,26 @@ export async function adjustStock(params: {
     userName: params.userName.slice(0, 120),
     createdAt: serverTimestamp(),
   });
+  writeDailyStatDelta({
+    mergeSet: (r, d) => batch.set(r, d, { merge: true }),
+    businessId: params.businessId,
+    branchId: params.branchId,
+    dateIso: getBusinessDateISO(new Date(), params.timezone),
+    deltas: { stockMovementsCount: 1 },
+  });
 
   try {
     notifyPendingWrite(1);
     await batch.commit();
+    await logAudit(
+      params.businessId,
+      params.userId,
+      params.userName,
+      'STOCK_ADJUSTMENT',
+      'product',
+      params.product.id,
+      `${params.product.name} (${params.type}): ${params.qtyChange >= 0 ? '+' : ''}${params.qtyChange} (${params.product.stockQty} -> ${newQty}) · ${params.reason}`
+    );
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `businesses/${params.businessId}/stockMovements/${movementId}`);
   }
@@ -579,25 +855,6 @@ export async function adjustStock(params: {
 function buildBranchPrefix(branch: Branch | undefined, branchIndex = 0): string {
   if (branch?.branchCode) return branch.branchCode.toUpperCase();
   return `BR${Math.max(1, branchIndex + 1)}`;
-}
-
-function nextLocalReceiptNumber(businessId: string, branch: Branch | undefined, branchIndex = 0): string {
-  const prefix = buildBranchPrefix(branch, branchIndex);
-  const key = `sales360_seq_${businessId}_${branch?.id || 'main'}`;
-  let current = Number(branch?.receiptSeq || 0);
-  try {
-    const stored = Number(localStorage.getItem(key) || 0);
-    if (stored > current) current = stored;
-  } catch {
-    // ignore storage errors
-  }
-  const next = current + 1;
-  try {
-    localStorage.setItem(key, String(next));
-  } catch {
-    // ignore storage errors
-  }
-  return `${prefix}-${String(next).padStart(5, '0')}`;
 }
 
 export async function createSaleTransaction(params: {
@@ -611,6 +868,7 @@ export async function createSaleTransaction(params: {
   creditDueDays?: number;
   resumeHeldSaleId?: string;
   cyberSessionId?: string;
+  timezone?: string;
 }): Promise<{ receiptNumber: string }> {
   const isCompleted = params.sale.status === 'completed';
   const branchRef = doc(db, 'businesses', params.businessId, 'branches', params.sale.branchId);
@@ -744,6 +1002,7 @@ export async function createSaleTransaction(params: {
           loyaltyDiscount: Number(salePayload.loyaltyDiscount || 0),
           creditDueDate: salePayload.creditDueDate || '',
           creditOverrideReason: salePayload.creditOverrideReason || '',
+          promotionName: (salePayload.promotionName || '').slice(0, 80),
           updatedAt: serverTimestamp(),
         });
       } else {
@@ -866,6 +1125,21 @@ export async function createSaleTransaction(params: {
           }
           tx.update(custRef, custUpdates);
         }
+
+        const mergedProdMap = new Map(params.productsMap);
+        for (const [k, v] of productSnapshots.entries()) mergedProdMap.set(k, v);
+        writeSaleSummaryMutations({
+          mergeSet: (r, d) => tx.set(r, d, { merge: true }),
+          businessId: params.businessId,
+          sale: salePayload,
+          productsMap: mergedProdMap,
+          direction: 1,
+          timezone: params.timezone,
+        });
+        tx.update(doc(db, 'businesses', params.businessId), {
+          lastSaleAt: new Date().toISOString(),
+          updatedAt: serverTimestamp(),
+        });
       }
 
       return finalReceiptNumber;
@@ -907,7 +1181,7 @@ export async function createSaleTransaction(params: {
     }
 
     const finalReceiptNumber = isCompleted
-      ? nextLocalReceiptNumber(params.businessId, params.branch, params.branchIndex ?? 0)
+      ? nextDeviceReceiptNumber(params.businessId, params.sale.branchId, params.branch, params.branchIndex ?? 0)
       : params.sale.receiptNumber;
 
     const batch = writeBatch(db);
@@ -941,6 +1215,7 @@ export async function createSaleTransaction(params: {
         loyaltyDiscount: Number(salePayload.loyaltyDiscount || 0),
         creditDueDate: salePayload.creditDueDate || '',
         creditOverrideReason: salePayload.creditOverrideReason || '',
+        promotionName: (salePayload.promotionName || '').slice(0, 80),
         updatedAt: serverTimestamp(),
       });
     } else {
@@ -1052,6 +1327,19 @@ export async function createSaleTransaction(params: {
         }
         batch.update(doc(db, 'businesses', params.businessId, 'customers', params.customer.id), custUpdates);
       }
+
+      writeSaleSummaryMutations({
+        mergeSet: (r, d) => batch.set(r, d, { merge: true }),
+        businessId: params.businessId,
+        sale: salePayload,
+        productsMap: params.productsMap,
+        direction: 1,
+        timezone: params.timezone,
+      });
+      batch.update(doc(db, 'businesses', params.businessId), {
+        lastSaleAt: new Date().toISOString(),
+        updatedAt: serverTimestamp(),
+      });
     }
 
     notifyPendingWrite(1);
@@ -1127,6 +1415,7 @@ export async function voidSaleTransaction(params: {
   actorName: string;
   productsMap: Map<string, Product>;
   customer?: Customer | null;
+  timezone?: string;
 }): Promise<void> {
   const batch = writeBatch(db);
   const saleRef = doc(db, 'businesses', params.businessId, 'sales', params.sale.id);
@@ -1185,6 +1474,16 @@ export async function voidSaleTransaction(params: {
         updatedAt: serverTimestamp(),
       });
     }
+
+    writeSaleSummaryMutations({
+      mergeSet: (r, d) => batch.set(r, d, { merge: true }),
+      businessId: params.businessId,
+      sale: params.sale,
+      productsMap: params.productsMap,
+      direction: -1,
+      timezone: params.timezone,
+      countAsVoid: true,
+    });
   }
 
   try {
@@ -1214,9 +1513,10 @@ export async function recordCustomerDebtPayment(params: {
   notes: string;
   recordedBy: string;
   recordedByName: string;
+  timezone?: string;
 }): Promise<{ payment: DebtPayment; previousBalance: number; newBalance: number }> {
   const payId = generateId('debt');
-  const receiptNumber = `DPAY-${Date.now().toString().slice(-6)}`;
+  const receiptNumber = `DPAY-${getDeviceCode()}-${Date.now().toString().slice(-6)}`;
   const previousBalance = Number(params.customer.creditBalance || 0);
   const newBalance = Math.max(0, Number((previousBalance - Number(params.amount)).toFixed(2)));
 
@@ -1244,6 +1544,13 @@ export async function recordCustomerDebtPayment(params: {
     creditBalance: newBalance,
     ...(newBalance === 0 ? { creditDueDate: '' } : {}),
     updatedAt: serverTimestamp(),
+  });
+  writeDailyStatDelta({
+    mergeSet: (r, d) => batch.set(r, d, { merge: true }),
+    businessId: params.businessId,
+    branchId: params.branchId,
+    dateIso: getBusinessDateISO(new Date(), params.timezone),
+    deltas: { debtPaymentsTotal: Number(params.amount) },
   });
 
   try {
@@ -1415,6 +1722,7 @@ export async function createPurchaseOrder(params: {
   productsMap: Map<string, Product>;
   actorUid: string;
   actorName: string;
+  timezone?: string;
 }): Promise<string> {
   const id = generateId('po');
   const batch = writeBatch(db);
@@ -1447,9 +1755,11 @@ export async function createPurchaseOrder(params: {
       });
     }
 
+    let movementCount = 0;
     for (const item of normalizedItems) {
       const prod = params.productsMap.get(item.productId);
       if (prod) {
+        movementCount += 1;
         const prodUpdate: Record<string, unknown> = {
           stockQty: increment(Number(item.qty)),
           updatedAt: serverTimestamp(),
@@ -1477,6 +1787,15 @@ export async function createPurchaseOrder(params: {
           createdAt: serverTimestamp(),
         });
       }
+    }
+    if (movementCount > 0) {
+      writeDailyStatDelta({
+        mergeSet: (r, d) => batch.set(r, d, { merge: true }),
+        businessId: params.businessId,
+        branchId: params.purchase.branchId,
+        dateIso: getBusinessDateISO(params.purchase.receivedDate || new Date(), params.timezone),
+        deltas: { stockMovementsCount: movementCount },
+      });
     }
   }
 
@@ -1507,6 +1826,7 @@ export async function receivePurchaseOrder(params: {
   receivedLines?: Array<{ productId: string; receiveNowQty: number; unitCost: number }>;
   amountPaidNow?: number;
   updateBuyingPrices?: boolean;
+  timezone?: string;
 }): Promise<void> {
   const batch = writeBatch(db);
   const receiveMap = new Map<string, { qty: number; unitCost: number }>();
@@ -1545,12 +1865,13 @@ export async function receivePurchaseOrder(params: {
     totalAmount: nextTotal,
     amountPaid: nextAmountPaid,
     status: nextStatus,
-    receivedDate: new Date().toISOString().slice(0, 10),
+    receivedDate: getBusinessDateISO(new Date(), params.timezone),
     updateBuyingPrices: Boolean(params.updateBuyingPrices),
     receivedBy: params.actorName.slice(0, 120),
     updatedAt: serverTimestamp(),
   });
 
+  let movementCount = 0;
   for (let idx = 0; idx < params.purchase.items.length; idx++) {
     const orig = params.purchase.items[idx];
     const upd = updatedItems[idx];
@@ -1559,6 +1880,7 @@ export async function receivePurchaseOrder(params: {
 
     const prod = params.productsMap.get(orig.productId);
     if (prod) {
+      movementCount += 1;
       const prodUpdates: Record<string, unknown> = {
         stockQty: increment(receiveNow),
         updatedAt: serverTimestamp(),
@@ -1586,6 +1908,15 @@ export async function receivePurchaseOrder(params: {
         createdAt: serverTimestamp(),
       });
     }
+  }
+  if (movementCount > 0) {
+    writeDailyStatDelta({
+      mergeSet: (r, d) => batch.set(r, d, { merge: true }),
+      businessId: params.businessId,
+      branchId: params.purchase.branchId,
+      dateIso: getBusinessDateISO(new Date(), params.timezone),
+      deltas: { stockMovementsCount: movementCount },
+    });
   }
 
   const netOwedAdded = Math.max(0, receivedValueNow - Math.max(0, Number(params.amountPaidNow || 0)));
@@ -1642,6 +1973,7 @@ export async function updatePurchaseOrderStatus(params: {
 
 export async function recordSupplierPayment(params: {
   businessId: string;
+  branchId?: string;
   supplier: Supplier;
   amount: number;
   method: 'cash' | 'mpesa' | 'bank';
@@ -1649,9 +1981,10 @@ export async function recordSupplierPayment(params: {
   notes: string;
   recordedBy: string;
   recordedByName: string;
+  timezone?: string;
 }): Promise<{ payment: SupplierPayment; previousBalance: number; newBalance: number }> {
   const payId = generateId('spay');
-  const voucherNumber = `PV-${Date.now().toString().slice(-6)}`;
+  const voucherNumber = `PV-${getDeviceCode()}-${Date.now().toString().slice(-6)}`;
   const previousBalance = Number(params.supplier.balanceOwed || 0);
   const newBalance = Math.max(0, Number((previousBalance - Number(params.amount)).toFixed(2)));
 
@@ -1678,6 +2011,15 @@ export async function recordSupplierPayment(params: {
     balanceOwed: newBalance,
     updatedAt: serverTimestamp(),
   });
+  if (params.branchId) {
+    writeDailyStatDelta({
+      mergeSet: (r, d) => batch.set(r, d, { merge: true }),
+      businessId: params.businessId,
+      branchId: params.branchId,
+      dateIso: getBusinessDateISO(new Date(), params.timezone),
+      deltas: { supplierPaymentsTotal: Number(params.amount) },
+    });
+  }
 
   try {
     notifyPendingWrite(1);
@@ -1704,15 +2046,21 @@ export async function recordSupplierPayment(params: {
 export async function saveExpense(
   businessId: string,
   expense: Omit<Expense, 'id' | 'businessId' | 'createdAt' | 'updatedAt'> & { id?: string },
-  actor?: { uid: string; name: string }
+  actor?: { uid: string; name: string },
+  options?: { previousExpense?: Expense | null; timezone?: string }
 ): Promise<string> {
   const id = expense.id || generateId('exp');
+  const nextDate = getBusinessDateISO(expense.date, options?.timezone);
+  const nextAmount = Number(expense.amount);
+  const batch = writeBatch(db);
+  const mergeSet: MergeSetFn = (r, d) => batch.set(r, d, { merge: true });
+
   try {
     notifyPendingWrite(1);
     if (expense.id) {
-      await updateDoc(doc(db, 'businesses', businessId, 'expenses', id), {
+      batch.update(doc(db, 'businesses', businessId, 'expenses', id), {
         category: expense.category.slice(0, 80),
-        amount: Number(expense.amount),
+        amount: nextAmount,
         date: expense.date.slice(0, 30),
         paymentMethod: expense.paymentMethod || 'cash',
         payee: (expense.payee || '').slice(0, 150),
@@ -1720,6 +2068,41 @@ export async function saveExpense(
         receiptUrl: expense.receiptUrl.slice(0, 100000),
         updatedAt: serverTimestamp(),
       });
+
+      const prev = options?.previousExpense;
+      if (prev) {
+        const prevDate = getBusinessDateISO(prev.date, options?.timezone);
+        const prevAmount = Number(prev.amount || 0);
+        if (prev.branchId === expense.branchId && prevDate === nextDate) {
+          const diff = nextAmount - prevAmount;
+          if (diff !== 0) {
+            writeDailyStatDelta({
+              mergeSet,
+              businessId,
+              branchId: expense.branchId,
+              dateIso: nextDate,
+              deltas: { expensesTotal: diff },
+            });
+          }
+        } else {
+          writeDailyStatDelta({
+            mergeSet,
+            businessId,
+            branchId: prev.branchId,
+            dateIso: prevDate,
+            deltas: { expensesTotal: -prevAmount },
+          });
+          writeDailyStatDelta({
+            mergeSet,
+            businessId,
+            branchId: expense.branchId,
+            dateIso: nextDate,
+            deltas: { expensesTotal: nextAmount },
+          });
+        }
+      }
+
+      await batch.commit();
       if (actor) {
         await logAudit(
           businessId,
@@ -1728,16 +2111,16 @@ export async function saveExpense(
           'EXPENSE_UPDATED',
           'expense',
           id,
-          `Edited expense: ${expense.category} ${formatKES(Number(expense.amount))} (${expense.date})`
+          `Edited expense: ${expense.category} ${formatKES(nextAmount)} (${expense.date})`
         );
       }
     } else {
-      await setDoc(doc(db, 'businesses', businessId, 'expenses', id), {
+      batch.set(doc(db, 'businesses', businessId, 'expenses', id), {
         id,
         businessId,
         branchId: expense.branchId,
         category: expense.category.slice(0, 80),
-        amount: Number(expense.amount),
+        amount: nextAmount,
         date: expense.date.slice(0, 30),
         paymentMethod: expense.paymentMethod || 'cash',
         payee: (expense.payee || '').slice(0, 150),
@@ -1750,6 +2133,14 @@ export async function saveExpense(
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+      writeDailyStatDelta({
+        mergeSet,
+        businessId,
+        branchId: expense.branchId,
+        dateIso: nextDate,
+        deltas: { expensesTotal: nextAmount },
+      });
+      await batch.commit();
     }
     return id;
   } catch (err) {
@@ -1760,11 +2151,23 @@ export async function saveExpense(
 export async function deleteExpense(
   businessId: string,
   expenseId: string,
-  actor?: { uid: string; name: string; summary: string }
+  actor?: { uid: string; name: string; summary: string },
+  options?: { expense?: Expense | null; timezone?: string }
 ): Promise<void> {
   try {
     notifyPendingWrite(1);
-    await deleteDoc(doc(db, 'businesses', businessId, 'expenses', expenseId));
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'businesses', businessId, 'expenses', expenseId));
+    if (options?.expense) {
+      writeDailyStatDelta({
+        mergeSet: (r, d) => batch.set(r, d, { merge: true }),
+        businessId,
+        branchId: options.expense.branchId,
+        dateIso: getBusinessDateISO(options.expense.date, options.timezone),
+        deltas: { expensesTotal: -Number(options.expense.amount || 0) },
+      });
+    }
+    await batch.commit();
     if (actor) {
       await logAudit(
         businessId,
@@ -1845,9 +2248,10 @@ export async function confirmRecurringExpense(params: {
   recurring: RecurringExpense;
   actorUid: string;
   actorName: string;
+  timezone?: string;
 }): Promise<string> {
   const expId = generateId('exp');
-  const today = new Date().toISOString().slice(0, 10);
+  const today = getBusinessDateISO(new Date(), params.timezone);
   const nextDue = advanceDueDate(params.recurring.nextDueDate || today, params.recurring.frequency);
 
   const batch = writeBatch(db);
@@ -1873,6 +2277,13 @@ export async function confirmRecurringExpense(params: {
     nextDueDate: nextDue,
     lastPostedDate: today,
     updatedAt: serverTimestamp(),
+  });
+  writeDailyStatDelta({
+    mergeSet: (r, d) => batch.set(r, d, { merge: true }),
+    businessId: params.businessId,
+    branchId: params.recurring.branchId,
+    dateIso: today,
+    deltas: { expensesTotal: Number(params.recurring.amount) },
   });
 
   try {
@@ -2300,6 +2711,7 @@ export async function completeCyberSession(params: {
   creditOverrideReason?: string;
   actorUid: string;
   actorName: string;
+  timezone?: string;
 }): Promise<{ sale: Sale | null; receiptNumber: string }> {
   const finalStatus = params.mode === 'pending_payment' ? 'pending_payment' : 'paid';
   let createdSale: Sale | null = null;
@@ -2394,6 +2806,7 @@ export async function completeCyberSession(params: {
       customer: params.customer,
       creditDueDays: params.creditDueDays,
       cyberSessionId: params.session.id,
+      timezone: params.timezone,
     });
     receiptNumber = res.receiptNumber;
     createdSale = {
@@ -2434,6 +2847,25 @@ export async function completeCyberSession(params: {
       status: 'free',
       currentSessionId: '',
       updatedAt: serverTimestamp(),
+    });
+  }
+  if (params.session.status === 'active' || params.session.status === 'paused') {
+    const sessDateIso = getBusinessDateISO(params.endedAt, params.timezone);
+    writeDailyStatDelta({
+      mergeSet: (r, d) => batch.set(r, d, { merge: true }),
+      businessId: params.businessId,
+      branchId: params.session.branchId,
+      dateIso: sessDateIso,
+      deltas: { cyberSessionsCount: 1 },
+    });
+    writeDailyStaffDelta({
+      mergeSet: (r, d) => batch.set(r, d, { merge: true }),
+      businessId: params.businessId,
+      branchId: params.session.branchId,
+      dateIso: sessDateIso,
+      uid: params.session.attendantUid || params.actorUid,
+      staffName: params.session.attendantName || params.actorName,
+      deltas: { cyberSessionsCount: 1 },
     });
   }
 
@@ -2845,10 +3277,11 @@ export async function savePrintJob(params: {
   branchIndex?: number;
   actorUid: string;
   actorName: string;
+  timezone?: string;
 }): Promise<{ jobId: string; sale: Sale | null }> {
   const jobId = generateId('pj');
   const totalAmount = Math.max(0, Math.round(Number(params.pages) * Number(params.ratePerPage)));
-  const today = new Date().toISOString().slice(0, 10);
+  const today = getBusinessDateISO(new Date(), params.timezone);
   const nowIso = new Date().toISOString();
   let createdSale: Sale | null = null;
 
@@ -2906,6 +3339,7 @@ export async function savePrintJob(params: {
       branch: params.branch,
       branchIndex: params.branchIndex,
       customer: params.customer,
+      timezone: params.timezone,
     });
     createdSale = { ...salePayload, receiptNumber, createdAt: null, updatedAt: null };
   } else if (params.paymentMethod === 'session' && params.session) {
@@ -2933,7 +3367,8 @@ export async function savePrintJob(params: {
 
   try {
     notifyPendingWrite(1);
-    await setDoc(doc(db, 'businesses', params.businessId, 'printJobs', jobId), {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'businesses', params.businessId, 'printJobs', jobId), {
       id: jobId,
       businessId: params.businessId,
       branchId: params.branchId,
@@ -2957,6 +3392,23 @@ export async function savePrintJob(params: {
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+    writeDailyStatDelta({
+      mergeSet: (r, d) => batch.set(r, d, { merge: true }),
+      businessId: params.businessId,
+      branchId: params.branchId,
+      dateIso: today,
+      deltas: { pagesPrinted: Number(params.pages) },
+    });
+    writeDailyStaffDelta({
+      mergeSet: (r, d) => batch.set(r, d, { merge: true }),
+      businessId: params.businessId,
+      branchId: params.branchId,
+      dateIso: today,
+      uid: params.actorUid,
+      staffName: params.actorName,
+      deltas: { pagesPrinted: Number(params.pages) },
+    });
+    await batch.commit();
     return { jobId, sale: createdSale };
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, `businesses/${params.businessId}/printJobs/${jobId}`);
@@ -2974,11 +3426,15 @@ export async function editPrintJob(params: {
   editReason: string;
   actorUid: string;
   actorName: string;
+  timezone?: string;
 }): Promise<void> {
   const totalAmount = Math.max(0, Math.round(Number(params.pages) * Number(params.ratePerPage)));
+  const pagesDelta = Number(params.pages) - Number(params.job.pages || 0);
+  const jobDateIso = getBusinessDateISO(params.job.date, params.timezone);
   try {
     notifyPendingWrite(1);
-    await updateDoc(doc(db, 'businesses', params.businessId, 'printJobs', params.job.id), {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'businesses', params.businessId, 'printJobs', params.job.id), {
       jobType: params.jobType.slice(0, 80),
       pages: Number(params.pages),
       ratePerPage: Number(params.ratePerPage),
@@ -2990,6 +3446,25 @@ export async function editPrintJob(params: {
       editReason: params.editReason.slice(0, 240),
       updatedAt: serverTimestamp(),
     });
+    if (pagesDelta !== 0) {
+      writeDailyStatDelta({
+        mergeSet: (r, d) => batch.set(r, d, { merge: true }),
+        businessId: params.businessId,
+        branchId: params.job.branchId,
+        dateIso: jobDateIso,
+        deltas: { pagesPrinted: pagesDelta },
+      });
+      writeDailyStaffDelta({
+        mergeSet: (r, d) => batch.set(r, d, { merge: true }),
+        businessId: params.businessId,
+        branchId: params.job.branchId,
+        dateIso: jobDateIso,
+        uid: params.job.attendantUid,
+        staffName: params.job.attendantName,
+        deltas: { pagesPrinted: pagesDelta },
+      });
+    }
+    await batch.commit();
     await logAudit(
       params.businessId,
       params.actorUid,
@@ -3149,18 +3624,22 @@ export async function removeStaffMember(params: {
   actorName: string;
 }): Promise<void> {
   try {
-    await deleteDoc(doc(db, 'businesses', params.businessId, 'members', params.memberUid));
+    notifyPendingWrite(1);
+    await updateDoc(doc(db, 'businesses', params.businessId, 'members', params.memberUid), {
+      active: false,
+      updatedAt: serverTimestamp(),
+    });
     await logAudit(
       params.businessId,
       params.actorUid,
       params.actorName,
-      'STAFF_REMOVED',
+      'STAFF_ARCHIVED',
       'member',
       params.memberUid,
-      `Removed staff member ${params.memberName}`
+      `Archived (deactivated) staff member ${params.memberName}`
     );
   } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, `businesses/${params.businessId}/members/${params.memberUid}`);
+    handleFirestoreError(err, OperationType.UPDATE, `businesses/${params.businessId}/members/${params.memberUid}`);
   }
 }
 
@@ -3374,6 +3853,7 @@ export async function markPayrollPaid(params: {
   actorUid: string;
   actorName: string;
   existingNotes: PayrollNote[];
+  timezone?: string;
 }): Promise<string> {
   if (
     params.existingNotes.some(
@@ -3385,7 +3865,7 @@ export async function markPayrollPaid(params: {
 
   const noteId = generateId('payn');
   const expId = generateId('exp');
-  const today = new Date().toISOString().slice(0, 10);
+  const today = getBusinessDateISO(new Date(), params.timezone);
 
   const batch = writeBatch(db);
   batch.set(doc(db, 'businesses', params.businessId, 'expenses', expId), {
@@ -3419,6 +3899,13 @@ export async function markPayrollPaid(params: {
     recordedBy: params.actorUid,
     recordedByName: params.actorName.slice(0, 120),
     createdAt: serverTimestamp(),
+  });
+  writeDailyStatDelta({
+    mergeSet: (r, d) => batch.set(r, d, { merge: true }),
+    businessId: params.businessId,
+    branchId: params.branchId,
+    dateIso: today,
+    deltas: { expensesTotal: Math.max(1, Number(params.amount)) },
   });
 
   try {
@@ -3522,6 +4009,31 @@ export async function ensureSuperAdminRecord(uid: string, email: string, name: s
   }
 }
 
+export async function logAdminAudit(params: {
+  actorUid: string;
+  actorName: string;
+  action: string;
+  targetBusinessId?: string;
+  targetBusinessName?: string;
+  details: string;
+}): Promise<void> {
+  const id = generateId('admlog');
+  try {
+    await setDoc(doc(db, 'adminAuditLogs', id), {
+      id,
+      actorUid: params.actorUid,
+      actorName: (params.actorName || 'Super Admin').slice(0, 120),
+      action: params.action.slice(0, 80),
+      targetBusinessId: (params.targetBusinessId || '').slice(0, 128),
+      targetBusinessName: (params.targetBusinessName || '').slice(0, 150),
+      details: params.details.slice(0, 500),
+      createdAt: serverTimestamp(),
+    });
+  } catch {
+    // non-fatal admin audit log failure
+  }
+}
+
 export async function adminApprovePayment(params: {
   payment: SubscriptionPayment;
   adminUid: string;
@@ -3568,6 +4080,14 @@ export async function adminApprovePayment(params: {
       params.payment.id,
       `Approved M-Pesa ${params.payment.mpesaTransactionCode} (${formatKES(params.payment.amount)})`
     );
+    await logAdminAudit({
+      actorUid: params.adminUid,
+      actorName: params.adminName,
+      action: 'PAYMENT_APPROVED',
+      targetBusinessId: params.payment.businessId,
+      targetBusinessName: params.payment.businessName,
+      details: `Approved M-Pesa ${params.payment.mpesaTransactionCode} (${formatKES(params.payment.amount)})`,
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `payments/${params.payment.id}`);
   }
@@ -3595,6 +4115,14 @@ export async function adminRejectPayment(params: {
       params.payment.id,
       `Rejected M-Pesa ${params.payment.mpesaTransactionCode}: ${params.notes}`
     );
+    await logAdminAudit({
+      actorUid: params.adminUid,
+      actorName: params.adminName,
+      action: 'PAYMENT_REJECTED',
+      targetBusinessId: params.payment.businessId,
+      targetBusinessName: params.payment.businessName,
+      details: `Rejected M-Pesa ${params.payment.mpesaTransactionCode}: ${params.notes}`,
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `payments/${params.payment.id}`);
   }
@@ -3602,6 +4130,7 @@ export async function adminRejectPayment(params: {
 
 export async function adminUpdateSubscription(params: {
   businessId: string;
+  businessName?: string;
   adminUid: string;
   adminName: string;
   updates: Partial<Pick<SubscriptionDoc, 'status' | 'trialEndsAt' | 'currentPeriodStart' | 'currentPeriodEnd' | 'manualLocked'>>;
@@ -3623,6 +4152,14 @@ export async function adminUpdateSubscription(params: {
       'current',
       params.auditDetails
     );
+    await logAdminAudit({
+      actorUid: params.adminUid,
+      actorName: params.adminName,
+      action: params.auditAction,
+      targetBusinessId: params.businessId,
+      targetBusinessName: params.businessName || params.businessId,
+      details: params.auditDetails,
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `businesses/${params.businessId}/subscription/current`);
   }
@@ -3899,10 +4436,12 @@ export async function seedSampleBusinessData(params: {
     }
   }
 
-  // Stage 2 demo Customers, Suppliers & Expenses
-  const today = new Date().toISOString().slice(0, 10);
-  const pastDue = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
-  const nextDue = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  // Stage 2 & 4 demo Customers, Suppliers, Expenses & Multi-Day Sales + Pre-Aggregated Stats
+  const today = getBusinessDateISO(new Date());
+  const yesterday = getBusinessDateISO(new Date(Date.now() - 1 * 86400000));
+  const threeDaysAgo = getBusinessDateISO(new Date(Date.now() - 3 * 86400000));
+  const pastDue = getBusinessDateISO(new Date(Date.now() - 35 * 86400000));
+  const nextDue = getBusinessDateISO(new Date(Date.now() + 14 * 86400000));
 
   const demoCustomers = [
     {
@@ -3998,6 +4537,7 @@ export async function seedSampleBusinessData(params: {
     });
   }
 
+  const mergeSet: MergeSetFn = (r, d) => batch.set(r, d, { merge: true });
   const demoExpenses = [
     {
       id: 'demo_exp_1',
@@ -4012,7 +4552,7 @@ export async function seedSampleBusinessData(params: {
       id: 'demo_exp_2',
       category: 'Internet/Data',
       amount: 2500,
-      date: today,
+      date: yesterday,
       paymentMethod: 'mpesa',
       payee: 'Safaricom Fibre',
       notes: 'Monthly business internet',
@@ -4025,6 +4565,15 @@ export async function seedSampleBusinessData(params: {
       paymentMethod: 'cash',
       payee: 'Boda Boda Delivery',
       notes: 'Stock pickup from wholesale market',
+    },
+    {
+      id: 'demo_exp_4',
+      category: 'Water',
+      amount: 600,
+      date: threeDaysAgo,
+      paymentMethod: 'cash',
+      payee: 'Nairobi Water',
+      notes: 'Weekly water dispenser & cleaning',
     },
   ];
   for (const ex of demoExpenses) {
@@ -4040,6 +4589,216 @@ export async function seedSampleBusinessData(params: {
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+    writeDailyStatDelta({
+      mergeSet,
+      businessId: params.businessId,
+      branchId: params.branchId,
+      dateIso: ex.date,
+      deltas: { expensesTotal: ex.amount },
+    });
+  }
+
+  const demoProdMap = new Map<string, Product>();
+  for (const p of chosenProducts) {
+    demoProdMap.set(p.id, {
+      ...p,
+      businessId: params.businessId,
+      branchId: params.branchId,
+      supplierId: '',
+      imageUrl: '',
+      active: true,
+      createdAt: null,
+      updatedAt: null,
+    });
+  }
+
+  const p1 = chosenProducts[0];
+  const p2 = chosenProducts[1];
+  const p3 = chosenProducts[2];
+
+  const demoSales: Array<Omit<Sale, 'createdAt' | 'updatedAt'>> = [
+    {
+      id: 'demo_sale_1',
+      businessId: params.businessId,
+      branchId: params.branchId,
+      receiptNumber: 'DEMO-0001',
+      items:
+        params.businessType === 'cyber'
+          ? [
+              {
+                productId: 'cyber_time_demo_st_1',
+                name: 'PC 1 (60 min)',
+                qty: 1,
+                unitPrice: 60,
+                buyingPrice: 0,
+                discount: 0,
+                total: 60,
+                unit: 'session',
+                isCyber: true,
+              },
+              {
+                productId: 'cyber_srv_ecitizen',
+                name: 'eCitizen Service',
+                qty: 1,
+                unitPrice: 150,
+                buyingPrice: 0,
+                discount: 0,
+                total: 150,
+                unit: 'service',
+                isCyber: true,
+              },
+            ]
+          : [
+              {
+                productId: p1.id,
+                name: p1.name,
+                qty: 2,
+                unitPrice: p1.sellingPrice,
+                buyingPrice: p1.buyingPrice,
+                discount: 0,
+                total: p1.sellingPrice * 2,
+                unit: p1.unit,
+                isCyber: false,
+              },
+              {
+                productId: p2.id,
+                name: p2.name,
+                qty: 3,
+                unitPrice: p2.sellingPrice,
+                buyingPrice: p2.buyingPrice,
+                discount: 0,
+                total: p2.sellingPrice * 3,
+                unit: p2.unit,
+                isCyber: false,
+              },
+            ],
+      subtotal: params.businessType === 'cyber' ? 210 : p1.sellingPrice * 2 + p2.sellingPrice * 3,
+      discountTotal: 0,
+      vatAmount: 0,
+      totalAmount: params.businessType === 'cyber' ? 210 : p1.sellingPrice * 2 + p2.sellingPrice * 3,
+      profitTotal:
+        params.businessType === 'cyber'
+          ? 210
+          : (p1.sellingPrice - p1.buyingPrice) * 2 + (p2.sellingPrice - p2.buyingPrice) * 3,
+      paymentMethod: 'mpesa',
+      paymentSplit: {
+        cash: 0,
+        mpesa: params.businessType === 'cyber' ? 210 : p1.sellingPrice * 2 + p2.sellingPrice * 3,
+        card: 0,
+        credit: 0,
+      },
+      mpesaRef: 'DEMO9X12KP',
+      amountPaid: params.businessType === 'cyber' ? 210 : p1.sellingPrice * 2 + p2.sellingPrice * 3,
+      changeGiven: 0,
+      customerId: 'demo_cust_2',
+      customerName: 'Brian Ochieng',
+      cashierUid: params.actorUid,
+      cashierName: params.actorName.slice(0, 120),
+      status: 'completed',
+      voidReason: '',
+      voidedBy: '',
+      clientTimestamp: `${today}T09:30:00.000Z`,
+    },
+    {
+      id: 'demo_sale_2',
+      businessId: params.businessId,
+      branchId: params.branchId,
+      receiptNumber: 'DEMO-0002',
+      items: [
+        {
+          productId: p3.id,
+          name: p3.name,
+          qty: 2,
+          unitPrice: p3.sellingPrice,
+          buyingPrice: p3.buyingPrice,
+          discount: 20,
+          total: p3.sellingPrice * 2 - 20,
+          unit: p3.unit,
+          isCyber: false,
+        },
+      ],
+      subtotal: p3.sellingPrice * 2,
+      discountTotal: 20,
+      vatAmount: 0,
+      totalAmount: p3.sellingPrice * 2 - 20,
+      profitTotal: (p3.sellingPrice - p3.buyingPrice) * 2 - 20,
+      paymentMethod: 'cash',
+      paymentSplit: {
+        cash: p3.sellingPrice * 2 - 20,
+        mpesa: 0,
+        card: 0,
+        credit: 0,
+      },
+      mpesaRef: '',
+      amountPaid: p3.sellingPrice * 2,
+      changeGiven: 20,
+      customerId: '',
+      customerName: 'Walk-in Customer',
+      cashierUid: params.actorUid,
+      cashierName: params.actorName.slice(0, 120),
+      status: 'completed',
+      voidReason: '',
+      voidedBy: '',
+      clientTimestamp: `${yesterday}T11:15:00.000Z`,
+      promotionName: 'Weekend Promo',
+    },
+    {
+      id: 'demo_sale_3',
+      businessId: params.businessId,
+      branchId: params.branchId,
+      receiptNumber: 'DEMO-0003',
+      items: [
+        {
+          productId: p1.id,
+          name: p1.name,
+          qty: 4,
+          unitPrice: p1.sellingPrice,
+          buyingPrice: p1.buyingPrice,
+          discount: 0,
+          total: p1.sellingPrice * 4,
+          unit: p1.unit,
+          isCyber: false,
+        },
+      ],
+      subtotal: p1.sellingPrice * 4,
+      discountTotal: 0,
+      vatAmount: 0,
+      totalAmount: p1.sellingPrice * 4,
+      profitTotal: (p1.sellingPrice - p1.buyingPrice) * 4,
+      paymentMethod: 'credit',
+      paymentSplit: {
+        cash: 0,
+        mpesa: 0,
+        card: 0,
+        credit: p1.sellingPrice * 4,
+      },
+      mpesaRef: '',
+      amountPaid: 0,
+      changeGiven: 0,
+      customerId: 'demo_cust_1',
+      customerName: 'Wanjiku Kamau',
+      cashierUid: params.actorUid,
+      cashierName: params.actorName.slice(0, 120),
+      status: 'completed',
+      voidReason: '',
+      voidedBy: '',
+      clientTimestamp: `${threeDaysAgo}T14:20:00.000Z`,
+    },
+  ];
+
+  for (const ds of demoSales) {
+    batch.set(doc(db, 'businesses', params.businessId, 'sales', ds.id), {
+      ...ds,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    writeSaleSummaryMutations({
+      mergeSet,
+      businessId: params.businessId,
+      sale: ds,
+      productsMap: demoProdMap,
+      direction: 1,
+    });
   }
 
   try {
@@ -4052,32 +4811,656 @@ export async function seedSampleBusinessData(params: {
       'DEMO_SEED',
       'business',
       params.businessId,
-      `Loaded sample ${params.businessType} catalog, customers, suppliers & expenses`
+      `Loaded sample ${params.businessType} catalog, multi-day sales, customers, suppliers & expenses`
     );
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `businesses/${params.businessId}`);
   }
 }
 
-export async function clearSampleBusinessData(businessId: string): Promise<void> {
+export async function clearSampleBusinessData(
+  businessId: string,
+  actorUid?: string,
+  actorName?: string
+): Promise<void> {
   const batch = writeBatch(db);
+  const mergeSet: MergeSetFn = (r, d) => batch.set(r, d, { merge: true });
+
+  // Reverse demo expenses & demo sales from pre-aggregated daily stats before deleting/voiding
   for (let i = 1; i <= 10; i++) {
-    batch.delete(doc(db, 'businesses', businessId, 'products', `demo_prod_${i}`));
-    batch.delete(doc(db, 'businesses', businessId, 'services', `demo_srv_${i}`));
-    batch.delete(doc(db, 'businesses', businessId, 'customers', `demo_cust_${i}`));
-    batch.delete(doc(db, 'businesses', businessId, 'suppliers', `demo_sup_${i}`));
+    try {
+      const expSnap = await getDoc(doc(db, 'businesses', businessId, 'expenses', `demo_exp_${i}`));
+      if (expSnap.exists()) {
+        const expData = expSnap.data() as Expense;
+        writeDailyStatDelta({
+          mergeSet,
+          businessId,
+          branchId: expData.branchId,
+          dateIso: getBusinessDateISO(expData.date),
+          deltas: { expensesTotal: -Number(expData.amount || 0) },
+        });
+      }
+    } catch {
+      // ignore offline read errors
+    }
+
+    try {
+      const saleSnap = await getDoc(doc(db, 'businesses', businessId, 'sales', `demo_sale_${i}`));
+      if (saleSnap.exists()) {
+        const saleData = saleSnap.data() as Sale;
+        if (saleData.status === 'completed') {
+          batch.update(doc(db, 'businesses', businessId, 'sales', `demo_sale_${i}`), {
+            status: 'voided',
+            voidReason: 'Cleared sample demo data',
+            voidedBy: actorUid || saleData.cashierUid,
+            updatedAt: serverTimestamp(),
+          });
+          writeSaleSummaryMutations({
+            mergeSet,
+            businessId,
+            sale: saleData,
+            productsMap: new Map(),
+            direction: -1,
+            countAsVoid: false,
+          });
+        }
+      }
+    } catch {
+      // ignore offline read errors
+    }
+
+    const archiveTargets: Array<[string, string]> = [
+      ['products', `demo_prod_${i}`],
+      ['services', `demo_srv_${i}`],
+      ['customers', `demo_cust_${i}`],
+      ['suppliers', `demo_sup_${i}`],
+      ['cyberStations', `demo_st_${i}`],
+    ];
+    for (const [col, docId] of archiveTargets) {
+      try {
+        const snap = await getDoc(doc(db, 'businesses', businessId, col, docId));
+        if (snap.exists()) {
+          batch.update(doc(db, 'businesses', businessId, col, docId), {
+            active: false,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } catch {
+        // ignore missing or offline read
+      }
+    }
     batch.delete(doc(db, 'businesses', businessId, 'expenses', `demo_exp_${i}`));
-    batch.delete(doc(db, 'businesses', businessId, 'cyberStations', `demo_st_${i}`));
     batch.delete(doc(db, 'businesses', businessId, 'cyberPackages', `demo_pkg_${i}`));
   }
   for (const s of KENYAN_CYBER_DEFAULT_SERVICES) {
-    batch.delete(doc(db, 'businesses', businessId, 'services', s.id));
+    try {
+      const sSnap = await getDoc(doc(db, 'businesses', businessId, 'services', s.id));
+      if (sSnap.exists()) {
+        batch.update(doc(db, 'businesses', businessId, 'services', s.id), {
+          active: false,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch {
+      // ignore missing
+    }
   }
   try {
     notifyPendingWrite(1);
     await batch.commit();
+    if (actorUid && actorName) {
+      await logAudit(
+        businessId,
+        actorUid,
+        actorName,
+        'DEMO_CLEARED',
+        'business',
+        businessId,
+        'Cleared sample demo catalog, expenses & demo sales'
+      );
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `businesses/${businessId}`);
+  }
+}
+
+// ============================================================================
+// STAGE 4: REPORTS QUERIES, DAILY CLOSING REPORTS & SUMMARY REBUILD
+// ============================================================================
+export async function fetchDailyStatsRange(params: {
+  businessId: string;
+  branchId: string;
+  startDate: string;
+  endDate: string;
+}): Promise<DailyStat[]> {
+  try {
+    const snap = await getDocs(
+      query(
+        collection(db, 'businesses', params.businessId, 'dailyStats'),
+        where('date', '>=', params.startDate),
+        where('date', '<=', params.endDate)
+      )
+    );
+    const rows = snap.docs.map((d) => d.data() as DailyStat);
+    return rows
+      .filter((r) => params.branchId === 'ALL' || r.branchId === params.branchId)
+      .sort((a, b) => a.date.localeCompare(b.date));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, `businesses/${params.businessId}/dailyStats`);
+  }
+}
+
+export async function fetchDailyProductStatsRange(params: {
+  businessId: string;
+  branchId: string;
+  startDate: string;
+  endDate: string;
+}): Promise<DailyProductStat[]> {
+  try {
+    const snap = await getDocs(
+      query(
+        collection(db, 'businesses', params.businessId, 'dailyProductStats'),
+        where('date', '>=', params.startDate),
+        where('date', '<=', params.endDate)
+      )
+    );
+    const rows = snap.docs.map((d) => d.data() as DailyProductStat);
+    return rows.filter((r) => params.branchId === 'ALL' || r.branchId === params.branchId);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, `businesses/${params.businessId}/dailyProductStats`);
+  }
+}
+
+export async function fetchDailyStaffStatsRange(params: {
+  businessId: string;
+  branchId: string;
+  startDate: string;
+  endDate: string;
+}): Promise<DailyStaffStat[]> {
+  try {
+    const snap = await getDocs(
+      query(
+        collection(db, 'businesses', params.businessId, 'dailyStaffStats'),
+        where('date', '>=', params.startDate),
+        where('date', '<=', params.endDate)
+      )
+    );
+    const rows = snap.docs.map((d) => d.data() as DailyStaffStat);
+    return rows.filter((r) => params.branchId === 'ALL' || r.branchId === params.branchId);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, `businesses/${params.businessId}/dailyStaffStats`);
+  }
+}
+
+export async function fetchDetailedSalesForDay(params: {
+  businessId: string;
+  branchId: string;
+  dateIso: string;
+  timezone?: string;
+  pageSize?: number;
+  cursor?: QueryDocumentSnapshot<DocumentData> | null;
+}): Promise<{
+  sales: Sale[];
+  lastDoc: QueryDocumentSnapshot<DocumentData> | null;
+  hasMore: boolean;
+}> {
+  const tz = params.timezone || DEFAULT_BUSINESS_TIMEZONE;
+  const pageSize = Math.min(100, Math.max(10, params.pageSize || 25));
+  const dayStartUtc = new Date(new Date(`${params.dateIso}T00:00:00.000Z`).getTime() - 6 * 3600 * 1000).toISOString();
+  const dayEndUtc = new Date(new Date(`${params.dateIso}T23:59:59.999Z`).getTime() + 6 * 3600 * 1000).toISOString();
+
+  try {
+    const constraints = [
+      where('clientTimestamp', '>=', dayStartUtc),
+      where('clientTimestamp', '<=', dayEndUtc),
+      orderBy('clientTimestamp', 'desc'),
+      ...(params.cursor ? [startAfter(params.cursor)] : []),
+      limit(pageSize),
+    ];
+    const snap = await getDocs(
+      query(collection(db, 'businesses', params.businessId, 'sales'), ...constraints)
+    );
+    const docs = snap.docs;
+    const filtered = docs
+      .map((d) => d.data() as Sale)
+      .filter(
+        (s) =>
+          (params.branchId === 'ALL' || s.branchId === params.branchId) &&
+          getBusinessDateISO(s.clientTimestamp, tz) === params.dateIso
+      );
+    return {
+      sales: filtered,
+      lastDoc: docs.length > 0 ? docs[docs.length - 1] : null,
+      hasMore: docs.length === pageSize,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, `businesses/${params.businessId}/sales`);
+  }
+}
+
+export async function fetchDailyClosingReports(params: {
+  businessId: string;
+  branchId: string;
+  maxRows?: number;
+}): Promise<DailyClosingReport[]> {
+  try {
+    const snap = await getDocs(
+      query(
+        collection(db, 'businesses', params.businessId, 'dailyClosingReports'),
+        orderBy('date', 'desc'),
+        limit(params.maxRows || 60)
+      )
+    );
+    const rows = snap.docs.map((d) => d.data() as DailyClosingReport);
+    return rows.filter((r) => params.branchId === 'ALL' || r.branchId === params.branchId);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, `businesses/${params.businessId}/dailyClosingReports`);
+  }
+}
+
+export async function saveDailyClosingReport(params: {
+  businessId: string;
+  report: Omit<DailyClosingReport, 'id' | 'businessId' | 'createdAt' | 'updatedAt'>;
+}): Promise<string> {
+  const branchKey = sanitizeStatDocKeyPart(params.report.branchId);
+  const reportId = `${branchKey}_${toCompactDateKey(params.report.date)}`.slice(0, 128);
+  const ref = doc(db, 'businesses', params.businessId, 'dailyClosingReports', reportId);
+
+  try {
+    notifyPendingWrite(1);
+    let exists = false;
+    try {
+      const existingSnap = await getDoc(ref);
+      exists = existingSnap.exists();
+    } catch {
+      exists = false;
+    }
+
+    const basePayload = {
+      branchId: params.report.branchId,
+      branchName: params.report.branchName.slice(0, 120) || 'Main Branch',
+      date: params.report.date.slice(0, 20),
+      salesTotal: Number(params.report.salesTotal || 0),
+      transactionCount: Number(params.report.transactionCount || 0),
+      cashSales: Number(params.report.cashSales || 0),
+      mpesaSales: Number(params.report.mpesaSales || 0),
+      cardSales: Number(params.report.cardSales || 0),
+      creditSales: Number(params.report.creditSales || 0),
+      walletSales: Number(params.report.walletSales || 0),
+      expensesTotal: Number(params.report.expensesTotal || 0),
+      cashExpenses: Number(params.report.cashExpenses || 0),
+      debtPaymentsCash: Number(params.report.debtPaymentsCash || 0),
+      expectedCash: Number(params.report.expectedCash || 0),
+      countedCash: Number(params.report.countedCash || 0),
+      variance: Number(params.report.variance || 0),
+      topItems: (params.report.topItems || []).slice(0, 20),
+      lowStockCount: Math.max(0, Number(params.report.lowStockCount || 0)),
+      notes: (params.report.notes || '').slice(0, 400),
+      closedByUid: params.report.closedByUid,
+      closedByName: (params.report.closedByName || 'Manager').slice(0, 120),
+      closedAt: params.report.closedAt || new Date().toISOString(),
+    };
+
+    if (exists) {
+      await updateDoc(ref, {
+        ...basePayload,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        id: reportId,
+        businessId: params.businessId,
+        ...basePayload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    await logAudit(
+      params.businessId,
+      params.report.closedByUid,
+      params.report.closedByName,
+      'DAILY_CLOSING_SAVED',
+      'dailyClosingReport',
+      reportId,
+      `Closed day ${params.report.date} (${params.report.branchName}): Sales ${formatKES(basePayload.salesTotal)}, Expected Cash ${formatKES(basePayload.expectedCash)}, Counted ${formatKES(basePayload.countedCash)}, Variance ${basePayload.variance >= 0 ? '+' : ''}${formatKES(basePayload.variance)}`
+    );
+    return reportId;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `businesses/${params.businessId}/dailyClosingReports/${reportId}`);
+  }
+}
+
+export async function fetchAuditLogsFiltered(params: {
+  businessId: string;
+  maxRows?: number;
+}): Promise<AuditLog[]> {
+  try {
+    const snap = await getDocs(
+      query(
+        collection(db, 'businesses', params.businessId, 'auditLogs'),
+        orderBy('createdAt', 'desc'),
+        limit(params.maxRows || 300)
+      )
+    );
+    return snap.docs.map((d) => d.data() as AuditLog);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, `businesses/${params.businessId}/auditLogs`);
+  }
+}
+
+export async function rebuildBusinessSummaries(params: {
+  businessId: string;
+  timezone?: string;
+  actorUid: string;
+  actorName: string;
+  onProgress?: (pct: number, message: string) => void;
+}): Promise<{
+  dailyDocs: number;
+  productDocs: number;
+  staffDocs: number;
+  salesScanned: number;
+}> {
+  const tz = params.timezone || DEFAULT_BUSINESS_TIMEZONE;
+  const notify = (pct: number, message: string) => params.onProgress?.(pct, message);
+
+  try {
+    notify(5, 'Reading products & operational records...');
+    const [
+      productsSnap,
+      salesSnap,
+      expensesSnap,
+      movementsSnap,
+      debtSnap,
+      spaySnap,
+      sessionsSnap,
+      printSnap,
+    ] = await Promise.all([
+      getDocs(collection(db, 'businesses', params.businessId, 'products')),
+      getDocs(collection(db, 'businesses', params.businessId, 'sales')),
+      getDocs(collection(db, 'businesses', params.businessId, 'expenses')),
+      getDocs(collection(db, 'businesses', params.businessId, 'stockMovements')),
+      getDocs(collection(db, 'businesses', params.businessId, 'debtPayments')),
+      getDocs(collection(db, 'businesses', params.businessId, 'supplierPayments')),
+      getDocs(collection(db, 'businesses', params.businessId, 'cyberSessions')),
+      getDocs(collection(db, 'businesses', params.businessId, 'printJobs')),
+    ]);
+
+    notify(30, 'Aggregating sales, expenses, stock & cyber stats...');
+    const productsMap = new Map<string, Product>();
+    for (const d of productsSnap.docs) {
+      const p = d.data() as Product;
+      productsMap.set(p.id, p);
+    }
+
+    const dailyMap = new Map<string, Required<Omit<DailyStat, 'updatedAt'>>>();
+    const prodMap = new Map<string, Required<Omit<DailyProductStat, 'updatedAt'>>>();
+    const staffMap = new Map<string, Required<Omit<DailyStaffStat, 'updatedAt'>>>();
+
+    const getOrInitDaily = (branchId: string, dateIso: string) => {
+      const cleanBranch = sanitizeStatDocKeyPart(branchId);
+      const id = `${cleanBranch}_${toCompactDateKey(dateIso)}`.slice(0, 128);
+      let cur = dailyMap.get(id);
+      if (!cur) {
+        cur = {
+          id,
+          businessId: params.businessId,
+          branchId,
+          date: dateIso,
+          salesTotal: 0,
+          transactionCount: 0,
+          costOfGoods: 0,
+          grossProfit: 0,
+          discountsTotal: 0,
+          vatTotal: 0,
+          voidsCount: 0,
+          voidsTotal: 0,
+          cashTotal: 0,
+          mpesaTotal: 0,
+          cardTotal: 0,
+          creditTotal: 0,
+          walletTotal: 0,
+          expensesTotal: 0,
+          cyberTimeRevenue: 0,
+          servicesRevenue: 0,
+          itemsRevenue: 0,
+          pagesPrinted: 0,
+          cyberSessionsCount: 0,
+          debtPaymentsTotal: 0,
+          supplierPaymentsTotal: 0,
+          stockMovementsCount: 0,
+        };
+        dailyMap.set(id, cur);
+      }
+      return cur;
+    };
+
+    const getOrInitStaff = (branchId: string, dateIso: string, uid: string, staffName: string) => {
+      const id = `${sanitizeStatDocKeyPart(branchId)}_${toCompactDateKey(dateIso)}_${sanitizeStatDocKeyPart(uid)}`.slice(0, 128);
+      let cur = staffMap.get(id);
+      if (!cur) {
+        cur = {
+          id,
+          businessId: params.businessId,
+          branchId,
+          date: dateIso,
+          uid,
+          staffName: (staffName || 'Staff').slice(0, 120) || 'Staff',
+          salesCount: 0,
+          salesTotal: 0,
+          voidsCount: 0,
+          voidsTotal: 0,
+          discountsTotal: 0,
+          pagesPrinted: 0,
+          cyberSessionsCount: 0,
+        };
+        staffMap.set(id, cur);
+      }
+      return cur;
+    };
+
+    let salesScanned = 0;
+    for (const d of salesSnap.docs) {
+      const sale = d.data() as Sale;
+      if (sale.status === 'held') continue;
+      salesScanned += 1;
+      const dateIso = getBusinessDateISO(sale.clientTimestamp, tz);
+      const daily = getOrInitDaily(sale.branchId, dateIso);
+      const staff = getOrInitStaff(sale.branchId, dateIso, sale.cashierUid, sale.cashierName);
+      const total = Number(sale.totalAmount || 0);
+
+      if (sale.status === 'voided') {
+        daily.voidsCount += 1;
+        daily.voidsTotal += total;
+        staff.voidsCount += 1;
+        staff.voidsTotal += total;
+        continue;
+      }
+
+      if (sale.status !== 'completed') continue;
+
+      const splits = extractSalePaymentSplits(sale);
+      const cats = splitSaleRevenueCategories(sale);
+      daily.salesTotal += total;
+      daily.transactionCount += 1;
+      daily.costOfGoods += cats.costOfGoods;
+      daily.grossProfit += Number(sale.profitTotal || 0);
+      daily.discountsTotal += Number(sale.discountTotal || 0);
+      daily.vatTotal += Number(sale.vatAmount || 0);
+      daily.cashTotal += splits.cash;
+      daily.mpesaTotal += splits.mpesa;
+      daily.cardTotal += splits.card;
+      daily.creditTotal += splits.credit;
+      daily.walletTotal += splits.wallet;
+      daily.cyberTimeRevenue += cats.cyberTimeRevenue;
+      daily.servicesRevenue += cats.servicesRevenue;
+      daily.itemsRevenue += cats.itemsRevenue;
+
+      staff.salesCount += 1;
+      staff.salesTotal += total;
+      staff.discountsTotal += Number(sale.discountTotal || 0);
+
+      for (const it of sale.items || []) {
+        const pid = (it.productId || 'misc').slice(0, 128);
+        const prod = productsMap.get(pid);
+        const statId = `${sanitizeStatDocKeyPart(sale.branchId)}_${toCompactDateKey(dateIso)}_${sanitizeStatDocKeyPart(pid)}`.slice(0, 128);
+        let pStat = prodMap.get(statId);
+        if (!pStat) {
+          pStat = {
+            id: statId,
+            businessId: params.businessId,
+            branchId: sale.branchId,
+            date: dateIso,
+            productId: pid,
+            productName: (it.name || 'Item').slice(0, 150) || 'Item',
+            category:
+              (prod?.category ||
+                (it.isCyber
+                  ? pid.startsWith('cyber_time_')
+                    ? 'Station Time'
+                    : 'Cyber Services'
+                  : 'General')).slice(0, 80) || 'General',
+            isCyber: Boolean(it.isCyber),
+            qtySold: 0,
+            revenue: 0,
+            costOfGoods: 0,
+            discountTotal: 0,
+          };
+          prodMap.set(statId, pStat);
+        }
+        pStat.qtySold += Number(it.qty || 0);
+        pStat.revenue += Number(it.total || 0);
+        pStat.costOfGoods += Number(it.buyingPrice || 0) * Number(it.qty || 0);
+        pStat.discountTotal += Number(it.discount || 0);
+      }
+    }
+
+    for (const d of expensesSnap.docs) {
+      const ex = d.data() as Expense;
+      const dateIso = getBusinessDateISO(ex.date, tz);
+      const daily = getOrInitDaily(ex.branchId, dateIso);
+      daily.expensesTotal += Number(ex.amount || 0);
+    }
+
+    for (const d of movementsSnap.docs) {
+      const mv = d.data() as StockMovement;
+      const dt = mv.createdAt?.toDate?.() || new Date();
+      const dateIso = getBusinessDateISO(dt, tz);
+      const daily = getOrInitDaily(mv.branchId, dateIso);
+      daily.stockMovementsCount += 1;
+    }
+
+    for (const d of debtSnap.docs) {
+      const dp = d.data() as DebtPayment;
+      const dt = dp.createdAt?.toDate?.() || new Date();
+      const dateIso = getBusinessDateISO(dt, tz);
+      const daily = getOrInitDaily(dp.branchId, dateIso);
+      daily.debtPaymentsTotal += Number(dp.amount || 0);
+    }
+
+    // Attribute supplier payments to main/first branch or recorded branch if present
+    const firstBranchId = salesSnap.docs[0]?.data()?.branchId || expensesSnap.docs[0]?.data()?.branchId || '';
+    if (firstBranchId) {
+      for (const d of spaySnap.docs) {
+        const sp = d.data() as SupplierPayment;
+        const dt = sp.createdAt?.toDate?.() || new Date();
+        const dateIso = getBusinessDateISO(dt, tz);
+        const daily = getOrInitDaily(firstBranchId, dateIso);
+        daily.supplierPaymentsTotal += Number(sp.amount || 0);
+      }
+    }
+
+    for (const d of sessionsSnap.docs) {
+      const cs = d.data() as CyberSession;
+      if (cs.status !== 'paid' && cs.status !== 'completed' && cs.status !== 'pending_payment') continue;
+      const dateIso = getBusinessDateISO(cs.endedAt || cs.startedAt, tz);
+      const daily = getOrInitDaily(cs.branchId, dateIso);
+      daily.cyberSessionsCount += 1;
+      if (cs.attendantUid) {
+        const staff = getOrInitStaff(cs.branchId, dateIso, cs.attendantUid, cs.attendantName);
+        staff.cyberSessionsCount += 1;
+      }
+    }
+
+    for (const d of printSnap.docs) {
+      const pj = d.data() as PrintJob;
+      const dateIso = getBusinessDateISO(pj.date, tz);
+      const daily = getOrInitDaily(pj.branchId, dateIso);
+      daily.pagesPrinted += Number(pj.pages || 0);
+      if (pj.attendantUid) {
+        const staff = getOrInitStaff(pj.branchId, dateIso, pj.attendantUid, pj.attendantName);
+        staff.pagesPrinted += Number(pj.pages || 0);
+      }
+    }
+
+    notify(55, 'Clearing stale summary documents...');
+    const [oldDailySnap, oldProdSnap, oldStaffSnap] = await Promise.all([
+      getDocs(collection(db, 'businesses', params.businessId, 'dailyStats')),
+      getDocs(collection(db, 'businesses', params.businessId, 'dailyProductStats')),
+      getDocs(collection(db, 'businesses', params.businessId, 'dailyStaffStats')),
+    ]);
+
+    const deleteRefs = [
+      ...oldDailySnap.docs.map((d) => d.ref),
+      ...oldProdSnap.docs.map((d) => d.ref),
+      ...oldStaffSnap.docs.map((d) => d.ref),
+    ];
+    for (let i = 0; i < deleteRefs.length; i += 350) {
+      const chunk = deleteRefs.slice(i, i + 350);
+      const batch = writeBatch(db);
+      for (const ref of chunk) batch.delete(ref);
+      await batch.commit();
+    }
+
+    notify(75, 'Writing recalculated summary documents...');
+    const writeOps: Array<{ ref: ReturnType<typeof doc>; data: Record<string, unknown> }> = [];
+    for (const row of dailyMap.values()) {
+      writeOps.push({
+        ref: doc(db, 'businesses', params.businessId, 'dailyStats', row.id),
+        data: { ...row, updatedAt: serverTimestamp() },
+      });
+    }
+    for (const row of prodMap.values()) {
+      writeOps.push({
+        ref: doc(db, 'businesses', params.businessId, 'dailyProductStats', row.id),
+        data: { ...row, updatedAt: serverTimestamp() },
+      });
+    }
+    for (const row of staffMap.values()) {
+      writeOps.push({
+        ref: doc(db, 'businesses', params.businessId, 'dailyStaffStats', row.id),
+        data: { ...row, updatedAt: serverTimestamp() },
+      });
+    }
+
+    for (let i = 0; i < writeOps.length; i += 350) {
+      const chunk = writeOps.slice(i, i + 350);
+      const batch = writeBatch(db);
+      for (const op of chunk) batch.set(op.ref, op.data);
+      await batch.commit();
+      const pct = 75 + Math.round(((i + chunk.length) / Math.max(1, writeOps.length)) * 20);
+      notify(Math.min(96, pct), `Saved ${Math.min(i + chunk.length, writeOps.length)} / ${writeOps.length} summary records...`);
+    }
+
+    await logAudit(
+      params.businessId,
+      params.actorUid,
+      params.actorName,
+      'REBUILD_SUMMARIES',
+      'business',
+      params.businessId,
+      `Rebuilt ${dailyMap.size} daily, ${prodMap.size} product & ${staffMap.size} staff summary docs from ${salesScanned} sales`
+    );
+    notify(100, 'Summaries rebuilt cleanly.');
+
+    return {
+      dailyDocs: dailyMap.size,
+      productDocs: prodMap.size,
+      staffDocs: staffMap.size,
+      salesScanned,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `businesses/${params.businessId}/dailyStats`);
   }
 }
 
@@ -4107,6 +5490,8 @@ export async function exportBusinessSnapshot(businessId: string): Promise<Record
     'staffHR',
     'staffSchedules',
     'payrollNotes',
+    'dailyStats',
+    'dailyClosingReports',
   ];
   const out: Record<string, unknown[]> = {};
   for (const colName of colNames) {
@@ -4116,4 +5501,207 @@ export async function exportBusinessSnapshot(businessId: string): Promise<Record
     out[colName] = snap.docs.map((d) => d.data());
   }
   return out;
+}
+
+export async function fetchPlatformConfig(): Promise<PlatformConfig> {
+  try {
+    const snap = await getDoc(doc(db, 'platform', 'config'));
+    if (snap.exists()) {
+      return snap.data() as PlatformConfig;
+    }
+  } catch {
+    // fallback default
+  }
+  return {
+    id: 'config',
+    offlineGraceHours: 48,
+    updatedAt: null,
+    updatedBy: 'system',
+  };
+}
+
+export async function savePlatformConfig(params: {
+  offlineGraceHours: number;
+  adminUid: string;
+  adminName: string;
+}): Promise<void> {
+  const safeHours = Math.max(0, Math.min(168, Math.round(params.offlineGraceHours)));
+  try {
+    await setDoc(doc(db, 'platform', 'config'), {
+      id: 'config',
+      offlineGraceHours: safeHours,
+      updatedAt: serverTimestamp(),
+      updatedBy: params.adminUid,
+    });
+    await logAdminAudit({
+      actorUid: params.adminUid,
+      actorName: params.adminName,
+      action: 'UPDATE_PLATFORM_CONFIG',
+      details: `Set offline subscription grace period to ${safeHours} hour(s)`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'platform/config');
+  }
+}
+
+export async function fetchAdminAuditLogs(limitCount = 120): Promise<AdminAuditLog[]> {
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'adminAuditLogs'), orderBy('createdAt', 'desc'), limit(limitCount))
+    );
+    return snap.docs.map((d) => d.data() as AdminAuditLog);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'adminAuditLogs');
+  }
+}
+
+export async function fetchRecentErrorLogs(limitCount = 50): Promise<ErrorLogEntry[]> {
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'errorLogs'), orderBy('createdAt', 'desc'), limit(limitCount))
+    );
+    return snap.docs.map((d) => d.data() as ErrorLogEntry);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'errorLogs');
+  }
+}
+
+export async function fetchBusinessClosureRequest(businessId: string): Promise<ClosureRequest | null> {
+  try {
+    const snap = await getDoc(doc(db, 'closureRequests', businessId));
+    return snap.exists() ? (snap.data() as ClosureRequest) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchAllClosureRequests(): Promise<ClosureRequest[]> {
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'closureRequests'), orderBy('createdAt', 'desc'), limit(100))
+    );
+    return snap.docs.map((d) => d.data() as ClosureRequest);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'closureRequests');
+  }
+}
+
+export async function submitBusinessClosureRequest(params: {
+  business: Business;
+  requestedByUid: string;
+  requestedByName: string;
+  reason: string;
+  lastExportedAt: string;
+}): Promise<void> {
+  if (!params.lastExportedAt) {
+    throw new Error('Please export your full business data first before requesting account closure.');
+  }
+  const ref = doc(db, 'closureRequests', params.business.id);
+  try {
+    const batch = writeBatch(db);
+    batch.set(ref, {
+      id: params.business.id,
+      businessId: params.business.id,
+      businessName: params.business.name.slice(0, 150),
+      requestedByUid: params.requestedByUid,
+      requestedByName: params.requestedByName.slice(0, 120),
+      reason: (params.reason || 'Owner requested account closure').slice(0, 400),
+      lastExportedAt: params.lastExportedAt.slice(0, 40),
+      status: 'pending',
+      confirmedByUid: '',
+      confirmedAt: '',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    batch.update(doc(db, 'businesses', params.business.id), {
+      closureRequested: true,
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+    await logAudit(
+      params.business.id,
+      params.requestedByUid,
+      params.requestedByName,
+      'CLOSURE_REQUESTED',
+      'business',
+      params.business.id,
+      `Submitted closure request after exporting data (${params.lastExportedAt})`
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `closureRequests/${params.business.id}`);
+  }
+}
+
+export async function confirmBusinessClosure(params: {
+  request: ClosureRequest;
+  adminUid: string;
+  adminName: string;
+}): Promise<void> {
+  const closedAt = new Date().toISOString();
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'closureRequests', params.request.businessId), {
+    status: 'confirmed',
+    confirmedByUid: params.adminUid,
+    confirmedAt: closedAt,
+    updatedAt: serverTimestamp(),
+  });
+  batch.update(doc(db, 'businesses', params.request.businessId), {
+    closureRequested: true,
+    closedAt,
+    updatedAt: serverTimestamp(),
+  });
+  batch.update(doc(db, 'businesses', params.request.businessId, 'subscription', 'current'), {
+    status: 'locked',
+    manualLocked: true,
+    updatedAt: serverTimestamp(),
+    updatedBy: params.adminUid,
+  });
+  try {
+    await batch.commit();
+    await logAdminAudit({
+      actorUid: params.adminUid,
+      actorName: params.adminName,
+      action: 'CLOSURE_CONFIRMED',
+      targetBusinessId: params.request.businessId,
+      targetBusinessName: params.request.businessName,
+      details: `Confirmed owner closure request (last export ${params.request.lastExportedAt}) & locked account`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `closureRequests/${params.request.businessId}`);
+  }
+}
+
+export async function fetchPaginatedBusinessCollection<T>(params: {
+  businessId: string;
+  collectionName: string;
+  orderField?: string;
+  pageSize?: number;
+  cursor?: QueryDocumentSnapshot<DocumentData> | null;
+}): Promise<{ items: T[]; lastDoc: QueryDocumentSnapshot<DocumentData> | null; hasMore: boolean }> {
+  const pageSize = params.pageSize ?? 50;
+  const orderField = params.orderField ?? 'createdAt';
+  try {
+    const baseQuery = params.cursor
+      ? query(
+          collection(db, 'businesses', params.businessId, params.collectionName),
+          orderBy(orderField, 'desc'),
+          startAfter(params.cursor),
+          limit(pageSize + 1)
+        )
+      : query(
+          collection(db, 'businesses', params.businessId, params.collectionName),
+          orderBy(orderField, 'desc'),
+          limit(pageSize + 1)
+        );
+    const snap = await getDocs(baseQuery);
+    const hasMore = snap.docs.length > pageSize;
+    const docs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
+    return {
+      items: docs.map((d) => d.data() as T),
+      lastDoc: docs.length > 0 ? docs[docs.length - 1] : null,
+      hasMore,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, `businesses/${params.businessId}/${params.collectionName}`);
+  }
 }

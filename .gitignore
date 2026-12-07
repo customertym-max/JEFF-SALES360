@@ -1,8 +1,14 @@
 node_modules/
 build/
 dist/
+dev-dist/
 coverage/
 .DS_Store
 *.log
-.env*
+.env
+.env.*
 !.env.example
+.firebase/
+.vercel/
+firestore-debug.log
+ui-debug.log

@@ -21,8 +21,10 @@ import {
   CyberSession,
   CyberStation,
   CyberVoucher,
+  DatePresetId,
   formatKES,
   PrintJob,
+  ReportId,
   Sale,
 } from '../types';
 
@@ -36,6 +38,7 @@ export const CyberDashboardPage: React.FC<{
   attendance: AttendanceRecord[];
   members: BusinessMember[];
   onNavigate: (tab: string) => void;
+  onOpenReport?: (report: ReportId, preset?: DatePresetId) => void;
 }> = ({
   stations,
   sessions,
@@ -46,6 +49,7 @@ export const CyberDashboardPage: React.FC<{
   attendance,
   members,
   onNavigate,
+  onOpenReport,
 }) => {
   const { business, activeBranchId, user, member, permissions, adminViewBusinessId } = useAuth();
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -512,8 +516,17 @@ export const CyberDashboardPage: React.FC<{
               <div className="text-2xl font-extrabold font-mono tabular-nums">
                 {formatKES(managerStats.totalCyberToday)}
               </div>
-              <div className="text-[11px] text-blue-200">
-                Peak hour: {managerStats.peakHourText}
+              <div className="flex items-center justify-between gap-2 text-[11px] text-blue-200">
+                <span>Peak: {managerStats.peakHourText}</span>
+                {onOpenReport && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenReport('cyber_revenue', 'today')}
+                    className="font-semibold text-white hover:underline whitespace-nowrap"
+                  >
+                    View report
+                  </button>
+                )}
               </div>
             </div>
 
@@ -525,8 +538,17 @@ export const CyberDashboardPage: React.FC<{
               <div className="text-xl font-extrabold font-mono text-slate-900 dark:text-white tabular-nums">
                 {formatKES(managerStats.stationTimeRevenue)}
               </div>
-              <div className="text-[11px] text-slate-500">
-                {managerStats.hoursUsed} station hrs used today
+              <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500">
+                <span>{managerStats.hoursUsed} station hrs today</span>
+                {onOpenReport && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenReport('cyber_utilization', 'today')}
+                    className="font-semibold text-blue-900 dark:text-blue-400 hover:underline whitespace-nowrap"
+                  >
+                    View report
+                  </button>
+                )}
               </div>
             </div>
 
@@ -538,8 +560,17 @@ export const CyberDashboardPage: React.FC<{
               <div className="text-xl font-extrabold font-mono text-green-600 tabular-nums">
                 {formatKES(managerStats.printRevenue)}
               </div>
-              <div className="text-[11px] text-slate-500">
-                {managerStats.pagesPrintedToday} pages logged today
+              <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500">
+                <span>{managerStats.pagesPrintedToday} pages today</span>
+                {onOpenReport && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenReport('cyber_print_jobs', 'today')}
+                    className="font-semibold text-blue-900 dark:text-blue-400 hover:underline whitespace-nowrap"
+                  >
+                    View report
+                  </button>
+                )}
               </div>
             </div>
 
@@ -551,8 +582,17 @@ export const CyberDashboardPage: React.FC<{
               <div className="text-xl font-extrabold font-mono text-slate-900 dark:text-white tabular-nums">
                 {formatKES(managerStats.packagesRevenue + managerStats.otherServicesRevenue)}
               </div>
-              <div className="text-[11px] text-slate-500">
-                {managerStats.packagesSoldCount} bundles sold · Retail {formatKES(managerStats.retailRevenue)}
+              <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500">
+                <span>{managerStats.packagesSoldCount} bundles · Retail {formatKES(managerStats.retailRevenue)}</span>
+                {onOpenReport && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenReport('cyber_packages_wallet', 'today')}
+                    className="font-semibold text-blue-900 dark:text-blue-400 hover:underline whitespace-nowrap"
+                  >
+                    View report
+                  </button>
+                )}
               </div>
             </div>
           </div>
@@ -615,11 +655,22 @@ export const CyberDashboardPage: React.FC<{
 
             {/* Revenue by Attendant Today */}
             <div className="lg:col-span-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 space-y-3">
-              <div className="flex items-center gap-2">
-                <Users className="w-4 h-4 text-blue-900 dark:text-blue-400" />
-                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                  Staff Activity Today
-                </h3>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Users className="w-4 h-4 text-blue-900 dark:text-blue-400" />
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                    Staff Activity Today
+                  </h3>
+                </div>
+                {onOpenReport && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenReport('staff_reports', 'today')}
+                    className="text-xs font-semibold text-blue-900 dark:text-blue-400 hover:underline"
+                  >
+                    View report
+                  </button>
+                )}
               </div>
               {managerStats.attendantRows.length === 0 ? (
                 <div className="py-8 text-center text-xs text-slate-500">

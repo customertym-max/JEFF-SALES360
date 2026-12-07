@@ -90,6 +90,10 @@
         "logoUrl": { "type": "string", "maxLength": 150000 },
         "ownerUid": { "type": "string", "maxLength": 128 },
         "settings": { "type": "object" },
+        "lastLoginAt": { "type": "string", "maxLength": 40 },
+        "lastSaleAt": { "type": "string", "maxLength": 40 },
+        "closureRequested": { "type": "boolean" },
+        "closedAt": { "type": "string", "maxLength": 40 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -773,6 +777,188 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["code", "businessId", "paymentId", "createdAt"]
+    },
+    "DailyStat": {
+      "title": "DailyStat",
+      "description": "Pre-aggregated daily branch totals updated inside transactions/batches.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "date": { "type": "string", "maxLength": 20 },
+        "salesTotal": { "type": "number" },
+        "transactionCount": { "type": "number" },
+        "costOfGoods": { "type": "number" },
+        "grossProfit": { "type": "number" },
+        "discountsTotal": { "type": "number" },
+        "vatTotal": { "type": "number" },
+        "voidsCount": { "type": "number" },
+        "voidsTotal": { "type": "number" },
+        "cashTotal": { "type": "number" },
+        "mpesaTotal": { "type": "number" },
+        "cardTotal": { "type": "number" },
+        "creditTotal": { "type": "number" },
+        "walletTotal": { "type": "number" },
+        "expensesTotal": { "type": "number" },
+        "cyberTimeRevenue": { "type": "number" },
+        "servicesRevenue": { "type": "number" },
+        "itemsRevenue": { "type": "number" },
+        "pagesPrinted": { "type": "number" },
+        "cyberSessionsCount": { "type": "number" },
+        "debtPaymentsTotal": { "type": "number" },
+        "supplierPaymentsTotal": { "type": "number" },
+        "stockMovementsCount": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "branchId", "date", "updatedAt"]
+    },
+    "DailyProductStat": {
+      "title": "DailyProductStat",
+      "description": "Pre-aggregated daily quantity and revenue per product or service.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "date": { "type": "string", "maxLength": 20 },
+        "productId": { "type": "string", "maxLength": 128 },
+        "productName": { "type": "string", "maxLength": 150 },
+        "category": { "type": "string", "maxLength": 80 },
+        "isCyber": { "type": "boolean" },
+        "qtySold": { "type": "number" },
+        "revenue": { "type": "number" },
+        "costOfGoods": { "type": "number" },
+        "discountTotal": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "branchId", "date", "productId", "productName", "category", "isCyber", "updatedAt"]
+    },
+    "DailyStaffStat": {
+      "title": "DailyStaffStat",
+      "description": "Pre-aggregated daily sales, voids, discounts, and cyber counters per staff member.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "date": { "type": "string", "maxLength": 20 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "staffName": { "type": "string", "maxLength": 120 },
+        "salesCount": { "type": "number" },
+        "salesTotal": { "type": "number" },
+        "voidsCount": { "type": "number" },
+        "voidsTotal": { "type": "number" },
+        "discountsTotal": { "type": "number" },
+        "pagesPrinted": { "type": "number" },
+        "cyberSessionsCount": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "branchId", "date", "uid", "staffName", "updatedAt"]
+    },
+    "DailyClosingReport": {
+      "title": "DailyClosingReport",
+      "description": "Saved one-page end-of-day closing report.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "branchName": { "type": "string", "maxLength": 120 },
+        "date": { "type": "string", "maxLength": 20 },
+        "salesTotal": { "type": "number" },
+        "transactionCount": { "type": "number" },
+        "cashSales": { "type": "number" },
+        "mpesaSales": { "type": "number" },
+        "cardSales": { "type": "number" },
+        "creditSales": { "type": "number" },
+        "walletSales": { "type": "number" },
+        "expensesTotal": { "type": "number" },
+        "cashExpenses": { "type": "number" },
+        "debtPaymentsCash": { "type": "number" },
+        "expectedCash": { "type": "number" },
+        "countedCash": { "type": "number" },
+        "variance": { "type": "number" },
+        "topItems": { "type": "array" },
+        "lowStockCount": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 400 },
+        "closedByUid": { "type": "string", "maxLength": 128 },
+        "closedByName": { "type": "string", "maxLength": 120 },
+        "closedAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id", "businessId", "branchId", "branchName", "date", "salesTotal",
+        "transactionCount", "cashSales", "mpesaSales", "cardSales", "creditSales",
+        "walletSales", "expensesTotal", "cashExpenses", "debtPaymentsCash",
+        "expectedCash", "countedCash", "variance", "topItems", "lowStockCount",
+        "notes", "closedByUid", "closedByName", "closedAt", "createdAt", "updatedAt"
+      ]
+    },
+    "PlatformConfig": {
+      "title": "PlatformConfig",
+      "description": "Global platform configuration including offline subscription grace hours.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 40 },
+        "offlineGraceHours": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "offlineGraceHours", "updatedAt", "updatedBy"]
+    },
+    "AdminAuditLog": {
+      "title": "AdminAuditLog",
+      "description": "Immutable super admin audit trail for subscription approvals, locks, config changes, and closure confirmations.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "actorName": { "type": "string", "maxLength": 120 },
+        "action": { "type": "string", "maxLength": 80 },
+        "targetBusinessId": { "type": "string", "maxLength": 128 },
+        "targetBusinessName": { "type": "string", "maxLength": 150 },
+        "details": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "actorUid", "actorName", "action", "targetBusinessId", "targetBusinessName", "details", "createdAt"]
+    },
+    "ErrorLog": {
+      "title": "ErrorLog",
+      "description": "Sanitized client runtime error log (no PII) for platform health monitoring.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "route": { "type": "string", "maxLength": 120 },
+        "message": { "type": "string", "maxLength": 300 },
+        "appVersion": { "type": "string", "maxLength": 40 },
+        "platform": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "businessId", "route", "message", "appVersion", "platform", "createdAt"]
+    },
+    "ClosureRequest": {
+      "title": "ClosureRequest",
+      "description": "Owner-initiated business account closure request requiring prior export and super admin confirmation.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "businessName": { "type": "string", "maxLength": 150 },
+        "requestedByUid": { "type": "string", "maxLength": 128 },
+        "requestedByName": { "type": "string", "maxLength": 120 },
+        "reason": { "type": "string", "maxLength": 400 },
+        "lastExportedAt": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["pending", "confirmed", "cancelled"] },
+        "confirmedByUid": { "type": "string", "maxLength": 128 },
+        "confirmedAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "businessName", "requestedByUid", "requestedByName", "reason", "lastExportedAt", "status", "confirmedByUid", "confirmedAt", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -915,6 +1101,38 @@
     "/businesses/{businessId}/auditLogs/{logId}": {
       "schema": { "$ref": "#/entities/AuditLog" },
       "description": "Business security and activity audit logs."
+    },
+    "/businesses/{businessId}/dailyStats/{statId}": {
+      "schema": { "$ref": "#/entities/DailyStat" },
+      "description": "Pre-aggregated daily branch totals for fast reports."
+    },
+    "/businesses/{businessId}/dailyProductStats/{statId}": {
+      "schema": { "$ref": "#/entities/DailyProductStat" },
+      "description": "Pre-aggregated daily product and service quantity and revenue summaries."
+    },
+    "/businesses/{businessId}/dailyStaffStats/{statId}": {
+      "schema": { "$ref": "#/entities/DailyStaffStat" },
+      "description": "Pre-aggregated daily staff sales, voids, discounts, and cyber counters."
+    },
+    "/businesses/{businessId}/dailyClosingReports/{reportId}": {
+      "schema": { "$ref": "#/entities/DailyClosingReport" },
+      "description": "Saved one-page end-of-day closing reports per branch and date."
+    },
+    "/platform/{docId}": {
+      "schema": { "$ref": "#/entities/PlatformConfig" },
+      "description": "Global platform configuration (offline grace hours)."
+    },
+    "/adminAuditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AdminAuditLog" },
+      "description": "Immutable super admin action audit trail."
+    },
+    "/errorLogs/{logId}": {
+      "schema": { "$ref": "#/entities/ErrorLog" },
+      "description": "Sanitized runtime error reports for Super Admin Health Check."
+    },
+    "/closureRequests/{businessId}": {
+      "schema": { "$ref": "#/entities/ClosureRequest" },
+      "description": "Owner-initiated business account closure requests awaiting super admin confirmation."
     }
   }
 }

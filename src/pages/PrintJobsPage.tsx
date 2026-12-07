@@ -245,6 +245,7 @@ export const PrintJobsPage: React.FC<{
         branchIndex,
         actorUid: user.uid,
         actorName,
+        timezone: business.settings.businessTimezone,
       });
 
       showToast(
@@ -308,6 +309,7 @@ export const PrintJobsPage: React.FC<{
         editReason: editReason.trim(),
         actorUid: user.uid,
         actorName,
+        timezone: business.settings.businessTimezone,
       });
       showToast('Print job updated and logged to audit trail', 'success');
       setEditingJob(null);

@@ -17,6 +17,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { useToast } from './Toast';
 import { mpesaPaymentSubmissionSchema } from '../utils/validation';
+import { checkRateLimit, recordRateLimitAttempt, resetRateLimit } from '../utils/rateLimit';
 import { submitMpesaPayment } from '../services/firestoreService';
 import { formatKES, MONTHLY_PRICE_KES, MPESA_PAY_NUMBER, SubscriptionPayment } from '../types';
 
@@ -81,6 +82,15 @@ export const SubscriptionPayScreen: React.FC<{ fullScreenLock?: boolean }> = ({ 
       return;
     }
 
+    const rateKey = `mpesa_submit_${business.id}`;
+    const rate = checkRateLimit(rateKey, 5, 15 * 60 * 1000);
+    if (!rate.allowed) {
+      const msg = `Too many payment submissions. Wait ${rate.waitSeconds}s before retrying.`;
+      setErrorMsg(msg);
+      showToast(msg, 'error');
+      return;
+    }
+
     setSubmitting(true);
     try {
       await submitMpesaPayment({
@@ -94,10 +104,12 @@ export const SubscriptionPayScreen: React.FC<{ fullScreenLock?: boolean }> = ({ 
         amount: parsed.data.amount,
         notes: parsed.data.notes,
       });
+      resetRateLimit(rateKey);
       setMpesaCode('');
       setNotes('');
       showToast('Payment submitted! Administration will verify & unlock shortly.', 'success');
     } catch (err) {
+      recordRateLimitAttempt(rateKey, 5, 15 * 60 * 1000);
       const msg = err instanceof Error ? err.message : 'Could not submit payment right now.';
       setErrorMsg(msg);
       showToast(msg, 'error');

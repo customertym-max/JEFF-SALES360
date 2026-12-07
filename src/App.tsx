@@ -1,13 +1,25 @@
-import React, { useEffect, useState } from 'react';
+import React, { lazy, Suspense, useEffect, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
+import { PWAProvider } from './contexts/PWAContext';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ToastProvider } from './components/Toast';
+import { SWUpdateBanner } from './components/SWUpdateBanner';
 import { AdminVerificationGate, AuthScreen, BusinessOnboardingWizard } from './components/AuthViews';
 import { SubscriptionPayScreen } from './components/SubscriptionPayScreen';
 import { AppShell } from './components/AppShell';
 import { LandingPage } from './pages/LandingPage';
-import { SuperAdminPage } from './pages/SuperAdminPage';
+
+const LazySuperAdminPage = lazy(() =>
+  import('./pages/SuperAdminPage').then((m) => ({ default: m.SuperAdminPage }))
+);
+
+const AdminLoader: React.FC = () => (
+  <div className="min-h-screen flex flex-col items-center justify-center bg-slate-50 dark:bg-slate-950 gap-3">
+    <Loader2 className="w-7 h-7 animate-spin text-blue-900 dark:text-blue-400" />
+    <p className="text-xs text-slate-500">Loading Admin Console...</p>
+  </div>
+);
 
 const AppRouter: React.FC = () => {
   const {
@@ -80,16 +92,28 @@ const AppRouter: React.FC = () => {
       return <AdminVerificationGate />;
     }
     if (!adminViewBusinessId) {
-      return <SuperAdminPage onBackToApp={() => navigateAdmin(false)} />;
+      return (
+        <Suspense fallback={<AdminLoader />}>
+          <LazySuperAdminPage onBackToApp={() => navigateAdmin(false)} />
+        </Suspense>
+      );
     }
   }
 
   // Explicit /admin route for verified super admin
   if (adminRoute && !adminViewBusinessId) {
     if (isSuperAdmin) {
-      return <SuperAdminPage onBackToApp={() => navigateAdmin(false)} />;
+      return (
+        <Suspense fallback={<AdminLoader />}>
+          <LazySuperAdminPage onBackToApp={() => navigateAdmin(false)} />
+        </Suspense>
+      );
     }
-    return <SuperAdminPage onBackToApp={() => navigateAdmin(false)} />;
+    return (
+      <Suspense fallback={<AdminLoader />}>
+        <LazySuperAdminPage onBackToApp={() => navigateAdmin(false)} />
+      </Suspense>
+    );
   }
 
   // Wait for user profile to load before deciding onboarding
@@ -153,9 +177,12 @@ export default function App() {
   return (
     <ErrorBoundary>
       <ToastProvider>
-        <AuthProvider>
-          <AppRouter />
-        </AuthProvider>
+        <PWAProvider>
+          <AuthProvider>
+            <AppRouter />
+            <SWUpdateBanner />
+          </AuthProvider>
+        </PWAProvider>
       </ToastProvider>
     </ErrorBoundary>
   );

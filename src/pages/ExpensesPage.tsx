@@ -26,6 +26,7 @@ import {
   updateBusinessSettings,
 } from '../services/firestoreService';
 import { exportCSV } from '../utils/pdfExport';
+import { queueOfflinePhoto } from '../utils/offlineQueue';
 import {
   compressImageToDataUrl,
   expenseSchema,
@@ -36,6 +37,7 @@ import {
   DEFAULT_EXPENSE_CATEGORIES,
   Expense,
   formatKES,
+  generateId,
   RecurringExpense,
 } from '../types';
 
@@ -183,7 +185,7 @@ export const ExpensesPage: React.FC<{
     const f = e.target.files?.[0];
     if (!f) return;
     try {
-      const url = await compressImageToDataUrl(f, 480, 0.72);
+      const url = await compressImageToDataUrl(f, 1200, 0.72, 90000);
       setReceiptUrl(url);
       showToast('Receipt photo attached', 'success');
     } catch {
@@ -209,10 +211,17 @@ export const ExpensesPage: React.FC<{
 
     setSavingExp(true);
     try {
+      const targetId = editingExpense?.id || generateId('exp');
+      const offlineWithPhoto =
+        typeof navigator !== 'undefined' &&
+        !navigator.onLine &&
+        Boolean(receiptUrl) &&
+        receiptUrl !== editingExpense?.receiptUrl;
+
       await saveExpense(
         business.id,
         {
-          id: editingExpense?.id,
+          id: targetId,
           branchId: editingExpense?.branchId || activeBranchId,
           category: parsed.data.category,
           amount: parsed.data.amount,
@@ -220,13 +229,25 @@ export const ExpensesPage: React.FC<{
           paymentMethod: parsed.data.paymentMethod,
           payee: parsed.data.payee,
           notes: parsed.data.notes,
-          receiptUrl,
+          receiptUrl: offlineWithPhoto ? editingExpense?.receiptUrl || '' : receiptUrl,
           recordedBy: editingExpense?.recordedBy || user.uid,
           recordedByName: editingExpense?.recordedByName || member?.name || user.email || 'Staff',
         },
-        { uid: user.uid, name: member?.name || user.email || 'Staff' }
+        { uid: user.uid, name: member?.name || user.email || 'Staff' },
+        { previousExpense: editingExpense, timezone: business.settings.businessTimezone }
       );
-      showToast(editingExpense ? 'Expense updated' : 'Expense recorded', 'success');
+
+      if (offlineWithPhoto) {
+        queueOfflinePhoto({
+          collectionPath: `businesses/${business.id}/expenses`,
+          docId: targetId,
+          field: 'receiptUrl',
+          dataUrl: receiptUrl,
+        });
+        showToast('Saved offline — receipt photo queued to sync automatically when online', 'info');
+      } else {
+        showToast(editingExpense ? 'Expense updated' : 'Expense recorded', 'success');
+      }
       setModalOpen(false);
     } catch (err) {
       showToast(mapOperationErrorToMessage(err, 'Failed to save expense'), 'error');
@@ -238,11 +259,16 @@ export const ExpensesPage: React.FC<{
   const handleConfirmDeleteExpense = async () => {
     if (!business || !user || !deleteTarget) return;
     try {
-      await deleteExpense(business.id, deleteTarget.id, {
-        uid: user.uid,
-        name: member?.name || user.email || 'Staff',
-        summary: `${deleteTarget.category} ${formatKES(deleteTarget.amount)} (${deleteTarget.date})`,
-      });
+      await deleteExpense(
+        business.id,
+        deleteTarget.id,
+        {
+          uid: user.uid,
+          name: member?.name || user.email || 'Staff',
+          summary: `${deleteTarget.category} ${formatKES(deleteTarget.amount)} (${deleteTarget.date})`,
+        },
+        { expense: deleteTarget, timezone: business.settings.businessTimezone }
+      );
       showToast('Expense deleted', 'info');
       setDeleteTarget(null);
     } catch (err) {
@@ -313,6 +339,7 @@ export const ExpensesPage: React.FC<{
         recurring: rec,
         actorUid: user.uid,
         actorName: member?.name || user.email || 'Staff',
+        timezone: business.settings.businessTimezone,
       });
       showToast(`Recorded ${rec.category} (${formatKES(rec.amount)}) & advanced next due date`, 'success');
     } catch (err) {

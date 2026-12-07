@@ -14,7 +14,6 @@ export function mapAuthErrorToMessage(
   err: unknown,
   context: 'signup' | 'login' | 'reset' = 'login'
 ): string {
-  console.error(`[Auth:${context}]`, err);
   const code =
     typeof err === 'object' && err !== null && 'code' in err
       ? String((err as { code?: unknown }).code || '')
@@ -288,11 +287,16 @@ export const cashierShiftCloseSchema = z.object({
   notes: z.string().trim().max(240).optional().default(''),
 });
 
+export const dailyClosingReportSchema = z.object({
+  date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/, 'Enter a valid date (YYYY-MM-DD)'),
+  countedCash: z.coerce.number().min(0, 'Counted cash cannot be negative'),
+  notes: z.string().trim().max(400).optional().default(''),
+});
+
 export function mapOperationErrorToMessage(
   err: unknown,
   fallback = 'Something went wrong. Please try again.'
 ): string {
-  console.error('[WorkspaceError]', err);
   const raw = err instanceof Error ? err.message : String(err || '');
 
   // Handle JSON-wrapped FirestoreErrorInfo thrown by handleFirestoreError
@@ -442,7 +446,12 @@ export function parseProductsCSV(text: string): {
   return { rows, errors };
 }
 
-export async function compressImageToDataUrl(file: File, maxDimension = 320, quality = 0.72): Promise<string> {
+export async function compressImageToDataUrl(
+  file: File,
+  maxDimension = 1200,
+  quality = 0.72,
+  maxChars = 90000
+): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(new Error('Failed to read image file'));
@@ -450,20 +459,35 @@ export async function compressImageToDataUrl(file: File, maxDimension = 320, qua
       const img = new Image();
       img.onerror = () => reject(new Error('Invalid image file'));
       img.onload = () => {
-        const ratio = Math.min(1, maxDimension / Math.max(img.width, img.height));
-        const width = Math.max(1, Math.round(img.width * ratio));
-        const height = Math.max(1, Math.round(img.height * ratio));
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          reject(new Error('Canvas context unavailable'));
-          return;
+        const renderAt = (dim: number, q: number): string => {
+          const ratio = Math.min(1, dim / Math.max(img.width, img.height));
+          const width = Math.max(1, Math.round(img.width * ratio));
+          const height = Math.max(1, Math.round(img.height * ratio));
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) throw new Error('Canvas context unavailable');
+          ctx.drawImage(img, 0, 0, width, height);
+          return canvas.toDataURL('image/jpeg', q);
+        };
+
+        try {
+          let dataUrl = renderAt(maxDimension, quality);
+          const steps: Array<[number, number]> = [
+            [maxDimension, 0.56],
+            [Math.min(maxDimension, 900), 0.5],
+            [Math.min(maxDimension, 640), 0.45],
+            [420, 0.4],
+          ];
+          for (const [dim, q] of steps) {
+            if (dataUrl.length <= maxChars) break;
+            dataUrl = renderAt(dim, q);
+          }
+          resolve(dataUrl);
+        } catch (err) {
+          reject(err instanceof Error ? err : new Error('Image compression failed'));
         }
-        ctx.drawImage(img, 0, 0, width, height);
-        const dataUrl = canvas.toDataURL('image/jpeg', quality);
-        resolve(dataUrl);
       };
       img.src = String(reader.result);
     };

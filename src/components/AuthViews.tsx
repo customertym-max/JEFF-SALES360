@@ -10,8 +10,10 @@ import {
   RefreshCw,
   ShieldCheck,
   Upload,
+  WifiOff,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
+import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { useToast } from './Toast';
 import {
   businessOnboardingSchema,
@@ -21,6 +23,7 @@ import {
   registerSchema,
   staffSignupSchema,
 } from '../utils/validation';
+import { checkRateLimit, recordRateLimitAttempt, resetRateLimit } from '../utils/rateLimit';
 import { createBusinessOnboarding } from '../services/firestoreService';
 import { BusinessType } from '../types';
 
@@ -32,6 +35,7 @@ export const AuthScreen: React.FC<{
   onBackToLanding?: () => void;
 }> = ({ initialMode = 'login', onBackToLanding }) => {
   const { loginWithEmail, registerBusinessOwner, registerInvitedStaff, sendResetEmail } = useAuth();
+  const { isOnline } = useOnlineStatus();
   const { showToast } = useToast();
   const [mode, setMode] = useState<AuthMode>(initialMode);
   const [signupKind, setSignupKind] = useState<SignupKind>('business');
@@ -57,6 +61,19 @@ export const AuthScreen: React.FC<{
     e.preventDefault();
     if (loading) return;
     setErrorMsg('');
+
+    const rateKey = `auth_${mode}`;
+    const rate = checkRateLimit(rateKey, mode === 'login' ? 6 : 5, 10 * 60 * 1000);
+    if (!rate.allowed) {
+      setErrorMsg(`Too many attempts. Please wait ${rate.waitSeconds} seconds and try again.`);
+      return;
+    }
+
+    if (mode === 'register' && !isOnline) {
+      setErrorMsg('Creating a new business or staff account requires an internet connection.');
+      return;
+    }
+
     setLoading(true);
 
     try {
@@ -67,6 +84,7 @@ export const AuthScreen: React.FC<{
           return;
         }
         await loginWithEmail(email, password);
+        resetRateLimit(rateKey);
         showToast('Signed in successfully', 'success');
       } else if (mode === 'register') {
         if (signupKind === 'business') {
@@ -92,6 +110,7 @@ export const AuthScreen: React.FC<{
             email: parsed.data.email,
             password: parsed.data.password,
           });
+          resetRateLimit(rateKey);
           showToast('Business created! Your 7-day free trial is now active.', 'success');
         } else {
           const parsed = staffSignupSchema.safeParse({
@@ -112,6 +131,7 @@ export const AuthScreen: React.FC<{
             email: parsed.data.email,
             password: parsed.data.password,
           });
+          resetRateLimit(rateKey);
           showToast('Account created! Loading your workspace...', 'success');
         }
       } else {
@@ -121,10 +141,12 @@ export const AuthScreen: React.FC<{
           return;
         }
         await sendResetEmail(email);
+        resetRateLimit(rateKey);
         showToast('Password reset link sent to your email.', 'success');
         setMode('login');
       }
     } catch (err) {
+      recordRateLimitAttempt(rateKey, 10 * 60 * 1000);
       const ctx = mode === 'register' ? 'signup' : mode === 'reset' ? 'reset' : 'login';
       setErrorMsg(mapAuthErrorToMessage(err, ctx));
     } finally {
@@ -200,6 +222,13 @@ export const AuthScreen: React.FC<{
               >
                 Invited Staff
               </button>
+            </div>
+          )}
+
+          {mode === 'register' && !isOnline && (
+            <div className="mb-4 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 p-3 flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200">
+              <WifiOff className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+              <span>You are offline. Reconnect to the internet to create a new business or staff account.</span>
             </div>
           )}
 
@@ -359,7 +388,7 @@ export const AuthScreen: React.FC<{
 
             <button
               type="submit"
-              disabled={loading}
+              disabled={loading || (mode === 'register' && !isOnline)}
               className="w-full rounded-xl bg-blue-900 hover:bg-blue-800 text-white py-3 text-sm font-semibold transition-colors flex items-center justify-center gap-2 min-h-[46px] disabled:opacity-60"
             >
               {loading && <Loader2 className="w-4 h-4 animate-spin" />}
@@ -524,6 +553,7 @@ export const AdminVerificationGate: React.FC = () => {
 
 export const BusinessOnboardingWizard: React.FC = () => {
   const { user, userProfile, reloadContext, logout } = useAuth();
+  const { isOnline } = useOnlineStatus();
   const { showToast } = useToast();
   const [ownerName, setOwnerName] = useState(userProfile?.name || user?.displayName || '');
   const [phone, setPhone] = useState(userProfile?.phone || '');
@@ -539,7 +569,7 @@ export const BusinessOnboardingWizard: React.FC = () => {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      const compressed = await compressImageToDataUrl(file, 260, 0.72);
+      const compressed = await compressImageToDataUrl(file, 1200, 0.72, 140000);
       setLogoUrl(compressed);
       showToast('Logo attached', 'success');
     } catch {
@@ -550,6 +580,10 @@ export const BusinessOnboardingWizard: React.FC = () => {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user || loading) return;
+    if (!isOnline) {
+      showToast('Connect to the internet to complete business setup.', 'error');
+      return;
+    }
     const parsed = businessOnboardingSchema.safeParse({
       name: businessName,
       type: businessType,
@@ -743,7 +777,7 @@ export const BusinessOnboardingWizard: React.FC = () => {
 
           <button
             type="submit"
-            disabled={loading}
+            disabled={loading || !isOnline}
             className="w-full rounded-xl bg-blue-900 hover:bg-blue-800 text-white py-3 text-sm font-semibold flex items-center justify-center gap-2 min-h-[48px] disabled:opacity-60"
           >
             {loading && <Loader2 className="w-4 h-4 animate-spin" />}

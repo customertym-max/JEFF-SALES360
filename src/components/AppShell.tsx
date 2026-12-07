@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -6,12 +6,14 @@ import {
   Barcode,
   Building2,
   Calculator,
+  Clock,
   CreditCard,
   Eye,
   FileClock,
   FileText,
   FolderKanban,
   LayoutDashboard,
+  Loader2,
   LogOut,
   Menu,
   Monitor,
@@ -19,6 +21,7 @@ import {
   Package,
   Printer,
   Receipt,
+  RefreshCw,
   Settings,
   Shield,
   ShoppingBag,
@@ -54,6 +57,10 @@ import { SuppliersPage } from '../pages/SuppliersPage';
 import { ExpensesPage } from '../pages/ExpensesPage';
 import { StaffPage } from '../pages/StaffPage';
 import { SettingsPage } from '../pages/SettingsPage';
+
+const LazyReportsPage = lazy(() =>
+  import('../pages/ReportsPage').then((m) => ({ default: m.ReportsPage }))
+);
 import {
   AttendanceRecord,
   AuditLog,
@@ -66,6 +73,7 @@ import {
   CyberSession,
   CyberStation,
   CyberVoucher,
+  DatePresetId,
   DebtPayment,
   Expense,
   PayrollNote,
@@ -73,6 +81,7 @@ import {
   Product,
   Purchase,
   RecurringExpense,
+  ReportId,
   Sale,
   StaffHRProfile,
   StaffInvite,
@@ -92,6 +101,9 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
     setActiveBranchId,
     isSuperAdmin,
     isLocked,
+    isOfflineGrace,
+    graceHoursRemaining,
+    clockSkewMinutes,
     daysLeft,
     isTrial,
     permissions,
@@ -101,13 +113,26 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
     adminViewBusinessId,
     setAdminViewBusinessId,
   } = useAuth();
-  const { isOnline, isSynced, pendingOpsCount } = useOnlineStatus();
+  const {
+    isOnline,
+    syncStatus,
+    pendingOpsCount,
+    lastSyncError,
+    retrying,
+    storageQuota,
+    retrySync,
+  } = useOnlineStatus();
 
   const [activeTab, setActiveTab] = useState<string>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [onboardingDismissedLocal, setOnboardingDismissedLocal] = useState(false);
   const [openCsvOnInventory, setOpenCsvOnInventory] = useState(false);
+  const [reportDeepLink, setReportDeepLink] = useState<{
+    report: ReportId;
+    preset?: DatePresetId;
+    key: number;
+  } | null>(null);
 
   const [members, setMembers] = useState<BusinessMember[]>([]);
   const [invites, setInvites] = useState<StaffInvite[]>([]);
@@ -168,20 +193,20 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
       unsubs.push(unsub);
     };
 
-    subscribeCol<Product>('products', setProducts, 500);
-    subscribeCol<CyberService>('services', setServices, 200);
-    subscribeCol<Sale>('sales', setSales, 500);
-    subscribeCol<CashierShift>('cashierShifts', setCashierShifts, 100);
-    subscribeCol<BranchSchedule>('staffSchedules', setBranchSchedules, 50, 'updatedAt');
+    subscribeCol<Product>('products', setProducts, 300);
+    subscribeCol<CyberService>('services', setServices, 150);
+    subscribeCol<Sale>('sales', setSales, 150);
+    subscribeCol<CashierShift>('cashierShifts', setCashierShifts, 60);
+    subscribeCol<BranchSchedule>('staffSchedules', setBranchSchedules, 40, 'updatedAt');
 
     // Attendants can only read their own attendance records per firestore.rules
     if (isManagerOrOwner) {
-      subscribeCol<AttendanceRecord>('attendance', setAttendance, 200);
+      subscribeCol<AttendanceRecord>('attendance', setAttendance, 120);
     } else {
       const attQ = query(
         collection(db, 'businesses', bizId, 'attendance'),
         where('uid', '==', user.uid),
-        limit(60)
+        limit(40)
       );
       unsubs.push(
         onSnapshot(
@@ -198,7 +223,7 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
     }
 
     if (isManagerOrOwner || permissions.manageStock || permissions.viewReports) {
-      subscribeCol<StockMovement>('stockMovements', setStockMovements, 200);
+      subscribeCol<StockMovement>('stockMovements', setStockMovements, 100);
     }
 
     if (
@@ -207,42 +232,42 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
       permissions.makeSales ||
       permissions.voidSales
     ) {
-      subscribeCol<Customer>('customers', setCustomers, 300);
-      subscribeCol<DebtPayment>('debtPayments', setDebtPayments, 200);
+      subscribeCol<Customer>('customers', setCustomers, 250);
+      subscribeCol<DebtPayment>('debtPayments', setDebtPayments, 80);
     }
 
     if (isManagerOrOwner || permissions.manageCustomersSuppliers || permissions.manageStock) {
-      subscribeCol<Supplier>('suppliers', setSuppliers, 200);
-      subscribeCol<Purchase>('purchases', setPurchases, 200);
-      subscribeCol<SupplierPayment>('supplierPayments', setSupplierPayments, 200);
+      subscribeCol<Supplier>('suppliers', setSuppliers, 150);
+      subscribeCol<Purchase>('purchases', setPurchases, 80);
+      subscribeCol<SupplierPayment>('supplierPayments', setSupplierPayments, 80);
     }
 
     if (isManagerOrOwner || permissions.manageExpenses || permissions.viewReports) {
-      subscribeCol<Expense>('expenses', setExpenses, 300);
+      subscribeCol<Expense>('expenses', setExpenses, 100);
     }
 
     if (isManagerOrOwner || permissions.manageExpenses) {
-      subscribeCol<RecurringExpense>('recurringExpenses', setRecurringExpenses, 100);
+      subscribeCol<RecurringExpense>('recurringExpenses', setRecurringExpenses, 60);
     }
 
     if (isManagerOrOwner) {
-      subscribeCol<BusinessMember>('members', setMembers, 100);
-      subscribeCol<StaffInvite>('invites', setInvites, 100);
-      subscribeCol<AuditLog>('auditLogs', setAuditLogs, 100);
-      subscribeCol<StaffHRProfile>('staffHR', setStaffHR, 100);
-      subscribeCol<PayrollNote>('payrollNotes', setPayrollNotes, 200);
+      subscribeCol<BusinessMember>('members', setMembers, 80);
+      subscribeCol<StaffInvite>('invites', setInvites, 60);
+      subscribeCol<AuditLog>('auditLogs', setAuditLogs, 80);
+      subscribeCol<StaffHRProfile>('staffHR', setStaffHR, 80);
+      subscribeCol<PayrollNote>('payrollNotes', setPayrollNotes, 80);
     }
 
     if (isCyberEnabled) {
-      subscribeCol<CyberStation>('cyberStations', setCyberStations, 120, 'sortOrder');
-      subscribeCol<CyberPackage>('cyberPackages', setCyberPackages, 100);
+      subscribeCol<CyberStation>('cyberStations', setCyberStations, 100, 'sortOrder');
+      subscribeCol<CyberPackage>('cyberPackages', setCyberPackages, 80);
       if (canRunCyberSessions || canManageCyber) {
-        subscribeCol<CyberSession>('cyberSessions', setCyberSessions, 250);
-        subscribeCol<CyberVoucher>('cyberVouchers', setCyberVouchers, 300);
-        subscribeCol<PrintJob>('printJobs', setPrintJobs, 250);
+        subscribeCol<CyberSession>('cyberSessions', setCyberSessions, 120);
+        subscribeCol<CyberVoucher>('cyberVouchers', setCyberVouchers, 150);
+        subscribeCol<PrintJob>('printJobs', setPrintJobs, 100);
       }
       if (canRunCyberSessions || permissions.manageCustomersSuppliers) {
-        subscribeCol<WalletTransaction>('walletTransactions', setWalletTransactions, 200);
+        subscribeCol<WalletTransaction>('walletTransactions', setWalletTransactions, 80);
       }
     }
 
@@ -346,6 +371,7 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
         { id: 'customers', label: 'Customers & Debts', icon: Users, show: canViewCustomers },
         { id: 'suppliers', label: 'Suppliers & POs', icon: Truck, show: canViewSuppliers },
         { id: 'expenses', label: 'Expenses', icon: Wallet, show: canViewExpenses },
+        { id: 'reports', label: 'Reports', icon: BarChart3, show: isManagerOrOwner || permissions.viewReports },
         { id: 'settings', label: 'Settings', icon: Settings, show: canManageSettings }
       );
     } else if (bizType === 'supermarket') {
@@ -405,6 +431,7 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
               { id: 'services', label: 'Cyber Services', icon: FileText, show: true },
             ]
           : []),
+        { id: 'reports', label: 'Reports', icon: BarChart3, show: isManagerOrOwner || permissions.viewReports },
         { id: 'settings', label: 'Settings', icon: Settings, show: canManageSettings }
       );
     } else {
@@ -447,6 +474,7 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
               },
             ]
           : []),
+        { id: 'reports', label: 'Reports', icon: BarChart3, show: isManagerOrOwner || permissions.viewReports },
         { id: 'settings', label: 'Settings', icon: Settings, show: canManageSettings }
       );
     }
@@ -459,6 +487,7 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
     canManageCyber,
     permissions.makeSales,
     permissions.manageStock,
+    permissions.viewReports,
     canViewSalesHistory,
     canViewCustomers,
     canViewSuppliers,
@@ -476,12 +505,18 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
     return items.filter((i) => i.show);
   }, [isManagerOrOwner]);
 
-  const comingSoonItems = useMemo(() => {
-    const base = [
-      { id: 'cs_reports', label: 'Reports', icon: BarChart3, show: isManagerOrOwner || permissions.viewReports },
-    ];
-    return base.filter((i) => i.show);
-  }, [isManagerOrOwner, permissions.viewReports]);
+  const comingSoonItems: Array<{
+    id: string;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    show: boolean;
+  }> = [];
+
+  const handleOpenReport = (report: ReportId, preset?: DatePresetId) => {
+    if (!(isManagerOrOwner || permissions.viewReports)) return;
+    setReportDeepLink({ report, preset, key: Date.now() });
+    setActiveTab('reports');
+  };
 
   const allActiveNav = [...navItems, ...accountNavItems];
   const activeNav = allActiveNav.find((i) => i.id === activeTab) || allActiveNav[0];
@@ -769,25 +804,41 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
               </div>
             )}
 
-            {/* Online / Offline / Pending Sync */}
-            <div
-              className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[11px] font-semibold border ${
-                !isOnline
+            {/* Online / Offline / Syncing / Sync Problem */}
+            <button
+              type="button"
+              onClick={() => void retrySync()}
+              title="Tap to retry sync"
+              className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[11px] font-semibold border transition-colors ${
+                syncStatus === 'error'
+                  ? 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-800 text-red-700 dark:text-red-300'
+                  : syncStatus === 'offline'
                   ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300'
-                  : !isSynced || pendingOpsCount > 0
+                  : syncStatus === 'syncing'
                   ? 'bg-blue-50 dark:bg-blue-950/40 border-blue-200 dark:border-blue-800 text-blue-900 dark:text-blue-300'
                   : 'bg-green-50 dark:bg-green-950/40 border-green-200 dark:border-green-800 text-green-700 dark:text-green-300'
               }`}
             >
-              {isOnline ? <Wifi className="w-3.5 h-3.5" /> : <WifiOff className="w-3.5 h-3.5" />}
+              {syncStatus === 'error' ? (
+                <AlertTriangle className="w-3.5 h-3.5" />
+              ) : syncStatus === 'syncing' || retrying ? (
+                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+              ) : isOnline ? (
+                <Wifi className="w-3.5 h-3.5" />
+              ) : (
+                <WifiOff className="w-3.5 h-3.5" />
+              )}
               <span className="hidden sm:inline">
-                {!isOnline
-                  ? `Offline (${pendingOpsCount} pending)`
-                  : pendingOpsCount > 0
-                  ? `Syncing (${pendingOpsCount})`
+                {syncStatus === 'offline'
+                  ? `Offline${pendingOpsCount > 0 ? ` (${pendingOpsCount} pending)` : ''}`
+                  : syncStatus === 'error'
+                  ? `Sync problem${pendingOpsCount > 0 ? ` (${pendingOpsCount})` : ''}`
+                  : syncStatus === 'syncing'
+                  ? `Syncing (${pendingOpsCount || 1})`
                   : 'Online'}
               </span>
-            </div>
+              {pendingOpsCount > 0 && <span className="sm:hidden font-mono">{pendingOpsCount}</span>}
+            </button>
 
             <div className="hidden sm:block">
               <PWAInstallButton compact />
@@ -803,6 +854,67 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
             </button>
           </div>
         </header>
+
+        {/* Offline Sync Problem Banner */}
+        {(syncStatus === 'error' || Boolean(lastSyncError)) && (
+          <div className="bg-red-50 dark:bg-red-950/60 border-b border-red-200 dark:border-red-900 text-red-900 dark:text-red-200 px-4 sm:px-6 py-2 text-xs flex flex-wrap items-center justify-between gap-2 no-print">
+            <span className="inline-flex items-center gap-1.5 font-medium">
+              <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+              We will keep retrying, your data is safe on this device
+              {pendingOpsCount > 0 ? ` (${pendingOpsCount} queued change${pendingOpsCount === 1 ? '' : 's'})` : ''}.
+            </span>
+            <button
+              type="button"
+              disabled={retrying}
+              onClick={() => void retrySync()}
+              className="rounded-lg bg-red-600 hover:bg-red-700 text-white px-3 py-1 font-semibold inline-flex items-center gap-1 disabled:opacity-60"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${retrying ? 'animate-spin' : ''}`} />
+              {retrying ? 'Retrying...' : 'Retry Now'}
+            </button>
+          </div>
+        )}
+
+        {/* Offline Subscription Grace Banner */}
+        {isOfflineGrace && (
+          <div className="bg-amber-100 dark:bg-amber-950/70 border-b border-amber-300 dark:border-amber-900 text-amber-950 dark:text-amber-200 px-4 sm:px-6 py-2 text-xs flex items-center justify-between gap-2 no-print">
+            <span className="inline-flex items-center gap-1.5 font-semibold">
+              <WifiOff className="w-4 h-4 text-amber-700 dark:text-amber-300 shrink-0" />
+              Working offline, subscription will be re-checked when you are online
+            </span>
+            <span className="font-mono text-[11px] shrink-0">
+              Grace: {graceHoursRemaining}h left
+            </span>
+          </div>
+        )}
+
+        {/* Clock Skew Warning (> 5 mins off server time) */}
+        {clockSkewMinutes > 5 && (
+          <div className="bg-amber-50 dark:bg-amber-950/40 border-b border-amber-200 dark:border-amber-900 text-amber-900 dark:text-amber-200 px-4 sm:px-6 py-2 text-xs flex items-center gap-2 no-print">
+            <Clock className="w-4 h-4 text-amber-600 shrink-0" />
+            <span>
+              Your device clock appears off by ~<strong>{clockSkewMinutes} min</strong>. Check device date &amp; time so receipt numbers and timestamps stay accurate.
+            </span>
+          </div>
+        )}
+
+        {/* Low Device Storage Warning */}
+        {storageQuota.isLowSpace && (
+          <div className="bg-amber-50 dark:bg-amber-950/40 border-b border-amber-200 dark:border-amber-900 text-amber-900 dark:text-amber-200 px-4 sm:px-6 py-2 text-xs flex items-center justify-between gap-2 no-print">
+            <span>
+              Device offline storage is {storageQuota.percentUsed}% full ({storageQuota.usageMb} MB used). Back up in Settings &gt; Data.
+            </span>
+            {canManageSettings && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('settings')}
+                className="underline font-semibold shrink-0"
+              >
+                Open Settings
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Compact Subscription Banner across Workspace */}
         {(isTrial || daysLeft <= 7) && activeTab !== 'dashboard' && activeTab !== 'billing' && (
@@ -839,6 +951,7 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
               customers={customers}
               suppliers={suppliers}
               onNavigate={setActiveTab}
+              onOpenReport={isManagerOrOwner || permissions.viewReports ? handleOpenReport : undefined}
               onResumeOnboarding={() => setOnboardingOpen(true)}
             />
           )}
@@ -891,6 +1004,7 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
               attendance={attendance}
               members={members}
               onNavigate={setActiveTab}
+              onOpenReport={isManagerOrOwner || permissions.viewReports ? handleOpenReport : undefined}
             />
           )}
 
@@ -977,8 +1091,55 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
 
           {activeTab === 'billing' && isManagerOrOwner && <SubscriptionPayScreen />}
 
+          {activeTab === 'reports' && (isManagerOrOwner || permissions.viewReports) && (
+            <Suspense
+              fallback={
+                <div className="py-16 flex flex-col items-center justify-center gap-2 text-xs text-slate-500">
+                  <Loader2 className="w-6 h-6 animate-spin text-blue-900 dark:text-blue-400" />
+                  <span>Loading Reports module...</span>
+                </div>
+              }
+            >
+              <LazyReportsPage
+                products={products}
+                services={services}
+                customers={customers}
+                suppliers={suppliers}
+                purchases={purchases}
+                debtPayments={debtPayments}
+                supplierPayments={supplierPayments}
+                expenses={expenses}
+                cashierShifts={cashierShifts}
+                cyberStations={cyberStations}
+                cyberSessions={cyberSessions}
+                cyberPackages={cyberPackages}
+                cyberVouchers={cyberVouchers}
+                walletTransactions={walletTransactions}
+                printJobs={printJobs}
+                attendance={attendance}
+                members={members}
+                staffHR={staffHR}
+                payrollNotes={payrollNotes}
+                stockMovements={stockMovements}
+                sales={sales}
+                initialReport={reportDeepLink?.report}
+                initialPreset={reportDeepLink?.preset}
+                deepLinkKey={reportDeepLink?.key}
+              />
+            </Suspense>
+          )}
+
           {activeTab === 'settings' && canManageSettings && (
-            <SettingsPage onOpenOnboarding={() => setOnboardingOpen(true)} />
+            <SettingsPage
+              onOpenOnboarding={() => setOnboardingOpen(true)}
+              products={products}
+              sales={sales}
+              customers={customers}
+              suppliers={suppliers}
+              expenses={expenses}
+              members={members}
+              attendance={attendance}
+            />
           )}
 
           {activeTab === 'audit' && isManagerOrOwner && (

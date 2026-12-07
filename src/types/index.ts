@@ -94,6 +94,8 @@ export interface BusinessSettings {
   creditDueDays?: number;
   expenseCategories?: string[];
   archivedExpenseCategories?: string[];
+  businessTimezone?: string;
+  lastExportedAt?: string;
 }
 
 export interface Business {
@@ -107,6 +109,10 @@ export interface Business {
   logoUrl: string;
   ownerUid: string;
   settings: BusinessSettings;
+  lastLoginAt?: string;
+  lastSaleAt?: string;
+  closureRequested?: boolean;
+  closedAt?: string;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }
@@ -308,6 +314,7 @@ export interface Sale {
   creditDueDate?: string;
   creditOverrideReason?: string;
   walletPaid?: number;
+  promotionName?: string;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }
@@ -729,6 +736,137 @@ export interface AuditLog {
   createdAt: Timestamp | null;
 }
 
+export type DatePresetId =
+  | 'today'
+  | 'yesterday'
+  | 'this_week'
+  | 'this_month'
+  | 'last_month'
+  | 'custom';
+
+export type ReportId =
+  | 'sales_summary'
+  | 'profit_loss'
+  | 'sales_breakdown'
+  | 'top_slow_products'
+  | 'stock_valuation'
+  | 'expiring_stock'
+  | 'expenses'
+  | 'customer_debts'
+  | 'suppliers'
+  | 'staff_reports'
+  | 'tax_vat'
+  | 'audit_log'
+  | 'sm_shifts'
+  | 'sm_department_margin'
+  | 'sm_promotions'
+  | 'sm_price_changes'
+  | 'cyber_revenue'
+  | 'cyber_utilization'
+  | 'cyber_print_jobs'
+  | 'cyber_packages_wallet'
+  | 'cyber_unpaid_waived'
+  | 'cyber_eod_variance'
+  | 'daily_close';
+
+export interface DailyStat {
+  id: string;
+  businessId: string;
+  branchId: string;
+  date: string;
+  salesTotal?: number;
+  transactionCount?: number;
+  costOfGoods?: number;
+  grossProfit?: number;
+  discountsTotal?: number;
+  vatTotal?: number;
+  voidsCount?: number;
+  voidsTotal?: number;
+  cashTotal?: number;
+  mpesaTotal?: number;
+  cardTotal?: number;
+  creditTotal?: number;
+  walletTotal?: number;
+  expensesTotal?: number;
+  cyberTimeRevenue?: number;
+  servicesRevenue?: number;
+  itemsRevenue?: number;
+  pagesPrinted?: number;
+  cyberSessionsCount?: number;
+  debtPaymentsTotal?: number;
+  supplierPaymentsTotal?: number;
+  stockMovementsCount?: number;
+  updatedAt: Timestamp | null;
+}
+
+export interface DailyProductStat {
+  id: string;
+  businessId: string;
+  branchId: string;
+  date: string;
+  productId: string;
+  productName: string;
+  category: string;
+  isCyber: boolean;
+  qtySold?: number;
+  revenue?: number;
+  costOfGoods?: number;
+  discountTotal?: number;
+  updatedAt: Timestamp | null;
+}
+
+export interface DailyStaffStat {
+  id: string;
+  businessId: string;
+  branchId: string;
+  date: string;
+  uid: string;
+  staffName: string;
+  salesCount?: number;
+  salesTotal?: number;
+  voidsCount?: number;
+  voidsTotal?: number;
+  discountsTotal?: number;
+  pagesPrinted?: number;
+  cyberSessionsCount?: number;
+  updatedAt: Timestamp | null;
+}
+
+export interface DailyClosingTopItem {
+  name: string;
+  qty: number;
+  revenue: number;
+}
+
+export interface DailyClosingReport {
+  id: string;
+  businessId: string;
+  branchId: string;
+  branchName: string;
+  date: string;
+  salesTotal: number;
+  transactionCount: number;
+  cashSales: number;
+  mpesaSales: number;
+  cardSales: number;
+  creditSales: number;
+  walletSales: number;
+  expensesTotal: number;
+  cashExpenses: number;
+  debtPaymentsCash: number;
+  expectedCash: number;
+  countedCash: number;
+  variance: number;
+  topItems: DailyClosingTopItem[];
+  lowStockCount: number;
+  notes: string;
+  closedByUid: string;
+  closedByName: string;
+  closedAt: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
 export interface SubscriptionPayment {
   id: string;
   businessId: string;
@@ -753,9 +891,66 @@ export interface AdminUser {
   createdAt: Timestamp | null;
 }
 
-export const SUPER_ADMIN_BOOT_EMAIL = 'customertym@gmail.com';
+export interface PlatformConfig {
+  id: 'config';
+  offlineGraceHours: number;
+  updatedAt: Timestamp | null;
+  updatedBy: string;
+}
+
+export interface AdminAuditLog {
+  id: string;
+  actorUid: string;
+  actorName: string;
+  action: string;
+  targetBusinessId: string;
+  targetBusinessName: string;
+  details: string;
+  createdAt: Timestamp | null;
+}
+
+export interface ErrorLogEntry {
+  id: string;
+  uid: string;
+  businessId: string;
+  route: string;
+  message: string;
+  appVersion: string;
+  platform: string;
+  createdAt: Timestamp | null;
+}
+
+export interface ClosureRequest {
+  id: string;
+  businessId: string;
+  businessName: string;
+  requestedByUid: string;
+  requestedByName: string;
+  reason: string;
+  lastExportedAt: string;
+  status: 'pending' | 'confirmed' | 'cancelled';
+  confirmedByUid: string;
+  confirmedAt: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface ExportHistoryEntry {
+  id: string;
+  type: string;
+  label: string;
+  rowCount: number;
+  exportedAt: string;
+  actorName: string;
+}
+
+export type SyncStatusType = 'online' | 'offline' | 'syncing' | 'error';
+
+const envAdminEmail = (import.meta as unknown as { env?: Record<string, string | undefined> })?.env?.VITE_ADMIN_EMAIL;
+export const SUPER_ADMIN_BOOT_EMAIL = (envAdminEmail || 'customertym@gmail.com').trim().toLowerCase();
 export const MPESA_PAY_NUMBER = '0769060973';
 export const MONTHLY_PRICE_KES = 1000;
+export const APP_VERSION = '5.0.0';
 
 export function formatKES(amount: number): string {
   const safe = Number.isFinite(amount) ? amount : 0;
@@ -829,6 +1024,7 @@ export function defaultSettingsForType(type: BusinessType): BusinessSettings {
       'Other',
     ],
     archivedExpenseCategories: [],
+    businessTimezone: 'Africa/Nairobi',
     categories:
       type === 'supermarket'
         ? ['Groceries', 'Fresh Produce', 'Dairy & Bakery', 'Beverages', 'Household', 'Personal Care']

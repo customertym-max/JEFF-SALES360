@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDownUp,
@@ -22,7 +22,6 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../components/Toast';
-import { BarcodeScannerModal } from '../components/BarcodeScannerModal';
 import {
   adjustStock,
   importProductsCSVBatch,
@@ -30,6 +29,7 @@ import {
   updateBusinessSettings,
 } from '../services/firestoreService';
 import { exportCSV } from '../utils/pdfExport';
+import { queueOfflinePhoto } from '../utils/offlineQueue';
 import {
   compressImageToDataUrl,
   mapOperationErrorToMessage,
@@ -37,7 +37,11 @@ import {
   parseProductsCSV,
   productSchema,
 } from '../utils/validation';
-import { formatKES, Product, StockMovement, Supplier } from '../types';
+import { formatKES, generateId, Product, StockMovement, Supplier } from '../types';
+
+const LazyBarcodeScannerModal = lazy(() =>
+  import('../components/BarcodeScannerModal').then((m) => ({ default: m.BarcodeScannerModal }))
+);
 
 export type InventoryTabId = 'products' | 'movements' | 'categories' | 'expiry' | 'labels';
 
@@ -330,20 +334,38 @@ export const InventoryPage: React.FC<{
 
     setSavingProduct(true);
     try {
+      const targetId = editing?.id || generateId('prod');
+      const offlineWithPhoto =
+        typeof navigator !== 'undefined' &&
+        !navigator.onLine &&
+        Boolean(imageUrl) &&
+        imageUrl !== editing?.imageUrl;
+
       await saveProduct(
         business.id,
         {
-          id: editing?.id,
+          id: targetId,
           branchId: activeBranchId,
           ...parsed.data,
-          imageUrl,
+          imageUrl: offlineWithPhoto ? editing?.imageUrl || '' : imageUrl,
           active: editing ? editing.active : true,
         },
         user.uid,
         member?.name || user.email || 'Staff',
         editing
       );
-      showToast(editing ? 'Product updated' : 'Product added to inventory', 'success');
+
+      if (offlineWithPhoto) {
+        queueOfflinePhoto({
+          collectionPath: `businesses/${business.id}/products`,
+          docId: targetId,
+          field: 'imageUrl',
+          dataUrl: imageUrl,
+        });
+        showToast('Saved offline — product photo queued to upload automatically when online', 'info');
+      } else {
+        showToast(editing ? 'Product updated' : 'Product added to inventory', 'success');
+      }
       setModalOpen(false);
     } catch (err) {
       showToast(mapOperationErrorToMessage(err, 'Could not save product.'), 'error');
@@ -424,7 +446,7 @@ export const InventoryPage: React.FC<{
     const f = e.target.files?.[0];
     if (!f) return;
     try {
-      const url = await compressImageToDataUrl(f, 220, 0.7);
+      const url = await compressImageToDataUrl(f, 1200, 0.72, 90000);
       setImageUrl(url);
     } catch {
       showToast('Could not read the selected image.', 'error');
@@ -1674,11 +1696,15 @@ export const InventoryPage: React.FC<{
         </div>
       )}
 
-      <BarcodeScannerModal
-        open={scannerOpen}
-        onClose={() => setScannerOpen(false)}
-        onDetected={(code) => setBarcode(code)}
-      />
+      {scannerOpen && (
+        <Suspense fallback={null}>
+          <LazyBarcodeScannerModal
+            open={scannerOpen}
+            onClose={() => setScannerOpen(false)}
+            onDetected={(code) => setBarcode(code)}
+          />
+        </Suspense>
+      )}
     </div>
   );
 };

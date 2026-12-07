@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  Archive,
   Award,
   CalendarDays,
   CheckCircle2,
@@ -320,7 +321,7 @@ export const StaffPage: React.FC<{
     }
   };
 
-  const handleRemoveMember = async (m: BusinessMember) => {
+  const handleArchiveMember = async (m: BusinessMember) => {
     if (!business || !user || m.role === 'owner' || m.uid === user.uid) return;
     try {
       await removeStaffMember({
@@ -330,9 +331,9 @@ export const StaffPage: React.FC<{
         actorUid: user.uid,
         actorName: member?.name || user.email || 'Owner',
       });
-      showToast(`Removed ${m.name} from staff`, 'info');
+      showToast(`Archived ${m.name} (history preserved, access revoked)`, 'info');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not remove staff member'), 'error');
+      showToast(mapOperationErrorToMessage(err, 'Could not archive staff member'), 'error');
     }
   };
 
@@ -544,6 +545,7 @@ export const StaffPage: React.FC<{
         actorUid: user.uid,
         actorName: member?.name || user.email || 'Owner',
         existingNotes: payrollNotes,
+        timezone: business.settings.businessTimezone,
       });
       showToast(`Marked salary paid & recorded Salaries expense for ${paySalaryTarget.member.name}`, 'success');
       setPaySalaryTarget(null);
@@ -712,11 +714,11 @@ export const StaffPage: React.FC<{
                               </button>
                               {isOwner && (
                                 <button
-                                  onClick={() => void handleRemoveMember(m)}
+                                  onClick={() => void handleArchiveMember(m)}
                                   className="inline-flex items-center gap-1 rounded-lg border border-red-200 dark:border-red-900 text-red-600 px-2 py-1.5 font-semibold"
-                                  title="Remove staff member"
+                                  title="Archive staff member"
                                 >
-                                  <Trash2 className="w-3.5 h-3.5" />
+                                  <Archive className="w-3.5 h-3.5" />
                                 </button>
                               )}
                             </div>

@@ -32,15 +32,18 @@ import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../components/Toast';
 import { clockInStaff, clockOutStaff, updateBusinessSettings } from '../services/firestoreService';
 import { mapOperationErrorToMessage } from '../utils/validation';
+import { DEFAULT_BUSINESS_TIMEZONE, getBusinessDateISO } from '../utils/reporting';
 import {
   AttendanceRecord,
   BusinessMember,
   CashierShift,
   Customer,
   CyberService,
+  DatePresetId,
   Expense,
   formatKES,
   Product,
+  ReportId,
   Sale,
   StaffInvite,
   StaffPermissions,
@@ -70,6 +73,7 @@ export const DashboardPage: React.FC<{
   customers?: Customer[];
   suppliers?: Supplier[];
   onNavigate: (tab: string) => void;
+  onOpenReport?: (report: ReportId, preset?: DatePresetId) => void;
   onResumeOnboarding?: () => void;
 }> = ({
   members,
@@ -83,6 +87,7 @@ export const DashboardPage: React.FC<{
   customers = [],
   suppliers = [],
   onNavigate,
+  onOpenReport,
   onResumeOnboarding,
 }) => {
   const {
@@ -116,10 +121,11 @@ export const DashboardPage: React.FC<{
     [invites]
   );
 
-  const todayLocalStr = useMemo(() => {
-    const d = new Date();
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-  }, []);
+  const businessTimezone = business?.settings.businessTimezone || DEFAULT_BUSINESS_TIMEZONE;
+  const todayLocalStr = useMemo(
+    () => getBusinessDateISO(new Date(), businessTimezone),
+    [businessTimezone]
+  );
 
   const myOpenAttendance = attendance.find(
     (a) => a.uid === user?.uid && !a.clockOut && a.date === todayLocalStr
@@ -149,8 +155,6 @@ export const DashboardPage: React.FC<{
 
   // Attendant's personal today totals
   const myTodaySales = useMemo(() => {
-    const now = new Date();
-    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
     let total = 0;
     let count = 0;
     for (const s of sales) {
@@ -161,19 +165,17 @@ export const DashboardPage: React.FC<{
       ) {
         continue;
       }
-      const ts = new Date(s.clientTimestamp).getTime();
-      if (Number.isFinite(ts) && ts >= todayStart) {
+      if (getBusinessDateISO(s.clientTimestamp, businessTimezone) === todayLocalStr) {
         total += Number(s.totalAmount || 0);
         count += 1;
       }
     }
     return { total, count };
-  }, [sales, activeBranchId, user?.uid]);
+  }, [sales, activeBranchId, user?.uid, businessTimezone, todayLocalStr]);
 
   // Branch KPIs for Owners / Managers
   const branchKpis = useMemo(() => {
-    const now = new Date();
-    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const todayStart = new Date(`${todayLocalStr}T00:00:00Z`).getTime();
 
     let todayRevenue = 0;
     let todayProfit = 0;
@@ -184,8 +186,7 @@ export const DashboardPage: React.FC<{
 
     for (const s of sales) {
       if (s.branchId !== activeBranchId || s.status !== 'completed') continue;
-      const ts = new Date(s.clientTimestamp).getTime();
-      if (!Number.isFinite(ts) || ts < todayStart) continue;
+      if (getBusinessDateISO(s.clientTimestamp, businessTimezone) !== todayLocalStr) continue;
 
       todayCount += 1;
       todayRevenue += Number(s.totalAmount || 0);
@@ -213,7 +214,7 @@ export const DashboardPage: React.FC<{
       else if (p.stockQty <= p.reorderLevel) lowStockCount += 1;
 
       if (p.expiryDate) {
-        const expMs = new Date(`${p.expiryDate}T23:59:59`).getTime();
+        const expMs = new Date(`${p.expiryDate}T23:59:59Z`).getTime();
         if (Number.isFinite(expMs)) {
           const days = Math.ceil((expMs - todayStart) / (24 * 60 * 60 * 1000));
           if (days <= 30) expiringCount += 1;
@@ -231,7 +232,7 @@ export const DashboardPage: React.FC<{
       lowOrOutCount: lowStockCount + outOfStockCount,
       expiringCount,
     };
-  }, [sales, products, activeBranchId]);
+  }, [sales, products, activeBranchId, businessTimezone, todayLocalStr]);
 
   const stage2Kpis = useMemo(() => {
     const todayExpenses = expenses
@@ -636,8 +637,17 @@ export const DashboardPage: React.FC<{
           <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
             {formatKES(branchKpis.todayRevenue)}
           </div>
-          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-            {branchKpis.todayCount} receipt(s) · {activeBranch?.name || 'Main'}
+          <div className="mt-1 flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+            <span>{branchKpis.todayCount} receipt(s) · {activeBranch?.name || 'Main'}</span>
+            {onOpenReport && (
+              <button
+                type="button"
+                onClick={() => onOpenReport('sales_summary', 'today')}
+                className="font-sans font-semibold text-blue-900 dark:text-blue-400 hover:underline whitespace-nowrap"
+              >
+                View report
+              </button>
+            )}
           </div>
         </div>
 
@@ -649,10 +659,21 @@ export const DashboardPage: React.FC<{
           <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-green-600">
             {formatKES(branchKpis.todayProfit)}
           </div>
-          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-            {branchKpis.todayRevenue > 0
-              ? `${Math.round((branchKpis.todayProfit / branchKpis.todayRevenue) * 100)}% est. margin`
-              : 'No completed sales today'}
+          <div className="mt-1 flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+            <span>
+              {branchKpis.todayRevenue > 0
+                ? `${Math.round((branchKpis.todayProfit / branchKpis.todayRevenue) * 100)}% est. margin`
+                : 'No completed sales today'}
+            </span>
+            {onOpenReport && (
+              <button
+                type="button"
+                onClick={() => onOpenReport('profit_loss', 'today')}
+                className="font-sans font-semibold text-blue-900 dark:text-blue-400 hover:underline whitespace-nowrap"
+              >
+                View report
+              </button>
+            )}
           </div>
         </div>
 
@@ -677,15 +698,22 @@ export const DashboardPage: React.FC<{
               </div>
             )}
           </div>
+          {onOpenReport && (
+            <div className="mt-2 flex justify-end">
+              <button
+                type="button"
+                onClick={() => onOpenReport('sales_breakdown', 'today')}
+                className="text-xs font-semibold text-blue-900 dark:text-blue-400 hover:underline"
+              >
+                View report
+              </button>
+            </div>
+          )}
         </div>
 
-        <button
-          type="button"
-          onClick={() => onNavigate('inventory')}
-          className="text-left rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-blue-900 dark:hover:border-blue-500 p-5 transition-colors"
-        >
+        <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5">
           <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
-            <span>Stock & Expiry Alerts</span>
+            <span>Stock &amp; Expiry Alerts</span>
             <AlertTriangle
               className={`w-4 h-4 ${
                 branchKpis.lowOrOutCount + branchKpis.expiringCount > 0
@@ -694,88 +722,137 @@ export const DashboardPage: React.FC<{
               }`}
             />
           </div>
-          <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
+          <button
+            type="button"
+            onClick={() => onNavigate('inventory')}
+            className="mt-2 text-left text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white hover:underline block"
+          >
             {branchKpis.lowOrOutCount} Low / Out
+          </button>
+          <div className="mt-1 flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+            <span>{branchKpis.expiringCount} expiring &lt;= 30d</span>
+            {onOpenReport && (
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenReport(branchKpis.expiringCount > 0 ? 'expiring_stock' : 'stock_valuation')
+                }
+                className="font-sans font-semibold text-blue-900 dark:text-blue-400 hover:underline whitespace-nowrap"
+              >
+                View report
+              </button>
+            )}
           </div>
-          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-            {branchKpis.expiringCount} expiring &lt;= 30d · {branchProductsCount} active
-          </div>
-        </button>
+        </div>
       </div>
 
       {/* Stage 2 Operations Summary */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <button
-          type="button"
-          onClick={() => onNavigate('expenses')}
-          className="text-left rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-blue-900 dark:hover:border-blue-500 p-5 transition-colors"
-        >
+        <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5">
           <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
             <span>Today&apos;s Net Profit</span>
             <Wallet className="w-4 h-4 text-blue-900 dark:text-blue-400" />
           </div>
-          <div
-            className={`mt-2 text-2xl font-bold font-mono tabular-nums ${
+          <button
+            type="button"
+            onClick={() => onNavigate('expenses')}
+            className={`mt-2 text-2xl font-bold font-mono tabular-nums block ${
               stage2Kpis.todayNetProfit >= 0 ? 'text-green-600' : 'text-red-600'
             }`}
           >
             {formatKES(stage2Kpis.todayNetProfit)}
+          </button>
+          <div className="mt-1 flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+            <span>Expenses: {formatKES(stage2Kpis.todayExpenses)}</span>
+            {onOpenReport && (
+              <button
+                type="button"
+                onClick={() => onOpenReport('expenses', 'today')}
+                className="font-sans font-semibold text-blue-900 dark:text-blue-400 hover:underline whitespace-nowrap"
+              >
+                View report
+              </button>
+            )}
           </div>
-          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-            Expenses today: {formatKES(stage2Kpis.todayExpenses)}
-          </div>
-        </button>
+        </div>
 
-        <button
-          type="button"
-          onClick={() => onNavigate('customers')}
-          className="text-left rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-blue-900 dark:hover:border-blue-500 p-5 transition-colors"
-        >
+        <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5">
           <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
             <span>Customer Debts</span>
             <Users className="w-4 h-4 text-amber-500" />
           </div>
-          <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
+          <button
+            type="button"
+            onClick={() => onNavigate('customers')}
+            className="mt-2 text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white block"
+          >
             {formatKES(stage2Kpis.receivablesTotal)}
+          </button>
+          <div className="mt-1 flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+            <span>{stage2Kpis.overdueDebtCount} overdue</span>
+            {onOpenReport && (
+              <button
+                type="button"
+                onClick={() => onOpenReport('customer_debts')}
+                className="font-sans font-semibold text-blue-900 dark:text-blue-400 hover:underline whitespace-nowrap"
+              >
+                View report
+              </button>
+            )}
           </div>
-          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-            {stage2Kpis.overdueDebtCount} overdue account(s)
-          </div>
-        </button>
+        </div>
 
-        <button
-          type="button"
-          onClick={() => onNavigate('suppliers')}
-          className="text-left rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-blue-900 dark:hover:border-blue-500 p-5 transition-colors"
-        >
+        <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5">
           <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
             <span>Supplier Payables</span>
             <Truck className="w-4 h-4 text-blue-900 dark:text-blue-400" />
           </div>
-          <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
+          <button
+            type="button"
+            onClick={() => onNavigate('suppliers')}
+            className="mt-2 text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white block"
+          >
             {formatKES(stage2Kpis.payablesTotal)}
+          </button>
+          <div className="mt-1 flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+            <span>{suppliers.filter((s) => s.active !== false).length} active supplier(s)</span>
+            {onOpenReport && (
+              <button
+                type="button"
+                onClick={() => onOpenReport('suppliers')}
+                className="font-sans font-semibold text-blue-900 dark:text-blue-400 hover:underline whitespace-nowrap"
+              >
+                View report
+              </button>
+            )}
           </div>
-          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-            {suppliers.filter((s) => s.active !== false).length} active supplier(s)
-          </div>
-        </button>
+        </div>
 
-        <button
-          type="button"
-          onClick={() => onNavigate('staff')}
-          className="text-left rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-blue-900 dark:hover:border-blue-500 p-5 transition-colors"
-        >
+        <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5">
           <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
             <span>Staff On Shift</span>
             <Clock className="w-4 h-4 text-green-600" />
           </div>
-          <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
+          <button
+            type="button"
+            onClick={() => onNavigate('staff')}
+            className="mt-2 text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white block"
+          >
             {stage2Kpis.staffClockedInToday} Clocked In
+          </button>
+          <div className="mt-1 flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+            <span>{members.filter((m) => m.active !== false).length} active staff</span>
+            {onOpenReport && (
+              <button
+                type="button"
+                onClick={() => onOpenReport('staff_reports')}
+                className="font-sans font-semibold text-blue-900 dark:text-blue-400 hover:underline whitespace-nowrap"
+              >
+                View report
+              </button>
+            )}
           </div>
-          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-            {members.filter((m) => m.active !== false).length} active staff
-          </div>
-        </button>
+        </div>
       </div>
 
       {/* Chart + Top Products / Services */}
@@ -985,6 +1062,19 @@ export const DashboardPage: React.FC<{
               </span>
               {clocking ? <Loader2 className="w-4 h-4 animate-spin" /> : <ArrowUpRight className="w-4 h-4 text-slate-400" />}
             </button>
+            {onOpenReport && (
+              <button
+                type="button"
+                onClick={() => onOpenReport('daily_close', 'today')}
+                className="flex items-center justify-between rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-3 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 min-h-[44px]"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Receipt className="w-4 h-4 text-blue-900 dark:text-blue-400" />
+                  Close the Day &amp; Financial Reports
+                </span>
+                <ArrowUpRight className="w-4 h-4 text-slate-400" />
+              </button>
+            )}
           </div>
         </div>
 

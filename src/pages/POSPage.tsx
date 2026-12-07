@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Award,
@@ -17,15 +17,22 @@ import {
   Scale,
   Search,
   ShoppingBag,
+  Sun,
   Trash2,
   User,
   UserPlus,
   X,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
+import { usePWA } from '../contexts/PWAContext';
+import { useWakeLock } from '../hooks/useWakeLock';
 import { useToast } from '../components/Toast';
-import { BarcodeScannerModal, useUsbBarcodeScanner } from '../components/BarcodeScannerModal';
+import { useUsbBarcodeScanner } from '../components/BarcodeScannerModal';
 import { ReceiptModal } from '../components/ReceiptModal';
+
+const LazyBarcodeScannerModal = lazy(() =>
+  import('../components/BarcodeScannerModal').then((m) => ({ default: m.BarcodeScannerModal }))
+);
 import {
   createSaleTransaction,
   saveCustomer,
@@ -54,6 +61,8 @@ export const POSPage: React.FC<{
   onNavigate?: (tab: string) => void;
 }> = ({ products, services = [], cashierShifts = [], customers = [], sales, onNavigate }) => {
   const { business, branches, activeBranchId, user, member, permissions } = useAuth();
+  const { setSaleInProgress } = usePWA();
+  const { isSupported: wakeSupported, isActive: wakeActive, toggle: toggleWake } = useWakeLock('pos');
   const { showToast } = useToast();
 
   const isCyberMode = business?.type === 'cyber' || business?.settings.cyberEnabled;
@@ -64,6 +73,7 @@ export const POSPage: React.FC<{
   const [selectedCategory, setSelectedCategory] = useState('All');
   const [cart, setCart] = useState<SaleLineItem[]>([]);
   const [cartDiscount, setCartDiscount] = useState<number>(0);
+  const [promotionName, setPromotionName] = useState<string>('');
   const [selectedCustomerId, setSelectedCustomerId] = useState<string>('');
   const [walkInCustomerName, setWalkInCustomerName] = useState<string>('');
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash');
@@ -447,6 +457,7 @@ export const POSPage: React.FC<{
   const resetCart = () => {
     setCart([]);
     setCartDiscount(0);
+    setPromotionName('');
     setSelectedCustomerId('');
     setWalkInCustomerName('');
     setCustSearch('');
@@ -587,6 +598,7 @@ export const POSPage: React.FC<{
       loyaltyPointsRedeemed: status === 'completed' ? appliedRedeemPoints : 0,
       loyaltyDiscount: status === 'completed' ? loyaltyDiscount : 0,
       creditOverrideReason: overrideReasonArg?.trim() || '',
+      promotionName: totalDiscount > 0 ? promotionName.trim().slice(0, 80) : '',
     };
 
     setSubmitting(true);
@@ -601,6 +613,7 @@ export const POSPage: React.FC<{
         customer: selectedCustomer,
         creditDueDays: business.settings.creditDueDays || 30,
         resumeHeldSaleId: resumedSaleId,
+        timezone: business.settings.businessTimezone,
       });
 
       if (status === 'held') {
@@ -667,6 +680,7 @@ export const POSPage: React.FC<{
   const handleResumeHeld = (held: Sale) => {
     setCart(held.items);
     setCartDiscount(held.discountTotal);
+    setPromotionName(held.promotionName || '');
     setSelectedCustomerId(held.customerId);
     setWalkInCustomerName(held.customerName === 'Walk-in Customer' ? '' : held.customerName);
     setRedeemPoints(0);
@@ -692,6 +706,7 @@ export const POSPage: React.FC<{
         actorName: member?.name || user.email || 'Staff',
         productsMap,
         customer: customers.find((c) => c.id === voidModalSale.customerId) || null,
+        timezone: business.settings.businessTimezone,
       });
       showToast(`Sale ${voidModalSale.receiptNumber} voided & stock restored.`, 'success');
       setVoidModalSale(null);
@@ -714,8 +729,13 @@ export const POSPage: React.FC<{
     return Array.from(new Set(candidates)).slice(0, 4);
   }, [totalAmount]);
 
+  useEffect(() => {
+    setSaleInProgress(cart.length > 0);
+    return () => setSaleInProgress(false);
+  }, [cart.length, setSaleInProgress]);
+
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 pos-touch-surface">
       {/* Cashier Daily Total + Shift Status Strip */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 px-4 py-3">
         <div className="flex flex-wrap items-center gap-4 text-xs">
@@ -747,7 +767,22 @@ export const POSPage: React.FC<{
           )}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {wakeSupported && (
+            <button
+              type="button"
+              onClick={() => void toggleWake()}
+              title="Keep screen awake at POS counter"
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold min-h-[40px] transition-colors ${
+                wakeActive
+                  ? 'border-amber-300 bg-amber-50 dark:bg-amber-950/30 dark:border-amber-800 text-amber-800 dark:text-amber-300'
+                  : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-200'
+              }`}
+            >
+              <Sun className="w-4 h-4" />
+              {wakeActive ? 'Screen Awake' : 'Keep Awake'}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setHeldModalOpen(true)}
@@ -1183,16 +1218,38 @@ export const POSPage: React.FC<{
               <span className="font-mono tabular-nums">{formatKES(subtotal)}</span>
             </div>
             {permissions.giveDiscounts && (
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-slate-600 dark:text-slate-400">Cart Discount (KES)</span>
-                <input
-                  type="number"
-                  min={0}
-                  value={cartDiscount || ''}
-                  onChange={(e) => setCartDiscount(Math.max(0, Number(e.target.value)))}
-                  placeholder="0"
-                  className="w-24 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1 text-right font-mono text-xs"
-                />
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-600 dark:text-slate-400">Cart Discount (KES)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    value={cartDiscount || ''}
+                    onChange={(e) => setCartDiscount(Math.max(0, Number(e.target.value)))}
+                    placeholder="0"
+                    className="w-24 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1 text-right font-mono text-xs"
+                  />
+                </div>
+                {totalDiscount > 0 && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-slate-500 text-[11px]">Promo / Tag (optional)</span>
+                    <input
+                      type="text"
+                      maxLength={80}
+                      list="sales360-promo-presets"
+                      value={promotionName}
+                      onChange={(e) => setPromotionName(e.target.value)}
+                      placeholder="e.g. Weekend Promo"
+                      className="w-36 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-[11px]"
+                    />
+                    <datalist id="sales360-promo-presets">
+                      <option value="Weekend Promo" />
+                      <option value="Clearance" />
+                      <option value="Bulk Discount" />
+                      <option value="Staff Discount" />
+                    </datalist>
+                  </div>
+                )}
               </div>
             )}
             {lineDiscount > 0 && (
@@ -1399,12 +1456,16 @@ export const POSPage: React.FC<{
         </div>
       )}
 
-      {/* Camera Barcode Modal */}
-      <BarcodeScannerModal
-        open={scannerOpen}
-        onClose={() => setScannerOpen(false)}
-        onDetected={handleBarcodeDetected}
-      />
+      {/* Camera Barcode Modal (lazy loaded) */}
+      {scannerOpen && (
+        <Suspense fallback={null}>
+          <LazyBarcodeScannerModal
+            open={scannerOpen}
+            onClose={() => setScannerOpen(false)}
+            onDetected={handleBarcodeDetected}
+          />
+        </Suspense>
+      )}
 
       {/* Held Sales Modal */}
       {heldModalOpen && (

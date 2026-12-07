@@ -1,10 +1,10 @@
-import { jsPDF } from 'jspdf';
-import autoTable from 'jspdf-autotable';
+import type { jsPDF as JsPDFType } from 'jspdf';
 import {
   Branch,
   Business,
   Customer,
   CyberVoucher,
+  DailyClosingReport,
   DebtPayment,
   formatKES,
   PaperSize,
@@ -14,17 +14,31 @@ import {
   SupplierPayment,
 } from '../types';
 
-export function exportReceiptPDF(
+async function loadPdfTools(options: {
+  orientation?: 'portrait' | 'landscape';
+  unit?: 'mm' | 'pt';
+  format?: string | number[];
+}) {
+  const [{ jsPDF }, autoTableModule] = await Promise.all([
+    import('jspdf'),
+    import('jspdf-autotable'),
+  ]);
+  const autoTable = autoTableModule.default;
+  const doc = new jsPDF(options as never);
+  return { doc, autoTable };
+}
+
+export async function exportReceiptPDF(
   sale: Sale,
   business: Business,
   branch: Branch | undefined,
   paperSize: PaperSize
-): void {
+): Promise<void> {
   const isThermal = paperSize === '58mm' || paperSize === '80mm';
   const widthMm = paperSize === '58mm' ? 58 : paperSize === '80mm' ? 80 : 210;
   const estimatedHeight = isThermal ? Math.max(130, 85 + sale.items.length * 10) : 297;
 
-  const doc = new jsPDF({
+  const { doc, autoTable } = await loadPdfTools({
     orientation: 'portrait',
     unit: 'mm',
     format: isThermal ? [widthMm, estimatedHeight] : 'a4',
@@ -146,18 +160,18 @@ export function exportReceiptPDF(
   doc.save(`${sale.receiptNumber}.pdf`);
 }
 
-export function exportDebtPaymentReceiptPDF(params: {
+export async function exportDebtPaymentReceiptPDF(params: {
   payment: DebtPayment;
   previousBalance: number;
   newBalance: number;
   business: Business;
   branch?: Branch;
   paperSize?: PaperSize;
-}): void {
+}): Promise<void> {
   const paperSize = params.paperSize || params.business.settings.paperSize || '80mm';
   const isThermal = paperSize === '58mm' || paperSize === '80mm';
   const widthMm = paperSize === '58mm' ? 58 : paperSize === '80mm' ? 80 : 210;
-  const doc = new jsPDF({
+  const { doc } = await loadPdfTools({
     orientation: 'portrait',
     unit: 'mm',
     format: isThermal ? [widthMm, 145] : 'a4',
@@ -227,13 +241,13 @@ export function exportDebtPaymentReceiptPDF(params: {
   doc.save(`${rcpt}.pdf`);
 }
 
-export function exportCustomerStatementPDF(params: {
+export async function exportCustomerStatementPDF(params: {
   customer: Customer;
   business: Business;
   sales: Sale[];
   payments: DebtPayment[];
-}): void {
-  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+}): Promise<void> {
+  const { doc, autoTable } = await loadPdfTools({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(16);
   doc.setTextColor(30, 58, 138);
@@ -335,13 +349,13 @@ export function exportCustomerStatementPDF(params: {
   doc.save(`${params.customer.name.replace(/\s+/g, '_')}_Statement.pdf`);
 }
 
-export function exportPurchaseOrderPDF(params: {
+export async function exportPurchaseOrderPDF(params: {
   purchase: Purchase;
   supplier?: Supplier;
   business: Business;
   branch?: Branch;
-}): void {
-  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+}): Promise<void> {
+  const { doc, autoTable } = await loadPdfTools({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(16);
   doc.setTextColor(30, 58, 138);
@@ -392,13 +406,13 @@ export function exportPurchaseOrderPDF(params: {
   doc.save(`${params.purchase.poNumber}.pdf`);
 }
 
-export function exportSupplierVoucherPDF(params: {
+export async function exportSupplierVoucherPDF(params: {
   payment: SupplierPayment;
   previousBalance: number;
   newBalance: number;
   business: Business;
-}): void {
-  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+}): Promise<void> {
+  const { doc, autoTable } = await loadPdfTools({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(16);
   doc.setTextColor(30, 58, 138);
@@ -431,13 +445,13 @@ export function exportSupplierVoucherPDF(params: {
   doc.save(`${params.payment.voucherNumber}.pdf`);
 }
 
-export function exportSupplierStatementPDF(params: {
+export async function exportSupplierStatementPDF(params: {
   supplier: Supplier;
   business: Business;
   purchases: Purchase[];
   payments: SupplierPayment[];
-}): void {
-  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+}): Promise<void> {
+  const { doc, autoTable } = await loadPdfTools({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(16);
   doc.setTextColor(30, 58, 138);
@@ -491,7 +505,7 @@ export function exportSupplierStatementPDF(params: {
   doc.save(`${params.supplier.name.replace(/\s+/g, '_')}_Statement.pdf`);
 }
 
-export function exportTableReportPDF(params: {
+export async function exportTableReportPDF(params: {
   title: string;
   subtitle: string;
   businessName: string;
@@ -499,8 +513,8 @@ export function exportTableReportPDF(params: {
   rows: (string | number)[][];
   summaryLines?: string[];
   filename: string;
-}): void {
-  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+}): Promise<void> {
+  const { doc, autoTable } = await loadPdfTools({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(16);
   doc.setTextColor(30, 58, 138);
@@ -546,7 +560,7 @@ export function exportCSV(filename: string, headers: string[], rows: (string | n
     }
     return str;
   };
-  const csvContent = [headers.map(escape).join(','), ...rows.map((r) => r.map(escape).join(','))].join('\n');
+  const csvContent = '\uFEFF' + [headers.map(escape).join(','), ...rows.map((r) => r.map(escape).join(','))].join('\n');
   const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
@@ -558,11 +572,283 @@ export function exportCSV(filename: string, headers: string[], rows: (string | n
   URL.revokeObjectURL(url);
 }
 
-export function exportCyberVouchersPDF(
+export async function exportBrandedReportPDF(params: {
+  title: string;
+  subtitle?: string;
+  business: Business;
+  branchLabel: string;
+  dateRangeLabel: string;
+  generatedByName: string;
+  columns: string[];
+  rows: (string | number)[][];
+  summaryCards?: Array<{ label: string; value: string }>;
+  orientation?: 'portrait' | 'landscape';
+  filename: string;
+}): Promise<void> {
+  const orient = params.orientation || (params.columns.length >= 6 ? 'landscape' : 'portrait');
+  const { doc, autoTable } = await loadPdfTools({ orientation: orient, unit: 'mm', format: 'a4' });
+  const pageW = doc.internal.pageSize.getWidth();
+  const pageH = doc.internal.pageSize.getHeight();
+  const margin = 14;
+  let y = 14;
+
+  // Brand top bar
+  doc.setFillColor(30, 58, 138);
+  doc.rect(0, 0, pageW, 3.5, 'F');
+
+  let textStartX = margin;
+  if (params.business.logoUrl && params.business.logoUrl.startsWith('data:image')) {
+    try {
+      doc.addImage(params.business.logoUrl, 'JPEG', margin, y, 14, 14);
+      textStartX = margin + 18;
+    } catch {
+      // ignore invalid logo
+    }
+  }
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(15);
+  doc.setTextColor(30, 58, 138);
+  doc.text(params.business.name, textStartX, y + 5);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.5);
+  doc.setTextColor(100, 116, 139);
+  const metaParts = [
+    `Branch: ${params.branchLabel}`,
+    params.business.phone ? `Tel: ${params.business.phone}` : '',
+    params.business.kraPin ? `KRA PIN: ${params.business.kraPin}` : '',
+  ].filter(Boolean);
+  doc.text(metaParts.join(' · '), textStartX, y + 10.5);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(12);
+  doc.setTextColor(15, 23, 42);
+  doc.text(params.title, pageW - margin, y + 5, { align: 'right' });
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.5);
+  doc.setTextColor(71, 85, 105);
+  doc.text(`Period: ${params.dateRangeLabel}`, pageW - margin, y + 10.5, { align: 'right' });
+
+  y += 18;
+  doc.setDrawColor(226, 232, 240);
+  doc.line(margin, y, pageW - margin, y);
+  y += 5;
+
+  doc.setFontSize(8);
+  doc.setTextColor(100, 116, 139);
+  const generatedStamp = new Date().toLocaleString('en-KE');
+  doc.text(
+    `${params.subtitle ? `${params.subtitle} · ` : ''}Generated by ${params.generatedByName} on ${generatedStamp}`,
+    margin,
+    y
+  );
+  y += 5;
+
+  if (params.summaryCards && params.summaryCards.length > 0) {
+    const cards = params.summaryCards.slice(0, 4);
+    const gap = 3;
+    const cardW = (pageW - margin * 2 - gap * (cards.length - 1)) / cards.length;
+    const cardH = 14;
+    cards.forEach((c, idx) => {
+      const cx = margin + idx * (cardW + gap);
+      doc.setFillColor(248, 250, 252);
+      doc.setDrawColor(226, 232, 240);
+      doc.roundedRect(cx, y, cardW, cardH, 1.5, 1.5, 'FD');
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(7);
+      doc.setTextColor(100, 116, 139);
+      doc.text(c.label.slice(0, 28), cx + 3, y + 4.8);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(9.5);
+      doc.setTextColor(15, 23, 42);
+      doc.text(c.value.slice(0, 26), cx + 3, y + 10.8);
+    });
+    y += cardH + 5;
+  }
+
+  autoTable(doc, {
+    startY: y,
+    margin: { left: margin, right: margin, bottom: 16 },
+    head: [params.columns],
+    body: params.rows.length > 0 ? params.rows : [['No records found for this period', ...params.columns.slice(1).map(() => '-')]],
+    headStyles: { fillColor: [30, 58, 138], textColor: 255, fontStyle: 'bold', fontSize: 8 },
+    styles: { fontSize: 8, cellPadding: 2.2, overflow: 'linebreak' },
+    alternateRowStyles: { fillColor: [248, 250, 252] },
+  });
+
+  const totalPages = doc.getNumberOfPages();
+  for (let p = 1; p <= totalPages; p++) {
+    doc.setPage(p);
+    doc.setDrawColor(226, 232, 240);
+    doc.line(margin, pageH - 11, pageW - margin, pageH - 11);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.5);
+    doc.setTextColor(100, 116, 139);
+    doc.text(`${params.business.name} · Powered by JEFF SALES360`, margin, pageH - 6.5);
+    doc.text(`Page ${p} of ${totalPages}`, pageW - margin, pageH - 6.5, { align: 'right' });
+  }
+
+  doc.save(params.filename);
+}
+
+export async function generateDailyClosingPDFFile(
+  report: DailyClosingReport,
+  business: Business
+): Promise<{ doc: JsPDFType; file: File | null; filename: string }> {
+  const { doc, autoTable } = await loadPdfTools({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const pageW = doc.internal.pageSize.getWidth();
+  const margin = 14;
+  let y = 14;
+
+  doc.setFillColor(30, 58, 138);
+  doc.rect(0, 0, pageW, 4, 'F');
+
+  let textStartX = margin;
+  if (business.logoUrl && business.logoUrl.startsWith('data:image')) {
+    try {
+      doc.addImage(business.logoUrl, 'JPEG', margin, y, 15, 15);
+      textStartX = margin + 19;
+    } catch {
+      // ignore invalid logo
+    }
+  }
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(16);
+  doc.setTextColor(30, 58, 138);
+  doc.text(business.name, textStartX, y + 5.5);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9);
+  doc.setTextColor(100, 116, 139);
+  doc.text(
+    `Branch: ${report.branchName} · Tel: ${business.phone}${business.kraPin ? ` · KRA: ${business.kraPin}` : ''}`,
+    textStartX,
+    y + 11.5
+  );
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(12);
+  doc.setTextColor(15, 23, 42);
+  doc.text('DAILY CLOSING REPORT', pageW - margin, y + 5.5, { align: 'right' });
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9);
+  doc.text(`Business Day: ${report.date}`, pageW - margin, y + 11.5, { align: 'right' });
+
+  y += 20;
+  doc.setDrawColor(226, 232, 240);
+  doc.line(margin, y, pageW - margin, y);
+  y += 6;
+
+  doc.setFontSize(8.5);
+  doc.setTextColor(71, 85, 105);
+  doc.text(
+    `Closed by: ${report.closedByName} · Timestamp: ${new Date(report.closedAt || Date.now()).toLocaleString('en-KE')}`,
+    margin,
+    y
+  );
+  y += 6;
+
+  // Sales by payment method & cash drawer reconciliation side by side
+  autoTable(doc, {
+    startY: y,
+    margin: { left: margin, right: margin },
+    theme: 'grid',
+    head: [['Sales & Payment Summary', 'Amount (KES)', 'Cash Drawer Reconciliation', 'Amount (KES)']],
+    body: [
+      ['Total Sales (' + report.transactionCount + ' receipts)', formatKES(report.salesTotal), 'Cash Sales Collected', formatKES(report.cashSales)],
+      ['Cash Sales', formatKES(report.cashSales), 'Cash Debt Payments (+)', formatKES(report.debtPaymentsCash)],
+      ['M-Pesa Sales', formatKES(report.mpesaSales), 'Cash Expenses Paid Out (-)', formatKES(report.cashExpenses)],
+      ['Card Sales', formatKES(report.cardSales), 'Expected Cash in Drawer', formatKES(report.expectedCash)],
+      ['Credit / Debt Sales', formatKES(report.creditSales), 'Actual Counted Cash', formatKES(report.countedCash)],
+      [
+        'Prepaid Wallet Sales',
+        formatKES(report.walletSales),
+        report.variance === 0 ? 'Cash Variance (Balanced)' : report.variance > 0 ? 'Cash Variance (Overage)' : 'Cash Variance (Shortage)',
+        `${report.variance >= 0 ? '+' : ''}${formatKES(report.variance)}`,
+      ],
+    ],
+    headStyles: { fillColor: [30, 58, 138], textColor: 255, fontStyle: 'bold', fontSize: 8.5 },
+    styles: { fontSize: 8.5, cellPadding: 2.5 },
+  });
+
+  y = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y + 50) + 7;
+
+  // Top Selling Items
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10.5);
+  doc.setTextColor(15, 23, 42);
+  doc.text('Top Selling Items / Services', margin, y);
+  y += 3;
+
+  autoTable(doc, {
+    startY: y,
+    margin: { left: margin, right: margin },
+    head: [['#', 'Product / Service', 'Qty Sold', 'Revenue']],
+    body:
+      report.topItems.length > 0
+        ? report.topItems.slice(0, 10).map((it, idx) => [
+            idx + 1,
+            it.name,
+            Number(it.qty).toLocaleString('en-KE'),
+            formatKES(it.revenue),
+          ])
+        : [['-', 'No items sold on this date', '-', '-']],
+    headStyles: { fillColor: [22, 163, 74], textColor: 255, fontStyle: 'bold', fontSize: 8.5 },
+    styles: { fontSize: 8.5, cellPadding: 2.2 },
+  });
+
+  y = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y + 40) + 7;
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.5);
+  doc.setTextColor(15, 23, 42);
+  doc.text(`Total Operating Expenses (All Methods): ${formatKES(report.expensesTotal)}`, margin, y);
+  y += 5.5;
+  doc.text(`Low / Out-of-Stock Alerts: ${report.lowStockCount} item(s)`, margin, y);
+  y += 6.5;
+
+  if (report.notes) {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(9);
+    doc.setTextColor(51, 65, 85);
+    const noteLines = doc.splitTextToSize(`Closing Notes: ${report.notes}`, pageW - margin * 2);
+    doc.text(noteLines, margin, y);
+  }
+
+  const pageH = doc.internal.pageSize.getHeight();
+  doc.setDrawColor(226, 232, 240);
+  doc.line(margin, pageH - 12, pageW - margin, pageH - 12);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.5);
+  doc.setTextColor(100, 116, 139);
+  doc.text(`${business.name} · Daily Closing Report · Page 1 of 1`, margin, pageH - 7);
+
+  const safeBranch = report.branchName.replace(/[^a-zA-Z0-9_-]+/g, '_');
+  const filename = `Daily_Closing_${safeBranch}_${report.date}.pdf`;
+  let file: File | null = null;
+  try {
+    const blob = doc.output('blob');
+    file = new File([blob], filename, { type: 'application/pdf' });
+  } catch {
+    file = null;
+  }
+
+  return { doc, file, filename };
+}
+
+export async function exportDailyClosingReportPDF(report: DailyClosingReport, business: Business): Promise<void> {
+  const { doc, filename } = await generateDailyClosingPDFFile(report, business);
+  doc.save(filename);
+}
+
+export async function exportCyberVouchersPDF(
   vouchers: CyberVoucher[],
   business: Business,
   paperSize: PaperSize = 'A4'
-): void {
+): Promise<void> {
   if (vouchers.length === 0) return;
 
   if (paperSize === '58mm' || paperSize === '80mm') {
@@ -570,7 +856,7 @@ export function exportCyberVouchersPDF(
     const margin = 4;
     const cardHeight = 46;
     const totalHeight = Math.max(80, vouchers.length * cardHeight + 14);
-    const doc = new jsPDF({
+    const { doc } = await loadPdfTools({
       orientation: 'portrait',
       unit: 'mm',
       format: [widthMm, totalHeight],
@@ -613,7 +899,7 @@ export function exportCyberVouchersPDF(
   }
 
   // A4 3-column printable voucher cards
-  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const { doc } = await loadPdfTools({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   const cols = 3;
   const rowsPerPage = 6;
   const marginX = 12;

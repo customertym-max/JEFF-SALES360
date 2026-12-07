@@ -17,6 +17,7 @@ import {
   Settings2,
   ShoppingBag,
   Square,
+  Sun,
   Ticket,
   User,
   Wallet,
@@ -25,6 +26,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
+import { useWakeLock } from '../hooks/useWakeLock';
 import { useToast } from '../components/Toast';
 import { ReceiptModal } from '../components/ReceiptModal';
 import {
@@ -138,6 +140,8 @@ export const CyberStationsPage: React.FC<{
 }) => {
   const { business, branches, activeBranchId, user, member, permissions, adminViewBusinessId } =
     useAuth();
+  const { isSupported: wakeSupported, isActive: wakeActive, toggle: toggleWake } =
+    useWakeLock('cyber-stations');
   const { showToast } = useToast();
 
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -934,6 +938,7 @@ export const CyberStationsPage: React.FC<{
         creditOverrideReason: payCreditOverrideReason.trim(),
         actorUid: user.uid,
         actorName: member?.name || user.email || 'Attendant',
+        timezone: business.settings.businessTimezone,
       };
 
       const res = isPendingSettle
@@ -1184,6 +1189,21 @@ export const CyberStationsPage: React.FC<{
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {wakeSupported && (
+            <button
+              type="button"
+              onClick={() => void toggleWake()}
+              title="Keep screen awake while monitoring live stations"
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold min-h-[40px] transition-colors ${
+                wakeActive
+                  ? 'border-amber-300 bg-amber-50 dark:bg-amber-950/30 dark:border-amber-800 text-amber-800 dark:text-amber-300'
+                  : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200'
+              }`}
+            >
+              <Sun className="w-4 h-4" />
+              {wakeActive ? 'Screen Awake' : 'Keep Awake'}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => onNavigate('print-jobs')}
@@ -1314,7 +1334,7 @@ export const CyberStationsPage: React.FC<{
               )}
             </div>
           ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+            <div className="pos-touch-surface grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
               {activeBoardStations.map((st) => {
                 const session = st.currentSessionId ? sessionsMap.get(st.currentSessionId) || null : null;
                 const metrics = session ? computeSessionMetrics(session, business?.settings, nowMs) : null;

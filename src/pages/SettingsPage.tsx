@@ -1,25 +1,87 @@
-import React, { useState } from 'react';
-import { Building2, Download, Loader2, Plus, RotateCcw, Save, Sparkles, Trash2 } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  Building2,
+  CheckCircle2,
+  Database,
+  Download,
+  FileSpreadsheet,
+  HardDrive,
+  Loader2,
+  Plus,
+  RotateCcw,
+  Save,
+  ShieldAlert,
+  Sparkles,
+  Trash2,
+} from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
+import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { useToast } from '../components/Toast';
+import { PWAInstallButton } from '../components/PWAInstallButton';
 import {
   clearSampleBusinessData,
   createBranch,
   exportBusinessSnapshot,
+  fetchBusinessClosureRequest,
   seedSampleBusinessData,
+  submitBusinessClosureRequest,
   updateBusinessSettings,
 } from '../services/firestoreService';
+import { exportCSV } from '../utils/pdfExport';
+import {
+  getDeviceCode,
+  getExportHistory,
+  queueOfflinePhoto,
+  recordExportHistory,
+} from '../utils/offlineQueue';
 import {
   compressImageToDataUrl,
   mapOperationErrorToMessage,
   normalizeKenyanPhone,
 } from '../utils/validation';
-import { BusinessType, PaperSize } from '../types';
+import { AVAILABLE_TIMEZONES, DEFAULT_BUSINESS_TIMEZONE } from '../utils/reporting';
+import {
+  AttendanceRecord,
+  BusinessMember,
+  BusinessType,
+  ClosureRequest,
+  Customer,
+  Expense,
+  ExportHistoryEntry,
+  PaperSize,
+  Product,
+  Sale,
+  Supplier,
+} from '../types';
 
 export const SettingsPage: React.FC<{
   onOpenOnboarding?: () => void;
-}> = ({ onOpenOnboarding }) => {
+  products?: Product[];
+  sales?: Sale[];
+  customers?: Customer[];
+  suppliers?: Supplier[];
+  expenses?: Expense[];
+  members?: BusinessMember[];
+  attendance?: AttendanceRecord[];
+}> = ({
+  onOpenOnboarding,
+  products = [],
+  sales = [],
+  customers = [],
+  suppliers = [],
+  expenses = [],
+  members = [],
+  attendance = [],
+}) => {
   const { business, branches, activeBranchId, user, member } = useAuth();
+  const {
+    isOnline,
+    pendingOpsCount,
+    queuedPhotoCount,
+    storageQuota,
+    clearLocalCacheAfterSync,
+  } = useOnlineStatus();
   const { showToast } = useToast();
 
   const [name, setName] = useState(business?.name || '');
@@ -95,6 +157,9 @@ export const SettingsPage: React.FC<{
   const [creditDueDays, setCreditDueDays] = useState(
     String(business?.settings.creditDueDays ?? 30)
   );
+  const [businessTimezone, setBusinessTimezone] = useState(
+    business?.settings.businessTimezone || DEFAULT_BUSINESS_TIMEZONE
+  );
 
   const [newBranchName, setNewBranchName] = useState('');
   const [newBranchLoc, setNewBranchLoc] = useState('');
@@ -104,6 +169,23 @@ export const SettingsPage: React.FC<{
   const [seedingDemo, setSeedingDemo] = useState(false);
   const [clearingDemo, setClearingDemo] = useState(false);
   const [confirmClearDemo, setConfirmClearDemo] = useState(false);
+  const [clearingCache, setClearingCache] = useState(false);
+  const [exportHistory, setExportHistory] = useState<ExportHistoryEntry[]>(() =>
+    business?.id ? getExportHistory(business.id) : []
+  );
+  const [closureRequest, setClosureRequest] = useState<ClosureRequest | null>(null);
+  const [closureReason, setClosureReason] = useState('');
+  const [submittingClosure, setSubmittingClosure] = useState(false);
+
+  useEffect(() => {
+    if (!business?.id) return;
+    setExportHistory(getExportHistory(business.id));
+    fetchBusinessClosureRequest(business.id)
+      .then((req) => setClosureRequest(req))
+      .catch(() => {
+        // Offline or unavailable; ignore quietly
+      });
+  }, [business?.id]);
 
   if (!business || !user) return null;
 
@@ -181,6 +263,7 @@ export const SettingsPage: React.FC<{
             loyaltyPointValueKes: Math.max(0.1, Number(loyaltyPointValueKes) || 1),
             defaultCreditLimit: Math.max(0, Number(defaultCreditLimit) || 0),
             creditDueDays: Math.max(1, Number(creditDueDays) || 30),
+            businessTimezone: businessTimezone || DEFAULT_BUSINESS_TIMEZONE,
           },
         },
         user.uid,
@@ -219,9 +302,19 @@ export const SettingsPage: React.FC<{
     const f = e.target.files?.[0];
     if (!f) return;
     try {
-      const url = await compressImageToDataUrl(f, 260, 0.72);
-      setLogoUrl(url);
-      showToast('Logo ready — click Save Settings to apply', 'info');
+      const url = await compressImageToDataUrl(f, 1200, 0.72, 140000);
+      if (!navigator.onLine) {
+        queueOfflinePhoto({
+          collectionPath: 'businesses',
+          docId: business.id,
+          field: 'logoUrl',
+          dataUrl: url,
+        });
+        showToast('Offline: logo queued to sync automatically when online', 'info');
+      } else {
+        setLogoUrl(url);
+        showToast('Logo ready — click Save Settings to apply', 'info');
+      }
     } catch {
       showToast('Could not read the selected logo image.', 'error');
     }
@@ -232,18 +325,100 @@ export const SettingsPage: React.FC<{
     setExporting(true);
     try {
       const snap = await exportBusinessSnapshot(business.id);
+      const dateStr = new Date().toISOString().slice(0, 10);
+      const filename = `${business.name.replace(/\s+/g, '_')}_backup_${dateStr}.json`;
       const blob = new Blob([JSON.stringify(snap, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `${business.name.replace(/\s+/g, '_')}_backup.json`;
+      a.download = filename;
       a.click();
       URL.revokeObjectURL(url);
-      showToast('Business data exported', 'success');
+
+      const exportedAt = new Date().toISOString();
+      await updateBusinessSettings(
+        business.id,
+        {
+          settings: {
+            ...business.settings,
+            lastExportedAt: exportedAt,
+          },
+        },
+        user.uid,
+        actorName
+      );
+      recordExportHistory(business.id, {
+        type: 'full_json',
+        label: `Full JSON Backup (${filename})`,
+        rowCount: Object.keys(snap).length,
+        actorName,
+      });
+      setExportHistory(getExportHistory(business.id));
+      showToast('Full JSON backup exported & recorded', 'success');
     } catch (err) {
       showToast(mapOperationErrorToMessage(err, 'Export failed.'), 'error');
     } finally {
       setExporting(false);
+    }
+  };
+
+  const handleExportModuleCSV = (
+    label: string,
+    suffix: string,
+    headers: string[],
+    rows: Array<Array<string | number>>
+  ) => {
+    const filename = `${business.name.replace(/\s+/g, '_')}_${suffix}_${new Date().toISOString().slice(0, 10)}.csv`;
+    exportCSV(filename, headers, rows);
+    recordExportHistory(business.id, {
+      type: suffix,
+      label: `${label} (${filename})`,
+      rowCount: rows.length,
+      actorName,
+    });
+    setExportHistory(getExportHistory(business.id));
+    showToast(`${label} exported to CSV`, 'success');
+  };
+
+  const handleClearLocalCache = async () => {
+    if (clearingCache) return;
+    setClearingCache(true);
+    try {
+      const result = await clearLocalCacheAfterSync();
+      showToast(result.message, result.ok ? 'success' : 'error');
+    } finally {
+      setClearingCache(false);
+    }
+  };
+
+  const handleRequestClosure = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (submittingClosure) return;
+    if (!business.settings.lastExportedAt) {
+      showToast('Export your full JSON backup first before requesting closure.', 'error');
+      return;
+    }
+    if (!isOnline) {
+      showToast('Connect to the internet to submit an account closure request.', 'error');
+      return;
+    }
+    setSubmittingClosure(true);
+    try {
+      await submitBusinessClosureRequest({
+        business,
+        requestedByUid: user.uid,
+        requestedByName: actorName,
+        reason: closureReason,
+        lastExportedAt: business.settings.lastExportedAt,
+      });
+      const updatedReq = await fetchBusinessClosureRequest(business.id);
+      setClosureRequest(updatedReq);
+      setClosureReason('');
+      showToast('Account closure request sent to Super Admin for confirmation.', 'info');
+    } catch (err) {
+      showToast(mapOperationErrorToMessage(err, 'Could not submit closure request.'), 'error');
+    } finally {
+      setSubmittingClosure(false);
     }
   };
 
@@ -271,7 +446,7 @@ export const SettingsPage: React.FC<{
     if (clearingDemo) return;
     setClearingDemo(true);
     try {
-      await clearSampleBusinessData(business.id);
+      await clearSampleBusinessData(business.id, user.uid, actorName);
       setConfirmClearDemo(false);
       showToast('Sample demo items removed.', 'info');
     } catch (err) {
@@ -357,6 +532,20 @@ export const SettingsPage: React.FC<{
           <div>
             <label className="block text-xs font-semibold mb-1">Logo Upload</label>
             <input type="file" accept="image/*" onChange={(e) => void handleLogoUpload(e)} className="text-xs" />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1">Business Day Timezone</label>
+            <select
+              value={businessTimezone}
+              onChange={(e) => setBusinessTimezone(e.target.value)}
+              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+            >
+              {AVAILABLE_TIMEZONES.map((tz) => (
+                <option key={tz.value} value={tz.value}>
+                  {tz.label}
+                </option>
+              ))}
+            </select>
           </div>
         </div>
 
@@ -759,20 +948,294 @@ export const SettingsPage: React.FC<{
         </div>
       </div>
 
-      {/* Data Backup Export */}
+      {/* Install App on Any Device */}
       <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 flex flex-wrap items-center justify-between gap-3">
-        <div className="text-xs text-slate-600 dark:text-slate-400">
-          Download a JSON snapshot of your business profile, branches, inventory, and sales anytime.
+        <div className="space-y-1">
+          <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+            Install App (Android, iPhone &amp; Desktop)
+          </h3>
+          <p className="text-xs text-slate-600 dark:text-slate-400">
+            Install JEFF SALES360 on your counter tablet, phone, or Windows PC for fast offline startup.
+          </p>
         </div>
-        <button
-          type="button"
-          onClick={() => void handleExportJSON()}
-          disabled={exporting}
-          className="inline-flex items-center gap-1.5 rounded-xl bg-blue-900 text-white px-4 py-2.5 text-xs font-semibold disabled:opacity-60"
-        >
-          {exporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
-          {exporting ? 'Exporting...' : 'Export JSON Backup'}
-        </button>
+        <PWAInstallButton showGuideButton />
+      </div>
+
+      {/* Data, Backups & Local Cache (Settings > Data) */}
+      <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Database className="w-5 h-5 text-blue-900 dark:text-blue-400" />
+            <div>
+              <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                Data, Backups &amp; Offline Storage
+              </h3>
+              <p className="text-xs text-slate-500">
+                Download CSV spreadsheets per module or a full JSON backup anytime.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleExportJSON()}
+            disabled={exporting}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-blue-900 hover:bg-blue-800 text-white px-4 py-2.5 text-xs font-semibold min-h-[40px] disabled:opacity-60"
+          >
+            {exporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+            {exporting ? 'Exporting...' : 'Export Full JSON Backup'}
+          </button>
+        </div>
+
+        {/* Individual CSV Exports */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+          <button
+            type="button"
+            onClick={() =>
+              handleExportModuleCSV(
+                'Products CSV',
+                'products',
+                ['Name', 'SKU', 'Barcode', 'Category', 'Buy KES', 'Sell KES', 'Stock', 'Unit', 'Active'],
+                products.map((p) => [
+                  p.name,
+                  p.sku,
+                  p.barcode,
+                  p.category,
+                  p.buyingPrice,
+                  p.sellingPrice,
+                  p.stockQty,
+                  p.unit,
+                  p.active ? 'Yes' : 'Archived',
+                ])
+              )
+            }
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 min-h-[40px]"
+          >
+            <FileSpreadsheet className="w-4 h-4 text-green-600" />
+            Products ({products.length})
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              handleExportModuleCSV(
+                'Sales CSV',
+                'sales',
+                ['Receipt', 'Date', 'Cashier', 'Customer', 'Method', 'Total KES', 'Status'],
+                sales.map((s) => [
+                  s.receiptNumber,
+                  s.clientTimestamp,
+                  s.cashierName,
+                  s.customerName || 'Walk-in',
+                  s.paymentMethod,
+                  s.totalAmount,
+                  s.status,
+                ])
+              )
+            }
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 min-h-[40px]"
+          >
+            <FileSpreadsheet className="w-4 h-4 text-green-600" />
+            Sales ({sales.length})
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              handleExportModuleCSV(
+                'Customers CSV',
+                'customers',
+                ['Name', 'Phone', 'Email', 'Spent KES', 'Debt KES', 'Credit Limit', 'Active'],
+                customers.map((c) => [
+                  c.name,
+                  c.phone,
+                  c.email,
+                  c.totalSpent,
+                  c.creditBalance,
+                  c.creditLimit || 0,
+                  c.active === false ? 'Archived' : 'Yes',
+                ])
+              )
+            }
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 min-h-[40px]"
+          >
+            <FileSpreadsheet className="w-4 h-4 text-green-600" />
+            Customers ({customers.length})
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              handleExportModuleCSV(
+                'Suppliers CSV',
+                'suppliers',
+                ['Name', 'Contact', 'Phone', 'Location', 'Balance Owed KES', 'Active'],
+                suppliers.map((s) => [
+                  s.name,
+                  s.contactPerson || '',
+                  s.phone,
+                  s.location || '',
+                  s.balanceOwed,
+                  s.active === false ? 'Archived' : 'Yes',
+                ])
+              )
+            }
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 min-h-[40px]"
+          >
+            <FileSpreadsheet className="w-4 h-4 text-green-600" />
+            Suppliers ({suppliers.length})
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              handleExportModuleCSV(
+                'Expenses CSV',
+                'expenses',
+                ['Date', 'Category', 'Payee', 'Method', 'Amount KES', 'Recorded By', 'Notes'],
+                expenses.map((ex) => [
+                  ex.date || '',
+                  ex.category || '',
+                  ex.payee || '',
+                  ex.paymentMethod || 'cash',
+                  ex.amount || 0,
+                  ex.recordedByName || '',
+                  ex.notes || '',
+                ])
+              )
+            }
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 min-h-[40px]"
+          >
+            <FileSpreadsheet className="w-4 h-4 text-green-600" />
+            Expenses ({expenses.length})
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              handleExportModuleCSV(
+                'Staff & Attendance CSV',
+                'staff_attendance',
+                ['Staff', 'Role/Date', 'Phone/ClockIn', 'Email/ClockOut', 'Status/Notes'],
+                [
+                  ...members.map((m) => [m.name, m.role, m.phone, m.email, m.active ? 'Active' : 'Archived']),
+                  ...attendance.map((a) => [
+                    a.staffName,
+                    a.date,
+                    a.clockIn,
+                    a.clockOut || 'Open',
+                    a.notes || (a.clockOut ? 'Closed' : 'Open'),
+                  ]),
+                ]
+              )
+            }
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 min-h-[40px]"
+          >
+            <FileSpreadsheet className="w-4 h-4 text-green-600" />
+            Staff &amp; Logs ({members.length})
+          </button>
+        </div>
+
+        {/* Storage Quota & Clear Cache */}
+        <div className="rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-1 text-xs">
+            <div className="font-bold flex items-center gap-1.5 text-slate-900 dark:text-white">
+              <HardDrive className="w-4 h-4 text-blue-900 dark:text-blue-400" />
+              Device Offline Storage · Device Prefix <span className="font-mono">{getDeviceCode()}</span>
+            </div>
+            <div className="text-slate-500 font-mono">
+              {storageQuota
+                ? `${storageQuota.usageMb} MB used of ${storageQuota.quotaMb} MB (${storageQuota.percentUsed}%)`
+                : 'Storage estimate unavailable on this browser'}{' '}
+              · Pending sync items: {pendingOpsCount} · Queued photos: {queuedPhotoCount}
+            </div>
+            {storageQuota?.isLowSpace && (
+              <div className="text-amber-700 dark:text-amber-300 font-semibold flex items-center gap-1">
+                <AlertTriangle className="w-3.5 h-3.5" />
+                Device browser storage is running low ({storageQuota.percentUsed}% used).
+              </div>
+            )}
+          </div>
+          <button
+            type="button"
+            disabled={clearingCache}
+            onClick={() => void handleClearLocalCache()}
+            className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 min-h-[40px]"
+          >
+            {clearingCache ? 'Clearing...' : 'Clear local cache after sync'}
+          </button>
+        </div>
+
+        {/* Export History Log */}
+        {exportHistory.length > 0 && (
+          <div className="space-y-2">
+            <div className="text-xs font-bold text-slate-700 dark:text-slate-300">
+              Recent Exports on This Device
+            </div>
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+              {exportHistory.slice(0, 6).map((item) => (
+                <div key={item.id} className="px-3 py-2 flex items-center justify-between gap-2">
+                  <div>
+                    <span className="font-semibold text-slate-900 dark:text-white">{item.label}</span>
+                    <span className="text-slate-500 font-mono ml-2">
+                      {item.rowCount} items · {item.actorName}
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-slate-500 font-mono shrink-0">
+                    {new Date(item.exportedAt).toLocaleString('en-KE')}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Account Closure Request (Never Auto-Deletes) */}
+      <div className="rounded-2xl bg-white dark:bg-slate-900 border border-red-200 dark:border-red-900/50 p-6 space-y-3">
+        <div className="flex items-center gap-2">
+          <ShieldAlert className="w-5 h-5 text-red-600" />
+          <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+            Business Account Closure Request
+          </h3>
+        </div>
+        <p className="text-xs text-slate-600 dark:text-slate-400">
+          For data safety, closing a business never auto-deletes your records. Export your full JSON backup first, then submit a closure request for Super Admin confirmation.
+        </p>
+
+        {closureRequest ? (
+          <div className="rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 p-3.5 text-xs space-y-1">
+            <div className="font-bold flex items-center gap-1.5 text-amber-900 dark:text-amber-200">
+              <CheckCircle2 className="w-4 h-4" />
+              Closure Request Status: <span className="uppercase">{closureRequest.status}</span>
+            </div>
+            <div className="text-slate-600 dark:text-slate-300">
+              Requested: {closureRequest.createdAt?.toDate?.().toLocaleString('en-KE') || 'Just now'} · Last backup:{' '}
+              {new Date(closureRequest.lastExportedAt).toLocaleString('en-KE')}
+            </div>
+            {closureRequest.reason && (
+              <div className="text-slate-600 dark:text-slate-400">Reason: {closureRequest.reason}</div>
+            )}
+          </div>
+        ) : (
+          <form onSubmit={handleRequestClosure} className="space-y-3">
+            {!business.settings.lastExportedAt && (
+              <div className="rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 p-3 text-xs text-amber-800 dark:text-amber-300">
+                Export your <strong>Full JSON Backup</strong> above before submitting a closure request.
+              </div>
+            )}
+            <div className="flex flex-wrap gap-2">
+              <input
+                type="text"
+                value={closureReason}
+                onChange={(e) => setClosureReason(e.target.value)}
+                placeholder="Optional reason for closing account..."
+                className="flex-1 min-w-[220px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs"
+              />
+              <button
+                type="submit"
+                disabled={submittingClosure || !business.settings.lastExportedAt || !isOnline}
+                className="rounded-xl bg-red-600 hover:bg-red-700 text-white px-4 py-2 text-xs font-semibold min-h-[40px] disabled:opacity-50"
+              >
+                {submittingClosure ? 'Submitting...' : 'Request Account Closure'}
+              </button>
+            </div>
+          </form>
+        )}
       </div>
     </div>
   );

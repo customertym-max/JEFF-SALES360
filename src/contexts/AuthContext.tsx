@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   User,
   onAuthStateChanged,
@@ -14,19 +14,21 @@ import {
   collection,
   doc,
   getDoc,
+  getDocFromServer,
   onSnapshot,
   query,
   limit,
   updateDoc,
   serverTimestamp,
 } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { auth, checkServerClockSkewMinutes, db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
   Branch,
   Business,
   BusinessMember,
   BusinessType,
   DEFAULT_OWNER_PERMISSIONS,
+  PlatformConfig,
   StaffPermissions,
   SubscriptionDoc,
   SUPER_ADMIN_BOOT_EMAIL,
@@ -45,10 +47,14 @@ interface CachedSubState {
   status: string;
   expiresAtMs: number;
   manualLocked: boolean;
+  lastVerifiedAtMs: number;
+  offlineGraceHours: number;
 }
 
 const SUB_CACHE_KEY = 'jeff_sales360_sub_cache';
+const GRACE_HOURS_CACHE_KEY = 'jeff_sales360_grace_hours';
 const THEME_KEY = 'jeff_sales360_theme';
+const DEFAULT_GRACE_HOURS = 48;
 
 interface AuthContextValue {
   user: User | null;
@@ -64,6 +70,10 @@ interface AuthContextValue {
   isSuperAdminEmail: boolean;
   isSuperAdmin: boolean;
   isLocked: boolean;
+  isOfflineGrace: boolean;
+  graceHoursRemaining: number;
+  offlineGraceHours: number;
+  clockSkewMinutes: number;
   lockReason: string;
   daysLeft: number;
   isTrial: boolean;
@@ -115,6 +125,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [isSuperAdminDoc, setIsSuperAdminDoc] = useState(false);
   const [adminViewBusinessId, setAdminViewBusinessId] = useState<string | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
+  const [isOnlineState, setIsOnlineState] = useState(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [offlineGraceHours, setOfflineGraceHours] = useState<number>(() => {
+    if (typeof window === 'undefined') return DEFAULT_GRACE_HOURS;
+    const saved = Number(localStorage.getItem(GRACE_HOURS_CACHE_KEY));
+    return Number.isFinite(saved) && saved >= 0 ? saved : DEFAULT_GRACE_HOURS;
+  });
+  const [clockSkewMinutes, setClockSkewMinutes] = useState(0);
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     return localStorage.getItem(THEME_KEY) === 'dark';
@@ -122,6 +141,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   // Prevents onAuthStateChanged from racing with atomic sign-up batch
   const signupPromiseRef = useRef<Promise<void> | null>(null);
+  const lastLoginLoggedBizRef = useRef<string>('');
 
   useEffect(() => {
     const root = document.documentElement;
@@ -138,6 +158,30 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const timer = setInterval(() => setNowTick(Date.now()), 30000);
     return () => clearInterval(timer);
   }, []);
+
+  const refreshClockSkew = useCallback(async () => {
+    const skew = await checkServerClockSkewMinutes();
+    setClockSkewMinutes(skew);
+  }, []);
+
+  useEffect(() => {
+    void refreshClockSkew();
+    const onOnline = () => {
+      setIsOnlineState(true);
+      setNowTick(Date.now());
+      void refreshClockSkew();
+    };
+    const onOffline = () => {
+      setIsOnlineState(false);
+      setNowTick(Date.now());
+    };
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, [refreshClockSkew]);
 
   const toggleDarkMode = () => setDarkMode((prev) => !prev);
 
@@ -172,7 +216,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     // Check if there is a pending staff invite for this email
-    if (firebaseUser.email) {
+    if (firebaseUser.email && (typeof navigator === 'undefined' || navigator.onLine)) {
       await claimPendingInviteIfAny(
         firebaseUser.uid,
         firebaseUser.email,
@@ -221,6 +265,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setBranches([]);
         setIsSuperAdminDoc(false);
         setAdminViewBusinessId(null);
+        lastLoginLoggedBizRef.current = '';
       }
       setAuthReady(true);
     });
@@ -236,6 +281,25 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (!user || !emailVerified) return false;
     return isSuperAdminDoc || user.email?.toLowerCase() === SUPER_ADMIN_BOOT_EMAIL;
   }, [user, emailVerified, isSuperAdminDoc]);
+
+  // Fetch global platform/config once when signed in (for configurable offline grace period)
+  useEffect(() => {
+    if (!authReady || !user) return;
+    getDoc(doc(db, 'platform', 'config'))
+      .then((snap) => {
+        if (snap.exists()) {
+          const cfg = snap.data() as PlatformConfig;
+          const hrs = Number(cfg.offlineGraceHours);
+          if (Number.isFinite(hrs) && hrs >= 0) {
+            setOfflineGraceHours(hrs);
+            localStorage.setItem(GRACE_HOURS_CACHE_KEY, String(hrs));
+          }
+        }
+      })
+      .catch(() => {
+        // Keep cached or default 48h grace when offline
+      });
+  }, [authReady, user, isOnlineState]);
 
   // Subscribe to user profile (for non-super-admin customer/staff users)
   useEffect(() => {
@@ -281,23 +345,29 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       (err) => handleFirestoreError(err, OperationType.GET, `businesses/${effectiveBusinessId}`)
     );
 
+    const persistSubCache = (sub: SubscriptionDoc) => {
+      const expiresAtMs =
+        sub.status === 'trial'
+          ? sub.trialEndsAt?.toMillis?.() ?? 0
+          : sub.currentPeriodEnd?.toMillis?.() ?? 0;
+      const cachePayload: CachedSubState = {
+        businessId: effectiveBusinessId,
+        status: sub.status,
+        expiresAtMs,
+        manualLocked: sub.manualLocked,
+        lastVerifiedAtMs: Date.now(),
+        offlineGraceHours,
+      };
+      localStorage.setItem(SUB_CACHE_KEY, JSON.stringify(cachePayload));
+    };
+
     const unsubSub = onSnapshot(
       doc(db, 'businesses', effectiveBusinessId, 'subscription', 'current'),
       (snap) => {
         if (snap.exists()) {
           const sub = snap.data() as SubscriptionDoc;
           setSubscription(sub);
-          const expiresAtMs =
-            sub.status === 'trial'
-              ? sub.trialEndsAt?.toMillis?.() ?? 0
-              : sub.currentPeriodEnd?.toMillis?.() ?? 0;
-          const cachePayload: CachedSubState = {
-            businessId: effectiveBusinessId,
-            status: sub.status,
-            expiresAtMs,
-            manualLocked: sub.manualLocked,
-          };
-          localStorage.setItem(SUB_CACHE_KEY, JSON.stringify(cachePayload));
+          persistSubCache(sub);
         } else {
           setSubscription(null);
         }
@@ -352,15 +422,70 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       unsubMember();
       unsubBranches();
     };
-  }, [authReady, user, effectiveBusinessId, adminViewBusinessId]);
+  }, [authReady, user, effectiveBusinessId, adminViewBusinessId, offlineGraceHours]);
 
-  // Calculate immediate subscription lock state (supports offline cached expiry check)
-  const { isLocked, lockReason, daysLeft, isTrial } = useMemo(() => {
+  // Immediately re-check subscription with Firestore server when coming back online
+  useEffect(() => {
+    if (!isOnlineState || !effectiveBusinessId || !user || adminViewBusinessId) return;
+    getDocFromServer(doc(db, 'businesses', effectiveBusinessId, 'subscription', 'current'))
+      .then((snap) => {
+        if (snap.exists()) {
+          const sub = snap.data() as SubscriptionDoc;
+          setSubscription(sub);
+          const expiresAtMs =
+            sub.status === 'trial'
+              ? sub.trialEndsAt?.toMillis?.() ?? 0
+              : sub.currentPeriodEnd?.toMillis?.() ?? 0;
+          const cachePayload: CachedSubState = {
+            businessId: effectiveBusinessId,
+            status: sub.status,
+            expiresAtMs,
+            manualLocked: sub.manualLocked,
+            lastVerifiedAtMs: Date.now(),
+            offlineGraceHours,
+          };
+          localStorage.setItem(SUB_CACHE_KEY, JSON.stringify(cachePayload));
+        }
+      })
+      .catch(() => {
+        // Ignore transient reconnect race
+      });
+  }, [isOnlineState, effectiveBusinessId, user, adminViewBusinessId, offlineGraceHours]);
+
+  // Record lastLoginAt on business document when online & active
+  useEffect(() => {
+    if (!isOnlineState || !user || !effectiveBusinessId || !member || adminViewBusinessId) return;
+    if (lastLoginLoggedBizRef.current === `${effectiveBusinessId}_${user.uid}`) return;
+    lastLoginLoggedBizRef.current = `${effectiveBusinessId}_${user.uid}`;
+    updateDoc(doc(db, 'businesses', effectiveBusinessId), {
+      lastLoginAt: new Date().toISOString(),
+      updatedAt: serverTimestamp(),
+    }).catch(() => {
+      // Ignore if subscription is locked or offline
+    });
+  }, [isOnlineState, user, effectiveBusinessId, member, adminViewBusinessId]);
+
+  // Calculate immediate subscription lock state (supports offline grace period)
+  const { isLocked, isOfflineGrace, graceHoursRemaining, lockReason, daysLeft, isTrial } = useMemo(() => {
     if (adminViewBusinessId && isSuperAdmin) {
-      return { isLocked: false, lockReason: '', daysLeft: 30, isTrial: false };
+      return {
+        isLocked: false,
+        isOfflineGrace: false,
+        graceHoursRemaining: 0,
+        lockReason: '',
+        daysLeft: 30,
+        isTrial: false,
+      };
     }
     if (!effectiveBusinessId) {
-      return { isLocked: false, lockReason: '', daysLeft: 7, isTrial: true };
+      return {
+        isLocked: false,
+        isOfflineGrace: false,
+        graceHoursRemaining: 0,
+        lockReason: '',
+        daysLeft: 7,
+        isTrial: true,
+      };
     }
 
     let status = subscription?.status;
@@ -389,21 +514,48 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     if (!status) {
-      return { isLocked: false, lockReason: '', daysLeft: 7, isTrial: true };
+      return {
+        isLocked: false,
+        isOfflineGrace: false,
+        graceHoursRemaining: 0,
+        lockReason: '',
+        daysLeft: 7,
+        isTrial: true,
+      };
     }
 
     if (manualLocked || status === 'locked') {
       return {
         isLocked: true,
+        isOfflineGrace: false,
+        graceHoursRemaining: 0,
         lockReason: 'This business account has been locked by administration.',
         daysLeft: 0,
         isTrial: false,
       };
     }
 
-    if (status === 'expired' || (expiryMs > 0 && nowTick >= expiryMs)) {
+    const expiredByClock = status === 'expired' || (expiryMs > 0 && nowTick >= expiryMs);
+    if (expiredByClock) {
+      // Allow configurable offline grace period ONLY while offline and within graceHours after expiry
+      const graceMs = Math.max(0, offlineGraceHours) * 60 * 60 * 1000;
+      const elapsedAfterExpiry = expiryMs > 0 ? Math.max(0, nowTick - expiryMs) : Infinity;
+      if (!isOnlineState && status !== 'expired' && graceMs > 0 && elapsedAfterExpiry < graceMs) {
+        const remainingHrs = Math.max(1, Math.ceil((graceMs - elapsedAfterExpiry) / (60 * 60 * 1000)));
+        return {
+          isLocked: false,
+          isOfflineGrace: true,
+          graceHoursRemaining: remainingHrs,
+          lockReason: '',
+          daysLeft: 0,
+          isTrial: status === 'trial',
+        };
+      }
+
       return {
         isLocked: true,
+        isOfflineGrace: false,
+        graceHoursRemaining: 0,
         lockReason:
           status === 'trial'
             ? 'Your 7-day free trial has ended. Pay KES 1,000 via M-Pesa to unlock immediately.'
@@ -417,11 +569,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const dLeft = Math.ceil(msLeft / (24 * 60 * 60 * 1000));
     return {
       isLocked: false,
+      isOfflineGrace: false,
+      graceHoursRemaining: 0,
       lockReason: '',
       daysLeft: dLeft,
       isTrial: status === 'trial',
     };
-  }, [subscription, effectiveBusinessId, nowTick, adminViewBusinessId, isSuperAdmin]);
+  }, [subscription, effectiveBusinessId, nowTick, adminViewBusinessId, isSuperAdmin, isOnlineState, offlineGraceHours]);
 
   const permissions: StaffPermissions = useMemo(() => {
     if (member?.role === 'owner' || adminViewBusinessId) return DEFAULT_OWNER_PERMISSIONS;
@@ -466,6 +620,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     email: string;
     password: string;
   }) => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      throw new Error('New business sign-up requires an active internet connection.');
+    }
     const normalizedPhone = normalizeKenyanPhone(params.phone);
     if (!normalizedPhone) {
       throw new Error('Enter a valid Kenyan phone number (07XX or 01XX)');
@@ -488,7 +645,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           branchName: 'Main',
         });
       } catch (err) {
-        // Roll back newly created Auth user if phoneIndex or onboarding batch fails
         try {
           await deleteUser(cred.user);
         } catch {
@@ -513,6 +669,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     email: string;
     password: string;
   }) => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      throw new Error('Staff account activation requires an active internet connection.');
+    }
     const normalizedPhone = normalizeKenyanPhone(params.phone) || params.phone.trim();
     const runStaffSignup = async () => {
       const cred = await createUserWithEmailAndPassword(auth, params.email.trim(), params.password);
@@ -581,6 +740,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         isSuperAdminEmail,
         isSuperAdmin,
         isLocked,
+        isOfflineGrace,
+        graceHoursRemaining,
+        offlineGraceHours,
+        clockSkewMinutes,
         lockReason,
         daysLeft,
         isTrial,

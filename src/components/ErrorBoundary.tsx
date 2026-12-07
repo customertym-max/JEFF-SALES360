@@ -1,5 +1,8 @@
 import React, { Component, ErrorInfo, ReactNode } from 'react';
 import { AlertTriangle, RotateCcw } from 'lucide-react';
+import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
+import { auth, db, sanitizeErrorMessage } from '../lib/firebase';
+import { APP_VERSION, generateId } from '../types';
 
 interface Props {
   children: ReactNode;
@@ -20,17 +23,39 @@ export class ErrorBoundary extends Component<Props, State> {
     return { hasError: true, errorMessage: error.message || 'An unexpected error occurred.' };
   }
 
-  public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
-    console.error('Uncaught ErrorBoundary error:', error, errorInfo);
+  public componentDidCatch(error: Error, _errorInfo: ErrorInfo) {
+    const uid = auth.currentUser?.uid;
+    if (!uid) return;
+    const msg = sanitizeErrorMessage(error?.message || 'Runtime UI error');
+    const logId = generateId('err');
+    const route =
+      typeof window !== 'undefined' ? window.location.pathname.slice(0, 120) : '/';
+    const platform =
+      typeof navigator !== 'undefined'
+        ? (navigator.userAgent.includes('Mobile') ? 'mobile' : 'desktop')
+        : 'web';
+
+    setDoc(doc(db, 'errorLogs', logId), {
+      id: logId,
+      uid,
+      businessId: '',
+      route,
+      message: msg || 'Unexpected error',
+      appVersion: APP_VERSION,
+      platform,
+      createdAt: serverTimestamp(),
+    }).catch(() => {
+      // Never cascade errors inside ErrorBoundary
+    });
   }
 
   public render() {
     if (this.state.hasError) {
-      let friendlyMsg = this.state.errorMessage;
+      let friendlyMsg = sanitizeErrorMessage(this.state.errorMessage);
       try {
         const parsed = JSON.parse(this.state.errorMessage);
         if (parsed?.error) {
-          friendlyMsg = `Database access issue (${parsed.operationType}): ${parsed.error}`;
+          friendlyMsg = `Database access issue (${parsed.operationType}): ${sanitizeErrorMessage(String(parsed.error))}`;
         }
       } catch {
         // plain string message

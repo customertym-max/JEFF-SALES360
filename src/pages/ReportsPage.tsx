@@ -1,350 +1,615 @@
-import React, { useMemo, useState } from 'react';
-import { Download } from 'lucide-react';
-import { useAuth } from '../contexts/AuthContext';
-import { exportTableReportPDF } from '../utils/pdfExport';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Customer,
-  CyberSession,
-  Expense,
-  formatKES,
-  Product,
+  FileSpreadsheet,
+  FileText,
+  Loader2,
+  RefreshCw,
+  Search,
+  WifiOff,
+  Wrench,
+} from 'lucide-react';
+import { useAuth } from '../contexts/AuthContext';
+import { useOnlineStatus } from '../hooks/useOnlineStatus';
+import { useToast } from '../components/Toast';
+import { ReceiptModal } from '../components/ReceiptModal';
+import {
+  fetchAuditLogsFiltered,
+  fetchDailyClosingReports,
+  fetchDailyProductStatsRange,
+  fetchDailyStaffStatsRange,
+  fetchDailyStatsRange,
+  rebuildBusinessSummaries,
+} from '../services/firestoreService';
+import {
+  AuditLog,
+  DailyClosingReport,
+  DailyProductStat,
+  DailyStaffStat,
+  DailyStat,
+  DatePresetId,
+  ReportId,
   Sale,
-  Supplier,
 } from '../types';
+import { exportBrandedReportPDF, exportCSV } from '../utils/pdfExport';
+import {
+  aggregateDailyStats,
+  DEFAULT_BUSINESS_TIMEZONE,
+  getBusinessDateISO,
+  resolveDateRangePreset,
+} from '../utils/reporting';
+import { mapOperationErrorToMessage } from '../utils/validation';
+import {
+  REPORT_CATALOG,
+  ReportExportPayload,
+  ReportsPageProps,
+  SharedReportContext,
+} from './reports/reportTypes';
+import { CoreReportsSection } from './reports/CoreReportsSection';
+import { OperationsReportsSection } from './reports/OperationsReportsSection';
+import { VerticalReportsSection } from './reports/VerticalReportsSection';
+import { DailyClosingSection } from './reports/DailyClosingSection';
 
-type ReportType =
-  | 'sales'
-  | 'pnl'
-  | 'products'
-  | 'attendants'
-  | 'stock'
-  | 'expenses'
-  | 'debts'
-  | 'cyber'
-  | 'tax';
+export const ReportsPage: React.FC<ReportsPageProps> = ({
+  products,
+  customers,
+  suppliers,
+  purchases,
+  debtPayments,
+  supplierPayments,
+  expenses,
+  cashierShifts,
+  cyberStations,
+  cyberSessions,
+  cyberPackages,
+  cyberVouchers,
+  walletTransactions,
+  printJobs,
+  attendance,
+  members,
+  staffHR,
+  payrollNotes,
+  stockMovements,
+  sales,
+  initialReport,
+  initialPreset,
+  deepLinkKey,
+}) => {
+  const {
+    user,
+    business,
+    member,
+    branches,
+    activeBranchId,
+    permissions,
+    adminViewBusinessId,
+  } = useAuth();
+  const { isOnline } = useOnlineStatus();
+  const { showToast } = useToast();
 
-export const ReportsPage: React.FC<{
-  sales: Sale[];
-  products: Product[];
-  expenses: Expense[];
-  customers: Customer[];
-  suppliers: Supplier[];
-  cyberSessions: CyberSession[];
-}> = ({ sales, products, expenses, customers, suppliers, cyberSessions }) => {
-  const { business, branches, activeBranchId } = useAuth();
-  const [reportType, setReportType] = useState<ReportType>('sales');
-  const [startDate, setStartDate] = useState(() => {
-    const d = new Date();
-    d.setDate(1);
-    return d.toISOString().slice(0, 10);
-  });
-  const [endDate, setEndDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const isOwner = member?.role === 'owner' || !!adminViewBusinessId;
+  const isManagerOrOwner = isOwner || member?.role === 'manager';
+  const canAccessReports = isManagerOrOwner || permissions.viewReports;
+  const timezone = business?.settings.businessTimezone || DEFAULT_BUSINESS_TIMEZONE;
+  const isSupermarket = business?.type === 'supermarket';
+  const isCyber = business?.type === 'cyber' || Boolean(business?.settings.cyberEnabled);
 
-  const branchName = branches.find((b) => b.id === activeBranchId)?.name || 'Branch';
+  const [activeReport, setActiveReport] = useState<ReportId>(initialReport || 'sales_summary');
+  const [preset, setPreset] = useState<DatePresetId>(initialPreset || 'today');
+  const [customStart, setCustomStart] = useState(() => getBusinessDateISO(new Date(), timezone));
+  const [customEnd, setCustomEnd] = useState(() => getBusinessDateISO(new Date(), timezone));
+  const [selectedBranchId, setSelectedBranchId] = useState<string>(activeBranchId || branches[0]?.id || '');
+  const [searchQuery, setSearchQuery] = useState('');
 
-  const filteredSales = useMemo(
+  const [loading, setLoading] = useState(false);
+  const [lastUpdated, setLastUpdated] = useState<string>('-');
+  const [dailyStats, setDailyStats] = useState<DailyStat[]>([]);
+  const [prevDailyStats, setPrevDailyStats] = useState<DailyStat[]>([]);
+  const [productStats, setProductStats] = useState<DailyProductStat[]>([]);
+  const [staffStats, setStaffStats] = useState<DailyStaffStat[]>([]);
+  const [closingReports, setClosingReports] = useState<DailyClosingReport[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+
+  const [inspectSale, setInspectSale] = useState<Sale | null>(null);
+  const [exportPayload, setExportPayload] = useState<ReportExportPayload | null>(null);
+
+  const [rebuildOpen, setRebuildOpen] = useState(false);
+  const [rebuilding, setRebuilding] = useState(false);
+  const [rebuildPct, setRebuildPct] = useState(0);
+  const [rebuildMsg, setRebuildMsg] = useState('');
+
+  useEffect(() => {
+    if (initialReport) setActiveReport(initialReport);
+    if (initialPreset) setPreset(initialPreset);
+  }, [initialReport, initialPreset, deepLinkKey]);
+
+  useEffect(() => {
+    if (!isOwner && selectedBranchId === 'ALL') {
+      setSelectedBranchId(activeBranchId || branches[0]?.id || '');
+    } else if (!selectedBranchId && (activeBranchId || branches[0]?.id)) {
+      setSelectedBranchId(activeBranchId || branches[0]?.id || '');
+    }
+  }, [isOwner, activeBranchId, branches, selectedBranchId]);
+
+  const dateRange = useMemo(
+    () => resolveDateRangePreset(preset, timezone, customStart, customEnd),
+    [preset, timezone, customStart, customEnd]
+  );
+
+  const visibleCatalog = useMemo(
     () =>
-      sales.filter((s) => {
-        if (s.branchId !== activeBranchId || s.status !== 'completed') return false;
-        const d = (s.clientTimestamp || '').slice(0, 10);
-        return d >= startDate && d <= endDate;
+      REPORT_CATALOG.filter((item) => {
+        if (item.ownerOnly && !isOwner) return false;
+        if (item.section === 'Supermarket' && !isSupermarket) return false;
+        if (item.section === 'Cyber Cafe' && !isCyber) return false;
+        return true;
       }),
-    [sales, activeBranchId, startDate, endDate]
+    [isOwner, isSupermarket, isCyber]
   );
 
-  const filteredExpenses = useMemo(
-    () =>
-      expenses.filter(
-        (e) => e.branchId === activeBranchId && e.date >= startDate && e.date <= endDate
-      ),
-    [expenses, activeBranchId, startDate, endDate]
-  );
-
-  const branchProducts = useMemo(
-    () => products.filter((p) => p.branchId === activeBranchId && p.active),
-    [products, activeBranchId]
-  );
-
-  const filteredCyber = useMemo(
-    () =>
-      cyberSessions.filter((cs) => {
-        if (cs.branchId !== activeBranchId || cs.status === 'active') return false;
-        const d = (cs.startedAt || '').slice(0, 10);
-        return d >= startDate && d <= endDate;
-      }),
-    [cyberSessions, activeBranchId, startDate, endDate]
-  );
-
-  const reportPayload = useMemo(() => {
-    const totalSales = filteredSales.reduce((a, s) => a + s.totalAmount, 0);
-    const totalGrossProfit = filteredSales.reduce((a, s) => a + s.profitTotal, 0);
-    const totalVat = filteredSales.reduce((a, s) => a + s.vatAmount, 0);
-    const totalExpenses = filteredExpenses.reduce((a, e) => a + e.amount, 0);
-    const netProfit = totalGrossProfit - totalExpenses;
-
-    if (reportType === 'sales') {
-      return {
-        title: 'Sales Report',
-        columns: ['Date', 'Receipt #', 'Customer', 'Method', 'Cashier', 'Total'],
-        rows: filteredSales.map((s) => [
-          s.clientTimestamp.slice(0, 10),
-          s.receiptNumber,
-          s.customerName,
-          s.paymentMethod.toUpperCase(),
-          s.cashierName,
-          formatKES(s.totalAmount),
-        ]),
-        summary: [`Receipts: ${filteredSales.length}`, `Total Sales: ${formatKES(totalSales)}`],
-      };
+  const loadReportData = useCallback(async () => {
+    if (!business?.id || !canAccessReports || !selectedBranchId) return;
+    setLoading(true);
+    try {
+      const [dCur, dPrev, pCur, sCur, closings] = await Promise.all([
+        fetchDailyStatsRange({
+          businessId: business.id,
+          branchId: selectedBranchId,
+          startDate: dateRange.startDate,
+          endDate: dateRange.endDate,
+        }),
+        fetchDailyStatsRange({
+          businessId: business.id,
+          branchId: selectedBranchId,
+          startDate: dateRange.prevStartDate,
+          endDate: dateRange.prevEndDate,
+        }),
+        fetchDailyProductStatsRange({
+          businessId: business.id,
+          branchId: selectedBranchId,
+          startDate: dateRange.startDate,
+          endDate: dateRange.endDate,
+        }),
+        fetchDailyStaffStatsRange({
+          businessId: business.id,
+          branchId: selectedBranchId,
+          startDate: dateRange.startDate,
+          endDate: dateRange.endDate,
+        }),
+        fetchDailyClosingReports({
+          businessId: business.id,
+          branchId: selectedBranchId,
+          maxRows: 60,
+        }),
+      ]);
+      setDailyStats(dCur);
+      setPrevDailyStats(dPrev);
+      setProductStats(pCur);
+      setStaffStats(sCur);
+      setClosingReports(closings);
+      setLastUpdated(new Date().toLocaleTimeString('en-KE'));
+    } catch (err) {
+      showToast(mapOperationErrorToMessage(err, 'Could not load report summaries.'), 'error');
+    } finally {
+      setLoading(false);
     }
+  }, [business?.id, canAccessReports, selectedBranchId, dateRange, showToast]);
 
-    if (reportType === 'pnl') {
-      const cogs = totalSales - totalVat - totalGrossProfit;
-      return {
-        title: 'Profit & Loss Statement',
-        columns: ['Line Item', 'Amount (KES)'],
-        rows: [
-          ['Gross Sales Revenue', formatKES(totalSales)],
-          ['VAT Collected', formatKES(totalVat)],
-          ['Cost of Goods Sold (COGS)', formatKES(cogs)],
-          ['Gross Profit', formatKES(totalGrossProfit)],
-          ['Operating Expenses', formatKES(totalExpenses)],
-          ['Net Profit / (Loss)', formatKES(netProfit)],
-        ],
-        summary: [`Net Margin: ${totalSales > 0 ? ((netProfit / totalSales) * 100).toFixed(1) : 0}%`],
-      };
-    }
+  useEffect(() => {
+    void loadReportData();
+  }, [loadReportData]);
 
-    if (reportType === 'products') {
-      const map = new Map<string, { qty: number; rev: number; profit: number }>();
-      for (const s of filteredSales) {
-        for (const i of s.items) {
-          const cur = map.get(i.name) || { qty: 0, rev: 0, profit: 0 };
-          cur.qty += i.qty;
-          cur.rev += i.total;
-          cur.profit += i.total - i.qty * i.buyingPrice;
-          map.set(i.name, cur);
-        }
-      }
-      const list = Array.from(map.entries()).sort((a, b) => b[1].rev - a[1].rev);
-      return {
-        title: 'Sales by Product / Service',
-        columns: ['Item', 'Units Sold', 'Revenue', 'Est. Profit'],
-        rows: list.map(([name, d]) => [name, d.qty, formatKES(d.rev), formatKES(d.profit)]),
-        summary: [`Distinct Items Sold: ${list.length}`],
-      };
-    }
-
-    if (reportType === 'attendants') {
-      const map = new Map<string, { count: number; rev: number }>();
-      for (const s of filteredSales) {
-        const cur = map.get(s.cashierName) || { count: 0, rev: 0 };
-        cur.count += 1;
-        cur.rev += s.totalAmount;
-        map.set(s.cashierName, cur);
-      }
-      return {
-        title: 'Sales by Attendant',
-        columns: ['Attendant', 'Transactions', 'Total Sales'],
-        rows: Array.from(map.entries()).map(([n, d]) => [n, d.count, formatKES(d.rev)]),
-        summary: [`Total Staff Revenue: ${formatKES(totalSales)}`],
-      };
-    }
-
-    if (reportType === 'stock') {
-      const stockCostVal = branchProducts.reduce((a, p) => a + Math.max(0, p.stockQty) * p.buyingPrice, 0);
-      const stockRetailVal = branchProducts.reduce((a, p) => a + Math.max(0, p.stockQty) * p.sellingPrice, 0);
-      return {
-        title: 'Stock Valuation & Low Stock',
-        columns: ['Product', 'Qty', 'Reorder', 'Buy Cost', 'Stock Value (Cost)'],
-        rows: branchProducts.map((p) => [
-          p.name,
-          `${p.stockQty} ${p.unit}`,
-          p.reorderLevel,
-          formatKES(p.buyingPrice),
-          formatKES(Math.max(0, p.stockQty) * p.buyingPrice),
-        ]),
-        summary: [
-          `Total Stock Cost Value: ${formatKES(stockCostVal)}`,
-          `Potential Retail Value: ${formatKES(stockRetailVal)}`,
-        ],
-      };
-    }
-
-    if (reportType === 'expenses') {
-      return {
-        title: 'Expenses Report',
-        columns: ['Date', 'Category', 'Notes', 'Recorded By', 'Amount'],
-        rows: filteredExpenses.map((e) => [
-          e.date,
-          e.category,
-          e.notes || '-',
-          e.recordedByName,
-          formatKES(e.amount),
-        ]),
-        summary: [`Total Expenses: ${formatKES(totalExpenses)}`],
-      };
-    }
-
-    if (reportType === 'debts') {
-      const debtors = customers.filter((c) => c.creditBalance > 0);
-      const supPayables = suppliers.filter((s) => s.balanceOwed > 0);
-      return {
-        title: 'Customer Debts & Supplier Balances',
-        columns: ['Type', 'Party Name', 'Phone', 'Balance'],
-        rows: [
-          ...debtors.map((c) => ['Customer Owes Us', c.name, c.phone, formatKES(c.creditBalance)]),
-          ...supPayables.map((s) => ['We Owe Supplier', s.name, s.phone, formatKES(s.balanceOwed)]),
-        ],
-        summary: [
-          `Total Customer Debts: ${formatKES(debtors.reduce((a, c) => a + c.creditBalance, 0))}`,
-          `Total Supplier Payables: ${formatKES(supPayables.reduce((a, s) => a + s.balanceOwed, 0))}`,
-        ],
-      };
-    }
-
-    if (reportType === 'cyber') {
-      const cybTotal = filteredCyber.reduce((a, c) => a + c.totalCost, 0);
-      return {
-        title: 'Cyber Cafe Sessions & Revenue',
-        columns: ['Station', 'Customer', 'Minutes', 'Time Cost', 'Services', 'Total'],
-        rows: filteredCyber.map((c) => [
-          c.stationName,
-          c.customerName,
-          c.durationMinutes,
-          formatKES(c.timeCost),
-          formatKES(c.servicesTotal),
-          formatKES(c.totalCost),
-        ]),
-        summary: [`Sessions: ${filteredCyber.length}`, `Cyber Revenue: ${formatKES(cybTotal)}`],
-      };
-    }
-
-    return {
-      title: 'VAT / Tax Summary',
-      columns: ['Metric', 'Value'],
-      rows: [
-        ['VAT Status', business?.settings.vatEnabled ? `Enabled (${business.settings.vatRate}%)` : 'Disabled'],
-        ['Taxable Sales Total', formatKES(totalSales - totalVat)],
-        ['Total VAT Charged', formatKES(totalVat)],
-        ['Gross Sales (Incl. VAT)', formatKES(totalSales)],
-      ],
-      summary: [`KRA PIN: ${business?.kraPin || 'Not Set'}`],
+  // Lazy load audit logs only when viewing Audit Log (owner) or Price Change History (manager/owner)
+  useEffect(() => {
+    if (!business?.id) return;
+    const needsAudit =
+      (activeReport === 'audit_log' && isOwner) ||
+      (activeReport === 'sm_price_changes' && isManagerOrOwner);
+    if (!needsAudit) return;
+    let active = true;
+    fetchAuditLogsFiltered({ businessId: business.id, maxRows: 300 })
+      .then((rows) => {
+        if (active) setAuditLogs(rows);
+      })
+      .catch(() => {
+        // ignore offline errors
+      });
+    return () => {
+      active = false;
     };
-  }, [reportType, filteredSales, filteredExpenses, branchProducts, customers, suppliers, filteredCyber, business]);
+  }, [business?.id, activeReport, isOwner, isManagerOrOwner]);
+
+  const handleRebuildSummaries = async () => {
+    if (!business || !user || !isOwner || rebuilding) return;
+    setRebuilding(true);
+    setRebuildPct(5);
+    setRebuildMsg('Starting summary rebuild...');
+    try {
+      const res = await rebuildBusinessSummaries({
+        businessId: business.id,
+        timezone,
+        actorUid: user.uid,
+        actorName: member?.name || user.email || 'Owner',
+        onProgress: (pct, message) => {
+          setRebuildPct(pct);
+          setRebuildMsg(message);
+        },
+      });
+      showToast(
+        `Rebuilt ${res.dailyDocs} daily, ${res.productDocs} product & ${res.staffDocs} staff summaries.`,
+        'success'
+      );
+      setRebuildOpen(false);
+      await loadReportData();
+    } catch (err) {
+      showToast(mapOperationErrorToMessage(err, 'Summary rebuild failed.'), 'error');
+    } finally {
+      setRebuilding(false);
+    }
+  };
+
+  const selectedBranchLabel = useMemo(() => {
+    if (selectedBranchId === 'ALL') return 'All Branches';
+    return branches.find((b) => b.id === selectedBranchId)?.name || 'Main Branch';
+  }, [selectedBranchId, branches]);
+
+  const totals = useMemo(() => aggregateDailyStats(dailyStats), [dailyStats]);
+  const prevTotals = useMemo(() => aggregateDailyStats(prevDailyStats), [prevDailyStats]);
+
+  if (!business || !canAccessReports) {
+    return (
+      <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-8 text-center text-sm text-slate-500">
+        You do not have permission to view Reports. Ask your business owner to enable &quot;View Reports&quot;.
+      </div>
+    );
+  }
+
+  const ctx: SharedReportContext = {
+    business,
+    branches,
+    selectedBranchId,
+    selectedBranchLabel,
+    timezone,
+    isOwner,
+    isOnline,
+    dateRange,
+    searchQuery,
+    dailyStats,
+    prevDailyStats,
+    productStats,
+    staffStats,
+    closingReports,
+    auditLogs,
+    totals,
+    prevTotals,
+    onInspectSale: setInspectSale,
+    onRegisterExport: setExportPayload,
+    onRefreshClosingReports: async () => {
+      const rows = await fetchDailyClosingReports({
+        businessId: business.id,
+        branchId: selectedBranchId,
+        maxRows: 60,
+      });
+      setClosingReports(rows);
+    },
+  };
 
   const handleExportPDF = () => {
-    exportTableReportPDF({
-      title: reportPayload.title,
-      subtitle: `${branchName} · ${startDate} to ${endDate}`,
-      businessName: business?.name || 'JEFF SALES360',
-      columns: reportPayload.columns,
-      rows: reportPayload.rows,
-      summaryLines: reportPayload.summary,
-      filename: `${reportType}_report_${startDate}_${endDate}.pdf`,
+    if (!exportPayload) return;
+    exportBrandedReportPDF({
+      title: exportPayload.title,
+      subtitle: exportPayload.subtitle,
+      business,
+      branchLabel: selectedBranchLabel,
+      dateRangeLabel: dateRange.label,
+      generatedByName: member?.name || user?.email || 'Staff',
+      columns: exportPayload.columns,
+      rows: exportPayload.rows,
+      summaryCards: exportPayload.summaryCards,
+      orientation: exportPayload.orientation,
+      filename: `${exportPayload.filenameBase}_${dateRange.startDate}.pdf`,
     });
   };
 
+  const handleExportCSV = () => {
+    if (!exportPayload) return;
+    exportCSV(
+      `${exportPayload.filenameBase}_${dateRange.startDate}.csv`,
+      exportPayload.columns,
+      exportPayload.rows
+    );
+  };
+
+  const sectionsOrder = Array.from(new Set(visibleCatalog.map((c) => c.section)));
+
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
+      {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <input
-            type="date"
-            value={startDate}
-            onChange={(e) => setStartDate(e.target.value)}
-            className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs"
-          />
-          <span className="text-xs text-slate-500">to</span>
-          <input
-            type="date"
-            value={endDate}
-            onChange={(e) => setEndDate(e.target.value)}
-            className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs"
-          />
+        <div>
+          <h2 className="text-lg font-bold text-slate-900 dark:text-white">Reports &amp; Analytics</h2>
+          <p className="text-xs text-slate-500 font-mono">
+            Business day timezone: {timezone} · Last updated: {lastUpdated}
+          </p>
         </div>
-        <button
-          onClick={handleExportPDF}
-          className="inline-flex items-center gap-2 rounded-xl bg-blue-900 hover:bg-blue-800 text-white px-4 py-2.5 text-xs font-semibold min-h-[40px]"
-        >
-          <Download className="w-4 h-4" /> Export PDF
-        </button>
-      </div>
 
-      {/* Report Selector Tabs */}
-      <div className="flex flex-wrap gap-1.5">
-        {(
-          [
-            ['sales', 'Sales'],
-            ['pnl', 'Profit & Loss'],
-            ['products', 'By Product'],
-            ['attendants', 'By Attendant'],
-            ['stock', 'Stock Valuation'],
-            ['expenses', 'Expenses'],
-            ['debts', 'Debts & Suppliers'],
-            ['cyber', 'Cyber Revenue'],
-            ['tax', 'Tax / VAT'],
-          ] as Array<[ReportType, string]>
-        ).map(([id, label]) => (
+        <div className="flex flex-wrap items-center gap-2">
           <button
-            key={id}
-            onClick={() => setReportType(id)}
-            className={`px-3 py-2 rounded-xl text-xs font-semibold transition-colors ${
-              reportType === id
-                ? 'bg-blue-900 text-white'
-                : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
-            }`}
+            type="button"
+            disabled={loading}
+            onClick={() => void loadReportData()}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 min-h-[38px]"
           >
-            {label}
+            {loading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+            Refresh
           </button>
-        ))}
+
+          {isOwner && (
+            <button
+              type="button"
+              onClick={() => setRebuildOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 min-h-[38px]"
+            >
+              <Wrench className="w-3.5 h-3.5 text-blue-900 dark:text-blue-400" />
+              Rebuild Summaries
+            </button>
+          )}
+
+          <button
+            type="button"
+            disabled={!exportPayload}
+            onClick={handleExportPDF}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-blue-900 hover:bg-blue-800 text-white px-3.5 py-2 text-xs font-semibold min-h-[38px] disabled:opacity-50"
+          >
+            <FileText className="w-3.5 h-3.5" />
+            Export PDF
+          </button>
+
+          <button
+            type="button"
+            disabled={!exportPayload}
+            onClick={handleExportCSV}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-green-600 hover:bg-green-700 text-white px-3.5 py-2 text-xs font-semibold min-h-[38px] disabled:opacity-50"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5" />
+            Export CSV
+          </button>
+        </div>
       </div>
 
-      {/* Summary Banner */}
-      <div className="rounded-2xl bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900 p-4 flex flex-wrap items-center justify-between gap-4">
-        <div className="font-bold text-sm text-blue-950 dark:text-blue-100">{reportPayload.title}</div>
-        <div className="flex flex-wrap gap-4 text-xs font-mono font-bold text-blue-900 dark:text-blue-300">
-          {reportPayload.summary.map((s, idx) => (
-            <span key={idx}>{s}</span>
+      {/* Offline warning */}
+      {!isOnline && (
+        <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-4 py-2.5 text-xs text-amber-900 dark:text-amber-200 flex items-center gap-2">
+          <WifiOff className="w-4 h-4 shrink-0" />
+          Offline — showing cached data; totals may be incomplete until online sync finishes.
+        </div>
+      )}
+
+      {/* Filter Bar */}
+      <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-end">
+        <div className="lg:col-span-4">
+          <label className="block text-[11px] font-semibold text-slate-500 mb-1">Report View</label>
+          <select
+            value={activeReport}
+            onChange={(e) => setActiveReport(e.target.value as ReportId)}
+            className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-semibold min-h-[38px]"
+          >
+            {sectionsOrder.map((sec) => (
+              <optgroup key={sec} label={sec}>
+                {visibleCatalog
+                  .filter((c) => c.section === sec)
+                  .map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.label}
+                    </option>
+                  ))}
+              </optgroup>
+            ))}
+          </select>
+        </div>
+
+        <div className="lg:col-span-3">
+          <label className="block text-[11px] font-semibold text-slate-500 mb-1">Date Range</label>
+          <select
+            value={preset}
+            onChange={(e) => setPreset(e.target.value as DatePresetId)}
+            className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-semibold min-h-[38px]"
+          >
+            <option value="today">Today</option>
+            <option value="yesterday">Yesterday</option>
+            <option value="this_week">This Week</option>
+            <option value="this_month">This Month</option>
+            <option value="last_month">Last Month</option>
+            <option value="custom">Custom Range</option>
+          </select>
+        </div>
+
+        <div className="lg:col-span-2">
+          <label className="block text-[11px] font-semibold text-slate-500 mb-1">Branch</label>
+          <select
+            value={selectedBranchId}
+            onChange={(e) => setSelectedBranchId(e.target.value)}
+            className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-semibold min-h-[38px]"
+          >
+            {isOwner && branches.length > 1 && <option value="ALL">All Branches</option>}
+            {branches.map((b) => (
+              <option key={b.id} value={b.id}>
+                {b.name}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="lg:col-span-3">
+          <label className="block text-[11px] font-semibold text-slate-500 mb-1">Search Table</label>
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Filter items, staff, customer..."
+              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 pl-8 pr-3 py-2 text-xs min-h-[38px]"
+            />
+          </div>
+        </div>
+
+        {preset === 'custom' && (
+          <div className="lg:col-span-12 flex flex-wrap items-center gap-3 pt-1">
+            <div className="flex items-center gap-2 text-xs">
+              <span className="text-slate-500">From:</span>
+              <input
+                type="date"
+                value={customStart}
+                onChange={(e) => setCustomStart(e.target.value)}
+                className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 font-mono"
+              />
+            </div>
+            <div className="flex items-center gap-2 text-xs">
+              <span className="text-slate-500">To:</span>
+              <input
+                type="date"
+                value={customEnd}
+                onChange={(e) => setCustomEnd(e.target.value)}
+                className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 font-mono"
+              />
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Loading skeleton */}
+      {loading && dailyStats.length === 0 ? (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          {[1, 2, 3, 4].map((n) => (
+            <div key={n} className="h-24 rounded-2xl bg-slate-200/70 dark:bg-slate-800 animate-pulse" />
           ))}
         </div>
-      </div>
+      ) : (
+        <>
+          {(activeReport === 'sales_summary' ||
+            activeReport === 'profit_loss' ||
+            activeReport === 'sales_breakdown' ||
+            activeReport === 'top_slow_products') && (
+            <CoreReportsSection
+              reportId={activeReport}
+              ctx={ctx}
+              products={products}
+              expenses={expenses}
+            />
+          )}
 
-      {/* Report Table */}
-      <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-slate-500 uppercase">
-              <tr>
-                {reportPayload.columns.map((c) => (
-                  <th key={c} className="py-3 px-4">
-                    {c}
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {reportPayload.rows.length === 0 ? (
-                <tr>
-                  <td colSpan={reportPayload.columns.length} className="py-10 text-center text-slate-500">
-                    No records for the selected date range.
-                  </td>
-                </tr>
-              ) : (
-                reportPayload.rows.map((row, idx) => (
-                  <tr key={idx}>
-                    {row.map((cell, ci) => (
-                      <td key={ci} className="py-2.5 px-4 font-mono">
-                        {cell}
-                      </td>
-                    ))}
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
+          {(activeReport === 'stock_valuation' ||
+            activeReport === 'expiring_stock' ||
+            activeReport === 'expenses' ||
+            activeReport === 'customer_debts' ||
+            activeReport === 'suppliers' ||
+            activeReport === 'staff_reports' ||
+            activeReport === 'tax_vat' ||
+            activeReport === 'audit_log') && (
+            <OperationsReportsSection
+              reportId={activeReport}
+              ctx={ctx}
+              products={products}
+              stockMovements={stockMovements}
+              expenses={expenses}
+              customers={customers}
+              debtPayments={debtPayments}
+              sales={sales}
+              suppliers={suppliers}
+              purchases={purchases}
+              supplierPayments={supplierPayments}
+              members={members}
+              attendance={attendance}
+              staffHR={staffHR}
+              payrollNotes={payrollNotes}
+            />
+          )}
+
+          {(activeReport === 'sm_shifts' ||
+            activeReport === 'sm_department_margin' ||
+            activeReport === 'sm_promotions' ||
+            activeReport === 'sm_price_changes' ||
+            activeReport === 'cyber_revenue' ||
+            activeReport === 'cyber_utilization' ||
+            activeReport === 'cyber_print_jobs' ||
+            activeReport === 'cyber_packages_wallet' ||
+            activeReport === 'cyber_unpaid_waived' ||
+            activeReport === 'cyber_eod_variance') && (
+            <VerticalReportsSection
+              reportId={activeReport}
+              ctx={ctx}
+              sales={sales}
+              cashierShifts={cashierShifts}
+              cyberStations={cyberStations}
+              cyberSessions={cyberSessions}
+              cyberPackages={cyberPackages}
+              cyberVouchers={cyberVouchers}
+              walletTransactions={walletTransactions}
+              printJobs={printJobs}
+              customers={customers}
+              members={members}
+            />
+          )}
+
+          {activeReport === 'daily_close' && (
+            <DailyClosingSection
+              ctx={ctx}
+              products={products}
+              expenses={expenses}
+              debtPayments={debtPayments}
+            />
+          )}
+        </>
+      )}
+
+      {/* Rebuild Summaries Owner Modal */}
+      {rebuildOpen && isOwner && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+            <h3 className="text-base font-bold text-slate-900 dark:text-white">
+              Rebuild Pre-Aggregated Summaries
+            </h3>
+            <p className="text-xs text-slate-600 dark:text-slate-400">
+              Scans your historical sales, expenses, stock movements, debt payments, cyber sessions, and print jobs using timezone <strong className="font-mono">{timezone}</strong> to recalculate daily report summaries cleanly.
+            </p>
+            {rebuilding && (
+              <div className="space-y-1.5">
+                <div className="h-2.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                  <div className="h-full bg-blue-900 transition-all" style={{ width: `${rebuildPct}%` }} />
+                </div>
+                <div className="text-xs font-mono text-slate-500">{rebuildPct}% · {rebuildMsg}</div>
+              </div>
+            )}
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={rebuilding}
+                onClick={() => setRebuildOpen(false)}
+                className="rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={rebuilding}
+                onClick={() => void handleRebuildSummaries()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-blue-900 hover:bg-blue-800 text-white px-4 py-2 text-xs font-semibold disabled:opacity-60"
+              >
+                {rebuilding && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {rebuilding ? 'Rebuilding...' : 'Start Rebuild'}
+              </button>
+            </div>
+          </div>
         </div>
-      </div>
+      )}
+
+      {/* Receipt Inspection Modal */}
+      <ReceiptModal
+        sale={inspectSale}
+        business={business}
+        branch={branches.find((b) => b.id === inspectSale?.branchId)}
+        onClose={() => setInspectSale(null)}
+      />
     </div>
   );
 };

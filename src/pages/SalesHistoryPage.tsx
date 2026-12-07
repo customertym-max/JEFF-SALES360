@@ -113,6 +113,7 @@ export const SalesHistoryPage: React.FC<{
         actorName: member?.name || user.email || 'Staff',
         productsMap,
         customer: customers.find((c) => c.id === voidModalSale.customerId) || null,
+        timezone: business.settings.businessTimezone,
       });
       showToast(`Sale ${voidModalSale.receiptNumber} voided and stock restored.`, 'success');
       setVoidModalSale(null);

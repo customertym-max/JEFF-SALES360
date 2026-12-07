@@ -406,6 +406,7 @@ export const SuppliersPage: React.FC<{
     try {
       const res = await recordSupplierPayment({
         businessId: business.id,
+        branchId: activeBranchId,
         supplier: paySupplier,
         amount: parsed.data.amount,
         method: parsed.data.method,
@@ -413,6 +414,7 @@ export const SuppliersPage: React.FC<{
         notes: parsed.data.notes,
         recordedBy: user.uid,
         recordedByName: member?.name || user.email || 'Staff',
+        timezone: business.settings.businessTimezone,
       });
       exportSupplierVoucherPDF({
         payment: res.payment,
