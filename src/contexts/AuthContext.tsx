@@ -425,18 +425,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const permissions: StaffPermissions = useMemo(() => {
     if (member?.role === 'owner' || adminViewBusinessId) return DEFAULT_OWNER_PERMISSIONS;
-    return (
-      member?.permissions ?? {
-        makeSales: false,
-        editPrices: false,
-        giveDiscounts: false,
-        voidSales: false,
-        manageStock: false,
-        viewReports: false,
-        manageExpenses: false,
-        manageCustomersSuppliers: false,
-      }
-    );
+    const raw = member?.permissions;
+    return {
+      makeSales: raw?.makeSales ?? false,
+      editPrices: raw?.editPrices ?? false,
+      giveDiscounts: raw?.giveDiscounts ?? false,
+      voidSales: raw?.voidSales ?? false,
+      manageStock: raw?.manageStock ?? false,
+      viewReports: raw?.viewReports ?? false,
+      manageExpenses: raw?.manageExpenses ?? false,
+      manageCustomersSuppliers: raw?.manageCustomersSuppliers ?? false,
+      manageCyber: raw?.manageCyber ?? false,
+      runSessions: raw?.runSessions ?? raw?.makeSales ?? false,
+    };
   }, [member, adminViewBusinessId]);
 
   const setActiveBranchId = async (branchId: string) => {

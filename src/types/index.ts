@@ -4,7 +4,7 @@ export type BusinessType = 'shop' | 'cyber' | 'supermarket';
 export type UserRole = 'super_admin' | 'owner' | 'manager' | 'attendant';
 export type SubscriptionStatus = 'trial' | 'active' | 'expired' | 'locked';
 export type PaymentSubmissionStatus = 'pending' | 'approved' | 'rejected';
-export type PaymentMethod = 'cash' | 'mpesa' | 'card' | 'credit' | 'split';
+export type PaymentMethod = 'cash' | 'mpesa' | 'card' | 'credit' | 'split' | 'wallet';
 export type PaperSize = '58mm' | '80mm' | 'A4';
 
 export interface StaffPermissions {
@@ -16,6 +16,8 @@ export interface StaffPermissions {
   viewReports: boolean;
   manageExpenses: boolean;
   manageCustomersSuppliers: boolean;
+  manageCyber?: boolean;
+  runSessions?: boolean;
 }
 
 export const DEFAULT_OWNER_PERMISSIONS: StaffPermissions = {
@@ -27,6 +29,8 @@ export const DEFAULT_OWNER_PERMISSIONS: StaffPermissions = {
   viewReports: true,
   manageExpenses: true,
   manageCustomersSuppliers: true,
+  manageCyber: true,
+  runSessions: true,
 };
 
 export const DEFAULT_MANAGER_PERMISSIONS: StaffPermissions = {
@@ -38,6 +42,8 @@ export const DEFAULT_MANAGER_PERMISSIONS: StaffPermissions = {
   viewReports: true,
   manageExpenses: true,
   manageCustomersSuppliers: true,
+  manageCyber: true,
+  runSessions: true,
 };
 
 export const DEFAULT_ATTENDANT_PERMISSIONS: StaffPermissions = {
@@ -49,6 +55,8 @@ export const DEFAULT_ATTENDANT_PERMISSIONS: StaffPermissions = {
   viewReports: false,
   manageExpenses: false,
   manageCustomersSuppliers: false,
+  manageCyber: false,
+  runSessions: true,
 };
 
 export interface BusinessSettings {
@@ -61,6 +69,16 @@ export interface BusinessSettings {
   cyberRatePerHour: number;
   cyberMinCharge: number;
   cyberRoundingMinutes: number;
+  cyberPerMinuteRate?: number;
+  cyberGraceMinutes?: number;
+  cyberDailyPassRate?: number;
+  cyberBillPausedTime?: boolean;
+  cyberLongSessionHours?: number;
+  cyberLowTimeAlertMinutes?: number;
+  cyberOfflineAlertHours?: number;
+  cyberWalletEnabled?: boolean;
+  cyberReceiptFooter?: string;
+  cyberVoucherPrefix?: string;
   paymentMethods: string[];
   units: string[];
   allowNegativeStock?: boolean;
@@ -289,6 +307,7 @@ export interface Sale {
   loyaltyDiscount?: number;
   creditDueDate?: string;
   creditOverrideReason?: string;
+  walletPaid?: number;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }
@@ -304,6 +323,7 @@ export interface Customer {
   notes: string;
   creditLimit?: number;
   loyaltyPoints?: number;
+  prepaidWalletBalance?: number;
   totalSpent: number;
   creditBalance: number;
   creditDueDate?: string;
@@ -521,14 +541,24 @@ export const DEFAULT_EXPENSE_CATEGORIES = [
   'Other',
 ];
 
+export type CyberStationType = 'PC' | 'Gaming PC' | 'Printer' | 'Wi-Fi voucher point' | 'Other';
+export type CyberStationStatus = 'free' | 'in_use' | 'paused' | 'reserved' | 'offline';
+export type CyberBillingMode = 'per_hour' | 'per_minute' | 'prepaid_package' | 'daily_pass';
+export type CyberSessionStatus = 'active' | 'paused' | 'completed' | 'pending_payment' | 'paid' | 'voided';
+
 export interface CyberStation {
   id: string;
   businessId: string;
   branchId: string;
   name: string;
-  status: 'free' | 'in_use' | 'reserved' | 'offline';
+  type?: CyberStationType;
+  status: CyberStationStatus;
   ratePerHour: number;
   minCharge: number;
+  sortOrder?: number;
+  notes?: string;
+  offlineSince?: string;
+  active?: boolean;
   currentSessionId: string;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
@@ -551,19 +581,38 @@ export interface CyberSession {
   customerId: string;
   customerName: string;
   mode: 'postpaid' | 'prepaid';
+  billingMode?: CyberBillingMode;
+  packageId?: string;
   packageName: string;
+  voucherId?: string;
+  voucherCode?: string;
   prepaidMinutes: number;
   prepaidAmount: number;
   startedAt: string;
   endedAt: string;
+  pausedAt?: string;
+  totalPausedMs?: number;
+  lastResumedAt?: string;
   durationMinutes: number;
   ratePerHour: number;
+  perMinuteRate?: number;
   minCharge: number;
   timeCost: number;
   services: CyberSessionServiceItem[];
   servicesTotal: number;
+  items?: SaleLineItem[];
+  itemsTotal?: number;
+  discount?: number;
   totalCost: number;
-  status: 'active' | 'completed' | 'paid';
+  walletPaid?: number;
+  paymentMethod?: string;
+  waiveReason?: string;
+  adjustedBy?: string;
+  adjustedReason?: string;
+  voidReason?: string;
+  voidedBy?: string;
+  notes?: string;
+  status: CyberSessionStatus;
   saleId: string;
   attendantUid: string;
   attendantName: string;
@@ -579,6 +628,91 @@ export interface CyberService {
   price: number;
   unit: string;
   active: boolean;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface CyberPackage {
+  id: string;
+  businessId: string;
+  name: string;
+  minutes: number;
+  price: number;
+  validityDays: number;
+  stationTypesAllowed: string[];
+  isDailyPass: boolean;
+  active: boolean;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface CyberVoucher {
+  id: string;
+  businessId: string;
+  branchId: string;
+  code: string;
+  packageId: string;
+  packageName: string;
+  minutes: number;
+  price: number;
+  validityDays: number;
+  stationTypesAllowed: string[];
+  status: 'available' | 'sold' | 'used' | 'expired';
+  customerId: string;
+  customerName: string;
+  sessionId: string;
+  saleId: string;
+  soldAt: string;
+  usedAt: string;
+  expiresAt: string;
+  createdBy: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface WalletTransaction {
+  id: string;
+  businessId: string;
+  branchId: string;
+  customerId: string;
+  customerName: string;
+  type: 'topup' | 'spend' | 'refund';
+  amount: number;
+  balanceAfter: number;
+  method: 'cash' | 'mpesa' | 'card' | 'wallet';
+  reference: string;
+  sessionId: string;
+  saleId: string;
+  notes: string;
+  recordedBy: string;
+  recordedByName: string;
+  createdAt: Timestamp | null;
+}
+
+export interface PrintJob {
+  id: string;
+  businessId: string;
+  branchId: string;
+  date: string;
+  stationId: string;
+  stationName: string;
+  customerId: string;
+  customerName: string;
+  serviceId: string;
+  jobType: string;
+  pages: number;
+  ratePerPage: number;
+  totalAmount: number;
+  paymentMethod: 'cash' | 'mpesa' | 'card' | 'session' | 'pending';
+  mpesaRef: string;
+  sessionId: string;
+  saleId: string;
+  notes: string;
+  attendantUid: string;
+  attendantName: string;
+  editedBy?: string;
+  editedByName?: string;
+  editReason?: string;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }
@@ -657,6 +791,16 @@ export function defaultSettingsForType(type: BusinessType): BusinessSettings {
     cyberRatePerHour: 60,
     cyberMinCharge: 20,
     cyberRoundingMinutes: 5,
+    cyberPerMinuteRate: 1,
+    cyberGraceMinutes: 0,
+    cyberDailyPassRate: 250,
+    cyberBillPausedTime: false,
+    cyberLongSessionHours: 6,
+    cyberLowTimeAlertMinutes: 5,
+    cyberOfflineAlertHours: 4,
+    cyberWalletEnabled: false,
+    cyberReceiptFooter: 'Thank you for browsing & printing with us! Keep your voucher/receipt safe.',
+    cyberVoucherPrefix: 'CYB',
     paymentMethods: ['cash', 'mpesa', 'card', 'credit'],
     units: ['pcs', 'kg', 'g', 'litre', 'ml', 'pack', 'box', 'page', 'min'],
     allowNegativeStock: false,

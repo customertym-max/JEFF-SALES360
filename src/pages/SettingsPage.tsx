@@ -39,15 +39,48 @@ export const SettingsPage: React.FC<{
   const [categoriesText, setCategoriesText] = useState(
     (business?.settings.categories || ['General']).join(', ')
   );
-  const [cyberEnabled, setCyberEnabled] = useState(business?.settings.cyberEnabled ?? false);
+  const [cyberEnabled, setCyberEnabled] = useState(
+    business?.type === 'cyber' || (business?.settings.cyberEnabled ?? false)
+  );
   const [cyberRatePerHour, setCyberRatePerHour] = useState(
     String(business?.settings.cyberRatePerHour ?? 60)
+  );
+  const [cyberPerMinuteRate, setCyberPerMinuteRate] = useState(
+    String(business?.settings.cyberPerMinuteRate ?? 1)
   );
   const [cyberMinCharge, setCyberMinCharge] = useState(
     String(business?.settings.cyberMinCharge ?? 20)
   );
   const [cyberRounding, setCyberRounding] = useState(
     String(business?.settings.cyberRoundingMinutes ?? 5)
+  );
+  const [cyberGraceMinutes, setCyberGraceMinutes] = useState(
+    String(business?.settings.cyberGraceMinutes ?? 0)
+  );
+  const [cyberDailyPassRate, setCyberDailyPassRate] = useState(
+    String(business?.settings.cyberDailyPassRate ?? 250)
+  );
+  const [cyberBillPausedTime, setCyberBillPausedTime] = useState(
+    business?.settings.cyberBillPausedTime ?? false
+  );
+  const [cyberWalletEnabled, setCyberWalletEnabled] = useState(
+    business?.settings.cyberWalletEnabled ?? false
+  );
+  const [cyberVoucherPrefix, setCyberVoucherPrefix] = useState(
+    business?.settings.cyberVoucherPrefix || 'CYB'
+  );
+  const [cyberLowTimeAlertMinutes, setCyberLowTimeAlertMinutes] = useState(
+    String(business?.settings.cyberLowTimeAlertMinutes ?? 5)
+  );
+  const [cyberLongSessionHours, setCyberLongSessionHours] = useState(
+    String(business?.settings.cyberLongSessionHours ?? 6)
+  );
+  const [cyberOfflineAlertHours, setCyberOfflineAlertHours] = useState(
+    String(business?.settings.cyberOfflineAlertHours ?? 4)
+  );
+  const [cyberReceiptFooter, setCyberReceiptFooter] = useState(
+    business?.settings.cyberReceiptFooter ||
+      'Thank you for browsing & printing with us! Keep your voucher/receipt safe.'
   );
   const [loyaltyEnabled, setLoyaltyEnabled] = useState(business?.settings.loyaltyEnabled ?? false);
   const [loyaltyKesPerPoint, setLoyaltyKesPerPoint] = useState(
@@ -118,10 +151,31 @@ export const SettingsPage: React.FC<{
             receiptFooter: receiptFooter.trim(),
             allowNegativeStock,
             categories: parsedCategories.length > 0 ? parsedCategories : ['General'],
-            cyberEnabled,
-            cyberRatePerHour: Math.max(0, Number(cyberRatePerHour) || 60),
-            cyberMinCharge: Math.max(0, Number(cyberMinCharge) || 20),
-            cyberRoundingMinutes: Math.min(60, Math.max(1, Number(cyberRounding) || 5)),
+            cyberEnabled: type === 'cyber' ? true : cyberEnabled,
+            cyberRatePerHour: Math.max(0, Number(cyberRatePerHour) || 0),
+            cyberPerMinuteRate: Math.max(0, Number(cyberPerMinuteRate) || 0),
+            cyberMinCharge: Math.max(0, Number(cyberMinCharge) || 0),
+            cyberRoundingMinutes: Math.min(60, Math.max(0, Number(cyberRounding) || 0)),
+            cyberGraceMinutes: Math.min(60, Math.max(0, Number(cyberGraceMinutes) || 0)),
+            cyberDailyPassRate: Math.max(0, Number(cyberDailyPassRate) || 0),
+            cyberBillPausedTime,
+            cyberWalletEnabled,
+            cyberVoucherPrefix:
+              cyberVoucherPrefix.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12) ||
+              'CYB',
+            cyberLowTimeAlertMinutes: Math.min(
+              60,
+              Math.max(1, Number(cyberLowTimeAlertMinutes) || 5)
+            ),
+            cyberLongSessionHours: Math.min(
+              48,
+              Math.max(1, Number(cyberLongSessionHours) || 6)
+            ),
+            cyberOfflineAlertHours: Math.min(
+              168,
+              Math.max(1, Number(cyberOfflineAlertHours) || 4)
+            ),
+            cyberReceiptFooter: cyberReceiptFooter.trim().slice(0, 300),
             loyaltyEnabled,
             loyaltyKesPerPoint: Math.max(1, Number(loyaltyKesPerPoint) || 100),
             loyaltyPointValueKes: Math.max(0.1, Number(loyaltyPointValueKes) || 1),
@@ -370,40 +424,165 @@ export const SettingsPage: React.FC<{
         </div>
 
         <div className="border-t border-slate-100 dark:border-slate-800 pt-4 space-y-3">
+          <div className="text-xs font-bold text-slate-900 dark:text-white">
+            Modules &amp; Cyber Cafe Configuration
+          </div>
           <label className="flex items-center gap-2 text-xs font-semibold">
-            <input type="checkbox" checked={cyberEnabled} onChange={(e) => setCyberEnabled(e.target.checked)} />
-            Enable Cyber Cafe Quick Bill & Services Module
+            <input
+              type="checkbox"
+              checked={type === 'cyber' ? true : cyberEnabled}
+              disabled={type === 'cyber'}
+              onChange={(e) => setCyberEnabled(e.target.checked)}
+            />
+            Enable Cyber Cafe Module (Stations, Live Sessions, Vouchers &amp; Print Jobs)
           </label>
-          {cyberEnabled && (
-            <div className="grid grid-cols-3 gap-3">
+          {(type === 'cyber' || cyberEnabled) && (
+            <div className="space-y-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-4">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Default Rate / Hr (KES)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={cyberRatePerHour}
+                    onChange={(e) => setCyberRatePerHour(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Per-Minute Rate (KES)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="0.5"
+                    value={cyberPerMinuteRate}
+                    onChange={(e) => setCyberPerMinuteRate(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Minimum Charge (KES)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={cyberMinCharge}
+                    onChange={(e) => setCyberMinCharge(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Time Rounding Step</label>
+                  <select
+                    value={cyberRounding}
+                    onChange={(e) => setCyberRounding(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs"
+                  >
+                    <option value="0">Exact (No rounding)</option>
+                    <option value="5">Round up to 5 mins</option>
+                    <option value="10">Round up to 10 mins</option>
+                    <option value="15">Round up to 15 mins</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Grace Period (Min)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={60}
+                    value={cyberGraceMinutes}
+                    onChange={(e) => setCyberGraceMinutes(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Daily Pass Rate (KES)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={cyberDailyPassRate}
+                    onChange={(e) => setCyberDailyPassRate(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Voucher Prefix</label>
+                  <input
+                    type="text"
+                    maxLength={12}
+                    value={cyberVoucherPrefix}
+                    onChange={(e) => setCyberVoucherPrefix(e.target.value.toUpperCase())}
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono uppercase"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Low-Time Alert (Min)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={60}
+                    value={cyberLowTimeAlertMinutes}
+                    onChange={(e) => setCyberLowTimeAlertMinutes(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Long Session Alert (Hrs)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={48}
+                    value={cyberLongSessionHours}
+                    onChange={(e) => setCyberLongSessionHours(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Offline Alert (Hrs)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={168}
+                    value={cyberOfflineAlertHours}
+                    onChange={(e) => setCyberOfflineAlertHours(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono"
+                  />
+                </div>
+              </div>
+
               <div>
-                <label className="block text-xs font-semibold mb-1">Default Rate/Hr (KES)</label>
+                <label className="block text-xs font-semibold mb-1">Cyber Receipt Footer</label>
                 <input
-                  type="number"
-                  value={cyberRatePerHour}
-                  onChange={(e) => setCyberRatePerHour(e.target.value)}
-                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-mono"
+                  type="text"
+                  maxLength={300}
+                  value={cyberReceiptFooter}
+                  onChange={(e) => setCyberReceiptFooter(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs"
                 />
               </div>
-              <div>
-                <label className="block text-xs font-semibold mb-1">Min Charge (KES)</label>
-                <input
-                  type="number"
-                  value={cyberMinCharge}
-                  onChange={(e) => setCyberMinCharge(e.target.value)}
-                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-mono"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-semibold mb-1">Rounding (Min)</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={60}
-                  value={cyberRounding}
-                  onChange={(e) => setCyberRounding(e.target.value)}
-                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-mono"
-                />
+
+              <div className="flex flex-wrap gap-4 pt-1">
+                <label className="flex items-center gap-2 text-xs font-semibold">
+                  <input
+                    type="checkbox"
+                    checked={cyberBillPausedTime}
+                    onChange={(e) => setCyberBillPausedTime(e.target.checked)}
+                  />
+                  Count paused time toward bill
+                </label>
+                <label className="flex items-center gap-2 text-xs font-semibold">
+                  <input
+                    type="checkbox"
+                    checked={cyberWalletEnabled}
+                    onChange={(e) => setCyberWalletEnabled(e.target.checked)}
+                  />
+                  Enable Customer Prepaid Cyber Wallet
+                </label>
               </div>
             </div>
           )}

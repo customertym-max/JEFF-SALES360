@@ -83,8 +83,14 @@ service cloud.firestore {
     function hasPermission(businessId, perm) {
       return isBusinessMember(businessId) && (
         memberData(businessId).role == 'owner' ||
-        memberData(businessId).permissions[perm] == true
+        (perm in memberData(businessId).permissions && memberData(businessId).permissions[perm] == true)
       );
+    }
+
+    function hasRunSessions(businessId) {
+      return isBusinessManagerOrOwner(businessId) ||
+        hasPermission(businessId, 'runSessions') ||
+        hasPermission(businessId, 'makeSales');
     }
 
     function hasActiveSubscription(businessId) {
@@ -110,7 +116,8 @@ service cloud.firestore {
         ]) &&
         p.keys().hasOnly([
           'makeSales', 'editPrices', 'giveDiscounts', 'voidSales',
-          'manageStock', 'viewReports', 'manageExpenses', 'manageCustomersSuppliers'
+          'manageStock', 'viewReports', 'manageExpenses', 'manageCustomersSuppliers',
+          'manageCyber', 'runSessions'
         ]) &&
         p.makeSales is bool &&
         p.editPrices is bool &&
@@ -119,7 +126,9 @@ service cloud.firestore {
         p.manageStock is bool &&
         p.viewReports is bool &&
         p.manageExpenses is bool &&
-        p.manageCustomersSuppliers is bool;
+        p.manageCustomersSuppliers is bool &&
+        (!('manageCyber' in p) || p.manageCyber is bool) &&
+        (!('runSessions' in p) || p.runSessions is bool);
     }
 
     function isValidAdmin(d) {
@@ -200,6 +209,9 @@ service cloud.firestore {
         s.keys().hasOnly([
           'vatRate', 'vatEnabled', 'currency', 'receiptFooter', 'paperSize',
           'cyberEnabled', 'cyberRatePerHour', 'cyberMinCharge', 'cyberRoundingMinutes',
+          'cyberPerMinuteRate', 'cyberGraceMinutes', 'cyberDailyPassRate',
+          'cyberBillPausedTime', 'cyberLongSessionHours', 'cyberLowTimeAlertMinutes',
+          'cyberOfflineAlertHours', 'cyberWalletEnabled', 'cyberReceiptFooter', 'cyberVoucherPrefix',
           'paymentMethods', 'units', 'allowNegativeStock', 'onboardingDismissed',
           'onboardingProfileConfirmed', 'onboardingReceiptConfigured',
           'onboardingCatalogStarted', 'categories',
@@ -215,7 +227,17 @@ service cloud.firestore {
         s.cyberEnabled is bool &&
         s.cyberRatePerHour is number && s.cyberRatePerHour >= 0 &&
         s.cyberMinCharge is number && s.cyberMinCharge >= 0 &&
-        s.cyberRoundingMinutes is number && s.cyberRoundingMinutes >= 1 && s.cyberRoundingMinutes <= 60 &&
+        s.cyberRoundingMinutes is number && s.cyberRoundingMinutes >= 0 && s.cyberRoundingMinutes <= 60 &&
+        (!('cyberPerMinuteRate' in s) || (s.cyberPerMinuteRate is number && s.cyberPerMinuteRate >= 0)) &&
+        (!('cyberGraceMinutes' in s) || (s.cyberGraceMinutes is number && s.cyberGraceMinutes >= 0 && s.cyberGraceMinutes <= 60)) &&
+        (!('cyberDailyPassRate' in s) || (s.cyberDailyPassRate is number && s.cyberDailyPassRate >= 0)) &&
+        (!('cyberBillPausedTime' in s) || s.cyberBillPausedTime is bool) &&
+        (!('cyberLongSessionHours' in s) || (s.cyberLongSessionHours is number && s.cyberLongSessionHours >= 1 && s.cyberLongSessionHours <= 48)) &&
+        (!('cyberLowTimeAlertMinutes' in s) || (s.cyberLowTimeAlertMinutes is number && s.cyberLowTimeAlertMinutes >= 1 && s.cyberLowTimeAlertMinutes <= 60)) &&
+        (!('cyberOfflineAlertHours' in s) || (s.cyberOfflineAlertHours is number && s.cyberOfflineAlertHours >= 1 && s.cyberOfflineAlertHours <= 168)) &&
+        (!('cyberWalletEnabled' in s) || s.cyberWalletEnabled is bool) &&
+        (!('cyberReceiptFooter' in s) || (s.cyberReceiptFooter is string && s.cyberReceiptFooter.size() <= 300)) &&
+        (!('cyberVoucherPrefix' in s) || (s.cyberVoucherPrefix is string && s.cyberVoucherPrefix.size() <= 12)) &&
         s.paymentMethods is list && s.paymentMethods.size() >= 1 && s.paymentMethods.size() <= 10 && s.paymentMethods[0] is string &&
         s.units is list && s.units.size() >= 1 && s.units.size() <= 20 && s.units[0] is string &&
         (!('allowNegativeStock' in s) || s.allowNegativeStock is bool) &&
@@ -361,7 +383,7 @@ service cloud.firestore {
           'customerName', 'cashierUid', 'cashierName', 'status', 'voidReason',
           'voidedBy', 'clientTimestamp',
           'loyaltyPointsEarned', 'loyaltyPointsRedeemed', 'loyaltyDiscount',
-          'creditDueDate', 'creditOverrideReason',
+          'creditDueDate', 'creditOverrideReason', 'walletPaid',
           'createdAt', 'updatedAt'
         ]) &&
         isValidId(d.id) &&
@@ -374,7 +396,7 @@ service cloud.firestore {
         d.vatAmount is number && d.vatAmount >= 0 &&
         d.totalAmount is number && d.totalAmount >= 0 &&
         d.profitTotal is number &&
-        d.paymentMethod in ['cash', 'mpesa', 'card', 'credit', 'split'] &&
+        d.paymentMethod in ['cash', 'mpesa', 'card', 'credit', 'split', 'wallet'] &&
         d.paymentSplit is map &&
         d.mpesaRef is string && d.mpesaRef.size() <= 40 &&
         d.amountPaid is number && d.amountPaid >= 0 &&
@@ -392,6 +414,7 @@ service cloud.firestore {
         (!('loyaltyDiscount' in d) || (d.loyaltyDiscount is number && d.loyaltyDiscount >= 0)) &&
         (!('creditDueDate' in d) || (d.creditDueDate is string && d.creditDueDate.size() <= 30)) &&
         (!('creditOverrideReason' in d) || (d.creditOverrideReason is string && d.creditOverrideReason.size() <= 240)) &&
+        (!('walletPaid' in d) || (d.walletPaid is number && d.walletPaid >= 0)) &&
         d.createdAt is timestamp &&
         d.updatedAt is timestamp;
     }
@@ -463,7 +486,7 @@ service cloud.firestore {
       return d.keys().hasAll(['id', 'businessId', 'branchId', 'name', 'phone', 'email', 'notes', 'totalSpent', 'creditBalance', 'createdAt', 'updatedAt']) &&
         d.keys().hasOnly([
           'id', 'businessId', 'branchId', 'name', 'phone', 'email', 'address', 'notes',
-          'creditLimit', 'loyaltyPoints', 'totalSpent', 'creditBalance',
+          'creditLimit', 'loyaltyPoints', 'prepaidWalletBalance', 'totalSpent', 'creditBalance',
           'creditDueDate', 'lastCreditSaleAt', 'active', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(d.id) &&
@@ -476,6 +499,7 @@ service cloud.firestore {
         d.notes is string && d.notes.size() <= 500 &&
         (!('creditLimit' in d) || (d.creditLimit is number && d.creditLimit >= 0)) &&
         (!('loyaltyPoints' in d) || (d.loyaltyPoints is number && d.loyaltyPoints >= 0)) &&
+        (!('prepaidWalletBalance' in d) || (d.prepaidWalletBalance is number && d.prepaidWalletBalance >= 0)) &&
         d.totalSpent is number && d.totalSpent >= 0 &&
         d.creditBalance is number && d.creditBalance >= 0 &&
         (!('creditDueDate' in d) || (d.creditDueDate is string && d.creditDueDate.size() <= 30)) &&
@@ -692,14 +716,22 @@ service cloud.firestore {
 
     function isValidCyberStation(d) {
       return d.keys().hasAll(['id', 'businessId', 'branchId', 'name', 'status', 'ratePerHour', 'minCharge', 'currentSessionId', 'createdAt', 'updatedAt']) &&
-        d.keys().hasOnly(['id', 'businessId', 'branchId', 'name', 'status', 'ratePerHour', 'minCharge', 'currentSessionId', 'createdAt', 'updatedAt']) &&
+        d.keys().hasOnly([
+          'id', 'businessId', 'branchId', 'name', 'type', 'status', 'ratePerHour', 'minCharge',
+          'sortOrder', 'notes', 'offlineSince', 'active', 'currentSessionId', 'createdAt', 'updatedAt'
+        ]) &&
         isValidId(d.id) &&
         isValidId(d.businessId) &&
         isValidId(d.branchId) &&
         d.name is string && d.name.size() >= 1 && d.name.size() <= 60 &&
-        d.status in ['free', 'in_use', 'reserved', 'offline'] &&
+        (!('type' in d) || d.type in ['PC', 'Gaming PC', 'Printer', 'Wi-Fi voucher point', 'Other']) &&
+        d.status in ['free', 'in_use', 'paused', 'reserved', 'offline'] &&
         d.ratePerHour is number && d.ratePerHour >= 0 &&
         d.minCharge is number && d.minCharge >= 0 &&
+        (!('sortOrder' in d) || (d.sortOrder is number && d.sortOrder >= 0)) &&
+        (!('notes' in d) || (d.notes is string && d.notes.size() <= 240)) &&
+        (!('offlineSince' in d) || (d.offlineSince is string && d.offlineSince.size() <= 40)) &&
+        (!('active' in d) || d.active is bool) &&
         d.currentSessionId is string && d.currentSessionId.size() <= 128 &&
         d.createdAt is timestamp &&
         d.updatedAt is timestamp;
@@ -715,9 +747,12 @@ service cloud.firestore {
         ]) &&
         d.keys().hasOnly([
           'id', 'businessId', 'branchId', 'stationId', 'stationName', 'customerId',
-          'customerName', 'mode', 'packageName', 'prepaidMinutes', 'prepaidAmount',
-          'startedAt', 'endedAt', 'durationMinutes', 'ratePerHour', 'minCharge',
-          'timeCost', 'services', 'servicesTotal', 'totalCost', 'status', 'saleId',
+          'customerName', 'mode', 'billingMode', 'packageId', 'packageName', 'voucherId', 'voucherCode',
+          'prepaidMinutes', 'prepaidAmount', 'startedAt', 'endedAt', 'pausedAt', 'totalPausedMs',
+          'lastResumedAt', 'durationMinutes', 'ratePerHour', 'perMinuteRate', 'minCharge',
+          'timeCost', 'services', 'servicesTotal', 'items', 'itemsTotal', 'discount',
+          'totalCost', 'walletPaid', 'paymentMethod', 'waiveReason', 'adjustedBy', 'adjustedReason',
+          'voidReason', 'voidedBy', 'notes', 'status', 'saleId',
           'attendantUid', 'attendantName', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(d.id) &&
@@ -728,20 +763,39 @@ service cloud.firestore {
         d.customerId is string && d.customerId.size() <= 128 &&
         d.customerName is string && d.customerName.size() <= 120 &&
         d.mode in ['postpaid', 'prepaid'] &&
+        (!('billingMode' in d) || d.billingMode in ['per_hour', 'per_minute', 'prepaid_package', 'daily_pass']) &&
+        (!('packageId' in d) || (d.packageId is string && d.packageId.size() <= 128)) &&
         d.packageName is string && d.packageName.size() <= 80 &&
+        (!('voucherId' in d) || (d.voucherId is string && d.voucherId.size() <= 128)) &&
+        (!('voucherCode' in d) || (d.voucherCode is string && d.voucherCode.size() <= 40)) &&
         d.prepaidMinutes is number && d.prepaidMinutes >= 0 &&
         d.prepaidAmount is number && d.prepaidAmount >= 0 &&
         d.startedAt is string && d.startedAt.size() >= 4 && d.startedAt.size() <= 40 &&
         d.endedAt is string && d.endedAt.size() <= 40 &&
+        (!('pausedAt' in d) || (d.pausedAt is string && d.pausedAt.size() <= 40)) &&
+        (!('totalPausedMs' in d) || (d.totalPausedMs is number && d.totalPausedMs >= 0)) &&
+        (!('lastResumedAt' in d) || (d.lastResumedAt is string && d.lastResumedAt.size() <= 40)) &&
         d.durationMinutes is number && d.durationMinutes >= 0 &&
         d.ratePerHour is number && d.ratePerHour >= 0 &&
+        (!('perMinuteRate' in d) || (d.perMinuteRate is number && d.perMinuteRate >= 0)) &&
         d.minCharge is number && d.minCharge >= 0 &&
         d.timeCost is number && d.timeCost >= 0 &&
         d.services is list && d.services.size() <= 100 &&
         (d.services.size() == 0 || d.services[0] is map) &&
         d.servicesTotal is number && d.servicesTotal >= 0 &&
+        (!('items' in d) || (d.items is list && d.items.size() <= 100)) &&
+        (!('itemsTotal' in d) || (d.itemsTotal is number && d.itemsTotal >= 0)) &&
+        (!('discount' in d) || (d.discount is number && d.discount >= 0)) &&
         d.totalCost is number && d.totalCost >= 0 &&
-        d.status in ['active', 'completed', 'paid'] &&
+        (!('walletPaid' in d) || (d.walletPaid is number && d.walletPaid >= 0)) &&
+        (!('paymentMethod' in d) || (d.paymentMethod is string && d.paymentMethod.size() <= 24)) &&
+        (!('waiveReason' in d) || (d.waiveReason is string && d.waiveReason.size() <= 240)) &&
+        (!('adjustedBy' in d) || (d.adjustedBy is string && d.adjustedBy.size() <= 128)) &&
+        (!('adjustedReason' in d) || (d.adjustedReason is string && d.adjustedReason.size() <= 240)) &&
+        (!('voidReason' in d) || (d.voidReason is string && d.voidReason.size() <= 240)) &&
+        (!('voidedBy' in d) || (d.voidedBy is string && d.voidedBy.size() <= 128)) &&
+        (!('notes' in d) || (d.notes is string && d.notes.size() <= 240)) &&
+        d.status in ['active', 'paused', 'completed', 'pending_payment', 'paid', 'voided'] &&
         d.saleId is string && d.saleId.size() <= 128 &&
         isValidId(d.attendantUid) &&
         d.attendantName is string && d.attendantName.size() >= 1 && d.attendantName.size() <= 120 &&
@@ -759,6 +813,128 @@ service cloud.firestore {
         d.price is number && d.price >= 0 &&
         d.unit is string && d.unit.size() >= 1 && d.unit.size() <= 30 &&
         d.active is bool &&
+        d.createdAt is timestamp &&
+        d.updatedAt is timestamp;
+    }
+
+    function isValidCyberPackage(d) {
+      return d.keys().hasAll(['id', 'businessId', 'name', 'minutes', 'price', 'validityDays', 'stationTypesAllowed', 'isDailyPass', 'active', 'createdAt', 'updatedAt']) &&
+        d.keys().hasOnly(['id', 'businessId', 'name', 'minutes', 'price', 'validityDays', 'stationTypesAllowed', 'isDailyPass', 'active', 'createdAt', 'updatedAt']) &&
+        isValidId(d.id) &&
+        isValidId(d.businessId) &&
+        d.name is string && d.name.size() >= 1 && d.name.size() <= 80 &&
+        d.minutes is number && d.minutes >= 1 &&
+        d.price is number && d.price >= 0 &&
+        d.validityDays is number && d.validityDays >= 1 && d.validityDays <= 365 &&
+        d.stationTypesAllowed is list && d.stationTypesAllowed.size() <= 10 &&
+        d.isDailyPass is bool &&
+        d.active is bool &&
+        d.createdAt is timestamp &&
+        d.updatedAt is timestamp;
+    }
+
+    function isValidCyberVoucher(d) {
+      return d.keys().hasAll([
+          'id', 'businessId', 'branchId', 'code', 'packageId', 'packageName',
+          'minutes', 'price', 'validityDays', 'stationTypesAllowed', 'status',
+          'customerId', 'customerName', 'sessionId', 'saleId', 'soldAt', 'usedAt',
+          'expiresAt', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        d.keys().hasOnly([
+          'id', 'businessId', 'branchId', 'code', 'packageId', 'packageName',
+          'minutes', 'price', 'validityDays', 'stationTypesAllowed', 'status',
+          'customerId', 'customerName', 'sessionId', 'saleId', 'soldAt', 'usedAt',
+          'expiresAt', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(d.id) &&
+        isValidId(d.businessId) &&
+        isValidId(d.branchId) &&
+        d.code is string && d.code.size() >= 4 && d.code.size() <= 40 &&
+        isValidId(d.packageId) &&
+        d.packageName is string && d.packageName.size() >= 1 && d.packageName.size() <= 80 &&
+        d.minutes is number && d.minutes >= 1 &&
+        d.price is number && d.price >= 0 &&
+        d.validityDays is number && d.validityDays >= 1 &&
+        d.stationTypesAllowed is list && d.stationTypesAllowed.size() <= 10 &&
+        d.status in ['available', 'sold', 'used', 'expired'] &&
+        d.customerId is string && d.customerId.size() <= 128 &&
+        d.customerName is string && d.customerName.size() <= 120 &&
+        d.sessionId is string && d.sessionId.size() <= 128 &&
+        d.saleId is string && d.saleId.size() <= 128 &&
+        d.soldAt is string && d.soldAt.size() <= 40 &&
+        d.usedAt is string && d.usedAt.size() <= 40 &&
+        d.expiresAt is string && d.expiresAt.size() <= 40 &&
+        isValidId(d.createdBy) &&
+        d.createdAt is timestamp &&
+        d.updatedAt is timestamp;
+    }
+
+    function isValidWalletTransaction(d) {
+      return d.keys().hasAll([
+          'id', 'businessId', 'branchId', 'customerId', 'customerName', 'type',
+          'amount', 'balanceAfter', 'method', 'reference', 'sessionId', 'saleId',
+          'notes', 'recordedBy', 'recordedByName', 'createdAt'
+        ]) &&
+        d.keys().hasOnly([
+          'id', 'businessId', 'branchId', 'customerId', 'customerName', 'type',
+          'amount', 'balanceAfter', 'method', 'reference', 'sessionId', 'saleId',
+          'notes', 'recordedBy', 'recordedByName', 'createdAt'
+        ]) &&
+        isValidId(d.id) &&
+        isValidId(d.businessId) &&
+        isValidId(d.branchId) &&
+        isValidId(d.customerId) &&
+        d.customerName is string && d.customerName.size() >= 1 && d.customerName.size() <= 120 &&
+        d.type in ['topup', 'spend', 'refund'] &&
+        d.amount is number && d.amount > 0 &&
+        d.balanceAfter is number && d.balanceAfter >= 0 &&
+        d.method in ['cash', 'mpesa', 'card', 'wallet'] &&
+        d.reference is string && d.reference.size() <= 60 &&
+        d.sessionId is string && d.sessionId.size() <= 128 &&
+        d.saleId is string && d.saleId.size() <= 128 &&
+        d.notes is string && d.notes.size() <= 240 &&
+        isValidId(d.recordedBy) &&
+        d.recordedByName is string && d.recordedByName.size() >= 1 && d.recordedByName.size() <= 120 &&
+        d.createdAt is timestamp;
+    }
+
+    function isValidPrintJob(d) {
+      return d.keys().hasAll([
+          'id', 'businessId', 'branchId', 'date', 'stationId', 'stationName',
+          'customerId', 'customerName', 'serviceId', 'jobType', 'pages', 'ratePerPage',
+          'totalAmount', 'paymentMethod', 'mpesaRef', 'sessionId', 'saleId', 'notes',
+          'attendantUid', 'attendantName', 'createdAt', 'updatedAt'
+        ]) &&
+        d.keys().hasOnly([
+          'id', 'businessId', 'branchId', 'date', 'stationId', 'stationName',
+          'customerId', 'customerName', 'serviceId', 'jobType', 'pages', 'ratePerPage',
+          'totalAmount', 'paymentMethod', 'mpesaRef', 'sessionId', 'saleId', 'notes',
+          'attendantUid', 'attendantName', 'editedBy', 'editedByName', 'editReason',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(d.id) &&
+        isValidId(d.businessId) &&
+        isValidId(d.branchId) &&
+        d.date is string && d.date.size() >= 4 && d.date.size() <= 20 &&
+        d.stationId is string && d.stationId.size() <= 128 &&
+        d.stationName is string && d.stationName.size() <= 60 &&
+        d.customerId is string && d.customerId.size() <= 128 &&
+        d.customerName is string && d.customerName.size() <= 120 &&
+        d.serviceId is string && d.serviceId.size() <= 128 &&
+        d.jobType is string && d.jobType.size() >= 1 && d.jobType.size() <= 80 &&
+        d.pages is number && d.pages >= 1 &&
+        d.ratePerPage is number && d.ratePerPage >= 0 &&
+        d.totalAmount is number && d.totalAmount >= 0 &&
+        d.paymentMethod in ['cash', 'mpesa', 'card', 'session', 'pending'] &&
+        d.mpesaRef is string && d.mpesaRef.size() <= 40 &&
+        d.sessionId is string && d.sessionId.size() <= 128 &&
+        d.saleId is string && d.saleId.size() <= 128 &&
+        d.notes is string && d.notes.size() <= 240 &&
+        isValidId(d.attendantUid) &&
+        d.attendantName is string && d.attendantName.size() >= 1 && d.attendantName.size() <= 120 &&
+        (!('editedBy' in d) || (d.editedBy is string && d.editedBy.size() <= 128)) &&
+        (!('editedByName' in d) || (d.editedByName is string && d.editedByName.size() <= 120)) &&
+        (!('editReason' in d) || (d.editReason is string && d.editReason.size() <= 240)) &&
         d.createdAt is timestamp &&
         d.updatedAt is timestamp;
     }
@@ -1233,12 +1409,14 @@ service cloud.firestore {
           isSuperAdmin() || isBusinessManagerOrOwner(businessId) ||
           hasPermission(businessId, 'manageCustomersSuppliers') ||
           hasPermission(businessId, 'makeSales') ||
+          hasPermission(businessId, 'runSessions') ||
           hasPermission(businessId, 'voidSales')
         );
         allow list: if canOperate(businessId) && (
           isSuperAdmin() || isBusinessManagerOrOwner(businessId) ||
           hasPermission(businessId, 'manageCustomersSuppliers') ||
           hasPermission(businessId, 'makeSales') ||
+          hasPermission(businessId, 'runSessions') ||
           hasPermission(businessId, 'voidSales')
         );
         allow create: if isSignedIn() && isValidId(customerId) && isValidCustomer(incoming()) &&
@@ -1249,7 +1427,8 @@ service cloud.firestore {
           (isSuperAdmin() || (hasActiveSubscription(businessId) && (
             isBusinessManagerOrOwner(businessId) ||
             hasPermission(businessId, 'manageCustomersSuppliers') ||
-            hasPermission(businessId, 'makeSales')
+            hasPermission(businessId, 'makeSales') ||
+            hasPermission(businessId, 'runSessions')
           )));
         allow update: if isSignedIn() && isValidId(customerId) && isValidCustomer(incoming()) &&
           incoming().id == existing().id &&
@@ -1261,12 +1440,14 @@ service cloud.firestore {
                 ((isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCustomersSuppliers')) &&
                   incoming().diff(existing()).affectedKeys().hasOnly([
                     'name', 'phone', 'email', 'address', 'notes', 'creditLimit', 'loyaltyPoints',
-                    'totalSpent', 'creditBalance', 'creditDueDate', 'lastCreditSaleAt', 'active', 'updatedAt'
+                    'prepaidWalletBalance', 'totalSpent', 'creditBalance', 'creditDueDate',
+                    'lastCreditSaleAt', 'active', 'updatedAt'
                   ])
                 ) ||
-                ((hasPermission(businessId, 'makeSales') || hasPermission(businessId, 'voidSales')) &&
+                ((hasPermission(businessId, 'makeSales') || hasPermission(businessId, 'runSessions') || hasPermission(businessId, 'voidSales')) &&
                   incoming().diff(existing()).affectedKeys().hasOnly([
-                    'totalSpent', 'creditBalance', 'loyaltyPoints', 'creditDueDate', 'lastCreditSaleAt', 'updatedAt'
+                    'prepaidWalletBalance', 'totalSpent', 'creditBalance', 'loyaltyPoints',
+                    'creditDueDate', 'lastCreditSaleAt', 'updatedAt'
                   ])
                 )
               )
@@ -1568,7 +1749,7 @@ service cloud.firestore {
           incoming().businessId == businessId &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && isBusinessManagerOrOwner(businessId)));
+          (isSuperAdmin() || (hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber'))));
         allow update: if isSignedIn() && isValidId(stationId) && isValidCyberStation(incoming()) &&
           incoming().id == existing().id &&
           incoming().businessId == existing().businessId &&
@@ -1576,19 +1757,22 @@ service cloud.firestore {
           incoming().updatedAt == request.time && (
             isSuperAdmin() || (
               hasActiveSubscription(businessId) && (
-                (isBusinessManagerOrOwner(businessId) &&
-                  incoming().diff(existing()).affectedKeys().hasOnly(['name', 'status', 'ratePerHour', 'minCharge', 'currentSessionId', 'updatedAt'])
+                ((isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber')) &&
+                  incoming().diff(existing()).affectedKeys().hasOnly([
+                    'name', 'type', 'status', 'ratePerHour', 'minCharge', 'sortOrder',
+                    'notes', 'offlineSince', 'active', 'currentSessionId', 'updatedAt'
+                  ])
                 ) ||
-                (hasPermission(businessId, 'makeSales') &&
-                  incoming().diff(existing()).affectedKeys().hasOnly(['status', 'currentSessionId', 'updatedAt'])
+                (hasRunSessions(businessId) &&
+                  incoming().diff(existing()).affectedKeys().hasOnly(['status', 'currentSessionId', 'offlineSince', 'notes', 'updatedAt'])
                 )
               )
             )
           );
-        allow delete: if isSuperAdmin() || (isValidId(stationId) && hasActiveSubscription(businessId) && isBusinessManagerOrOwner(businessId));
+        allow delete: if isSuperAdmin() || (isValidId(stationId) && hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber')));
       }
 
-      // Cyber Sessions
+      // Cyber Sessions (no deletes; voiding & discounts/time edits guarded by role/permissions + reason)
       match /cyberSessions/{sessionId} {
         allow get: if isValidId(sessionId) && canOperate(businessId);
         allow list: if canOperate(businessId);
@@ -1596,9 +1780,10 @@ service cloud.firestore {
           incoming().id == sessionId &&
           incoming().businessId == businessId &&
           incoming().attendantUid == request.auth.uid &&
+          incoming().status in ['active', 'paused'] &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && hasPermission(businessId, 'makeSales')));
+          (isSuperAdmin() || (hasActiveSubscription(businessId) && hasRunSessions(businessId)));
         allow update: if isSignedIn() && isValidId(sessionId) && isValidCyberSession(incoming()) &&
           incoming().id == existing().id &&
           incoming().businessId == existing().businessId &&
@@ -1606,13 +1791,36 @@ service cloud.firestore {
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time && (
             isSuperAdmin() || (
-              hasActiveSubscription(businessId) &&
-              hasPermission(businessId, 'makeSales') &&
-              existing().status != 'paid' &&
-              incoming().diff(existing()).affectedKeys().hasOnly([
-                'endedAt', 'durationMinutes', 'timeCost', 'services',
-                'servicesTotal', 'totalCost', 'status', 'saleId', 'updatedAt'
-              ])
+              hasActiveSubscription(businessId) && (
+                (existing().status in ['active', 'paused', 'completed', 'pending_payment'] &&
+                  incoming().status != 'voided' &&
+                  hasRunSessions(businessId) &&
+                  incoming().diff(existing()).affectedKeys().hasOnly([
+                    'stationId', 'stationName', 'customerId', 'customerName',
+                    'pausedAt', 'totalPausedMs', 'lastResumedAt',
+                    'endedAt', 'durationMinutes', 'timeCost', 'services', 'servicesTotal',
+                    'items', 'itemsTotal', 'totalCost', 'walletPaid', 'paymentMethod',
+                    'notes', 'status', 'saleId', 'updatedAt'
+                  ])
+                ) ||
+                ((isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'giveDiscounts')) &&
+                  existing().status in ['active', 'paused', 'completed', 'pending_payment'] &&
+                  incoming().status != 'voided' &&
+                  ((incoming().adjustedReason is string && incoming().adjustedReason.size() >= 3) ||
+                   (incoming().waiveReason is string && incoming().waiveReason.size() >= 3)) &&
+                  incoming().diff(existing()).affectedKeys().hasOnly([
+                    'startedAt', 'endedAt', 'durationMinutes', 'timeCost', 'discount',
+                    'totalCost', 'waiveReason', 'adjustedBy', 'adjustedReason', 'notes', 'updatedAt'
+                  ])
+                ) ||
+                ((isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'voidSales')) &&
+                  existing().status != 'voided' &&
+                  incoming().status == 'voided' &&
+                  incoming().voidedBy == request.auth.uid &&
+                  incoming().voidReason is string && incoming().voidReason.size() >= 3 &&
+                  incoming().diff(existing()).affectedKeys().hasOnly(['status', 'voidReason', 'voidedBy', 'updatedAt'])
+                )
+              )
             )
           );
         allow delete: if false;
@@ -1627,7 +1835,7 @@ service cloud.firestore {
           incoming().businessId == businessId &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && isBusinessManagerOrOwner(businessId)));
+          (isSuperAdmin() || (hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber'))));
         allow update: if isSignedIn() && isValidId(serviceId) && isValidCyberService(incoming()) &&
           incoming().id == existing().id &&
           incoming().businessId == existing().businessId &&
@@ -1635,11 +1843,116 @@ service cloud.firestore {
           incoming().updatedAt == request.time && (
             isSuperAdmin() || (
               hasActiveSubscription(businessId) &&
-              isBusinessManagerOrOwner(businessId) &&
+              (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber')) &&
               incoming().diff(existing()).affectedKeys().hasOnly(['name', 'category', 'price', 'unit', 'active', 'updatedAt'])
             )
           );
-        allow delete: if isSuperAdmin() || (isValidId(serviceId) && hasActiveSubscription(businessId) && isBusinessManagerOrOwner(businessId));
+        allow delete: if isSuperAdmin() || (isValidId(serviceId) && hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber')));
+      }
+
+      // Prepaid Cyber Packages & Daily Passes
+      match /cyberPackages/{packageId} {
+        allow get: if isValidId(packageId) && canOperate(businessId);
+        allow list: if canOperate(businessId);
+        allow create: if isSignedIn() && isValidId(packageId) && isValidCyberPackage(incoming()) &&
+          incoming().id == packageId &&
+          incoming().businessId == businessId &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (isSuperAdmin() || (hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber'))));
+        allow update: if isSignedIn() && isValidId(packageId) && isValidCyberPackage(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().businessId == existing().businessId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isSuperAdmin() || (
+              hasActiveSubscription(businessId) &&
+              (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber')) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'name', 'minutes', 'price', 'validityDays', 'stationTypesAllowed',
+                'isDailyPass', 'active', 'updatedAt'
+              ])
+            )
+          );
+        allow delete: if isSuperAdmin() || (isValidId(packageId) && hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber')));
+      }
+
+      // Prepaid / Wi-Fi Vouchers
+      match /cyberVouchers/{voucherId} {
+        allow get: if isValidId(voucherId) && canOperate(businessId);
+        allow list: if canOperate(businessId);
+        allow create: if isSignedIn() && isValidId(voucherId) && isValidCyberVoucher(incoming()) &&
+          incoming().id == voucherId &&
+          incoming().businessId == businessId &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (isSuperAdmin() || (hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber') || hasRunSessions(businessId))));
+        allow update: if isSignedIn() && isValidId(voucherId) && isValidCyberVoucher(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().businessId == existing().businessId &&
+          incoming().code == existing().code &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isSuperAdmin() || (
+              hasActiveSubscription(businessId) &&
+              (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber') || hasRunSessions(businessId)) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'customerId', 'customerName', 'sessionId', 'saleId',
+                'soldAt', 'usedAt', 'expiresAt', 'updatedAt'
+              ])
+            )
+          );
+        allow delete: if isSuperAdmin() || (isValidId(voucherId) && hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber')));
+      }
+
+      // Customer Prepaid Cyber Wallet Ledger (append-only)
+      match /walletTransactions/{txId} {
+        allow get: if isValidId(txId) && canOperate(businessId);
+        allow list: if canOperate(businessId);
+        allow create: if isSignedIn() && isValidId(txId) && isValidWalletTransaction(incoming()) &&
+          incoming().id == txId &&
+          incoming().businessId == businessId &&
+          incoming().recordedBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          (isSuperAdmin() || (hasActiveSubscription(businessId) && (
+            isBusinessManagerOrOwner(businessId) ||
+            hasPermission(businessId, 'manageCustomersSuppliers') ||
+            hasRunSessions(businessId)
+          )));
+        allow update, delete: if false;
+      }
+
+      // Print & Photocopy Job Log (attendants can create; only Manager/Owner can edit with reason; never deleted)
+      match /printJobs/{jobId} {
+        allow get: if isValidId(jobId) && canOperate(businessId);
+        allow list: if canOperate(businessId);
+        allow create: if isSignedIn() && isValidId(jobId) && isValidPrintJob(incoming()) &&
+          incoming().id == jobId &&
+          incoming().businessId == businessId &&
+          incoming().attendantUid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (isSuperAdmin() || (hasActiveSubscription(businessId) && hasRunSessions(businessId)));
+        allow update: if isSignedIn() && isValidId(jobId) && isValidPrintJob(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().businessId == existing().businessId &&
+          incoming().attendantUid == existing().attendantUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isSuperAdmin() || (
+              hasActiveSubscription(businessId) &&
+              isBusinessManagerOrOwner(businessId) &&
+              incoming().editedBy == request.auth.uid &&
+              incoming().editReason is string && incoming().editReason.size() >= 3 &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'jobType', 'pages', 'ratePerPage', 'totalAmount', 'paymentMethod',
+                'mpesaRef', 'notes', 'editedBy', 'editedByName', 'editReason', 'updatedAt'
+              ])
+            )
+          );
+        allow delete: if false;
       }
 
       // Audit logs (append-only)

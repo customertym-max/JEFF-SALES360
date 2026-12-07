@@ -4,6 +4,7 @@ import {
   Branch,
   Business,
   Customer,
+  CyberVoucher,
   DebtPayment,
   formatKES,
   PaperSize,
@@ -134,9 +135,11 @@ export function exportReceiptPDF(
   doc.text(`Paid: ${formatKES(sale.amountPaid)} · Change: ${formatKES(sale.changeGiven)}`, margin, y);
   y += isThermal ? 5 : 8;
 
-  if (business.settings.receiptFooter) {
+  const isCyberSale = sale.items.some((i) => i.isCyber);
+  const footerText = (isCyberSale && business.settings.cyberReceiptFooter) || business.settings.receiptFooter;
+  if (footerText) {
     doc.setFontSize(isThermal ? 7 : 8.5);
-    const lines = doc.splitTextToSize(business.settings.receiptFooter, widthMm - margin * 2);
+    const lines = doc.splitTextToSize(footerText, widthMm - margin * 2);
     doc.text(lines, widthMm / 2, y, { align: 'center' });
   }
 
@@ -554,3 +557,132 @@ export function exportCSV(filename: string, headers: string[], rows: (string | n
   document.body.removeChild(link);
   URL.revokeObjectURL(url);
 }
+
+export function exportCyberVouchersPDF(
+  vouchers: CyberVoucher[],
+  business: Business,
+  paperSize: PaperSize = 'A4'
+): void {
+  if (vouchers.length === 0) return;
+
+  if (paperSize === '58mm' || paperSize === '80mm') {
+    const widthMm = paperSize === '58mm' ? 58 : 80;
+    const margin = 4;
+    const cardHeight = 46;
+    const totalHeight = Math.max(80, vouchers.length * cardHeight + 14);
+    const doc = new jsPDF({
+      orientation: 'portrait',
+      unit: 'mm',
+      format: [widthMm, totalHeight],
+    });
+
+    let y = 8;
+    vouchers.forEach((v, idx) => {
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(paperSize === '58mm' ? 8.5 : 10);
+      doc.text(business.name, widthMm / 2, y, { align: 'center' });
+      y += 4;
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(7.5);
+      doc.text('CYBER / WI-FI PREPAID VOUCHER', widthMm / 2, y, { align: 'center' });
+      y += 5;
+
+      doc.setDrawColor(30, 58, 138);
+      doc.rect(margin, y, widthMm - margin * 2, 11);
+      doc.setFont('courier', 'bold');
+      doc.setFontSize(paperSize === '58mm' ? 11 : 13);
+      doc.text(v.code, widthMm / 2, y + 7.2, { align: 'center' });
+      y += 15;
+
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(7.5);
+      doc.text(`${v.packageName} · ${v.minutes} mins`, widthMm / 2, y, { align: 'center' });
+      y += 3.8;
+      doc.text(`Value: ${formatKES(v.price)} · Valid ${v.validityDays}d`, widthMm / 2, y, { align: 'center' });
+      y += 5;
+
+      if (idx < vouchers.length - 1) {
+        doc.setDrawColor(180);
+        doc.line(margin, y, widthMm - margin, y);
+        y += 6;
+      }
+    });
+
+    doc.save(`Cyber_Vouchers_${paperSize}.pdf`);
+    return;
+  }
+
+  // A4 3-column printable voucher cards
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const cols = 3;
+  const rowsPerPage = 6;
+  const marginX = 12;
+  const marginY = 18;
+  const gapX = 6;
+  const gapY = 6;
+  const cardW = (210 - marginX * 2 - gapX * (cols - 1)) / cols;
+  const cardH = (297 - marginY - 12 - gapY * (rowsPerPage - 1)) / rowsPerPage;
+
+  const drawHeader = () => {
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(11);
+    doc.setTextColor(30, 58, 138);
+    doc.text(`${business.name} — Printable Cyber / Wi-Fi Vouchers`, marginX, 11);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8);
+    doc.setTextColor(100, 116, 139);
+    doc.text(`Generated ${new Date().toLocaleDateString('en-KE')}`, 210 - marginX, 11, { align: 'right' });
+  };
+
+  drawHeader();
+
+  vouchers.forEach((v, idx) => {
+    const perPage = cols * rowsPerPage;
+    if (idx > 0 && idx % perPage === 0) {
+      doc.addPage();
+      drawHeader();
+    }
+    const pageIdx = idx % perPage;
+    const col = pageIdx % cols;
+    const row = Math.floor(pageIdx / cols);
+    const x = marginX + col * (cardW + gapX);
+    const y = marginY + row * (cardH + gapY);
+
+    doc.setDrawColor(203, 213, 225);
+    doc.setFillColor(248, 250, 252);
+    doc.roundedRect(x, y, cardW, cardH, 2.5, 2.5, 'FD');
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8);
+    doc.setTextColor(30, 58, 138);
+    doc.text(business.name.slice(0, 24), x + cardW / 2, y + 6.5, { align: 'center' });
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.5);
+    doc.setTextColor(51, 65, 85);
+    doc.text(v.packageName.slice(0, 28), x + cardW / 2, y + 11.5, { align: 'center' });
+
+    doc.setFillColor(255, 255, 255);
+    doc.setDrawColor(30, 58, 138);
+    doc.roundedRect(x + 4, y + 14, cardW - 8, 10, 1.5, 1.5, 'FD');
+    doc.setFont('courier', 'bold');
+    doc.setFontSize(10.5);
+    doc.setTextColor(15, 23, 42);
+    doc.text(v.code, x + cardW / 2, y + 20.5, { align: 'center' });
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8);
+    doc.setTextColor(22, 163, 74);
+    doc.text(`${v.minutes} Mins · ${formatKES(v.price)}`, x + cardW / 2, y + 29, { align: 'center' });
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7);
+    doc.setTextColor(100, 116, 139);
+    doc.text(`Valid ${v.validityDays} day(s) · Status: ${v.status.toUpperCase()}`, x + cardW / 2, y + 34, {
+      align: 'center',
+    });
+  });
+
+  doc.save('Cyber_Vouchers_A4.pdf');
+}
+

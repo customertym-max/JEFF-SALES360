@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   BarChart3,
   Barcode,
@@ -8,6 +9,7 @@ import {
   CreditCard,
   Eye,
   FileClock,
+  FileText,
   FolderKanban,
   LayoutDashboard,
   LogOut,
@@ -21,6 +23,7 @@ import {
   Shield,
   ShoppingBag,
   Sun,
+  Ticket,
   Truck,
   UserCheck,
   Users,
@@ -41,6 +44,10 @@ import { POSPage } from '../pages/POSPage';
 import { InventoryPage, InventoryTabId } from '../pages/InventoryPage';
 import { SalesHistoryPage } from '../pages/SalesHistoryPage';
 import { CyberServicesPage } from '../pages/CyberServicesPage';
+import { CyberStationsPage } from '../pages/CyberStationsPage';
+import { CyberPackagesVouchersPage } from '../pages/CyberPackagesVouchersPage';
+import { PrintJobsPage } from '../pages/PrintJobsPage';
+import { CyberDashboardPage } from '../pages/CyberDashboardPage';
 import { CashierShiftsPage } from '../pages/CashierShiftsPage';
 import { CustomersPage } from '../pages/CustomersPage';
 import { SuppliersPage } from '../pages/SuppliersPage';
@@ -54,10 +61,15 @@ import {
   BusinessMember,
   CashierShift,
   Customer,
+  CyberPackage,
   CyberService,
+  CyberSession,
+  CyberStation,
+  CyberVoucher,
   DebtPayment,
   Expense,
   PayrollNote,
+  PrintJob,
   Product,
   Purchase,
   RecurringExpense,
@@ -67,6 +79,7 @@ import {
   StockMovement,
   Supplier,
   SupplierPayment,
+  WalletTransaction,
 } from '../types';
 
 export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin }) => {
@@ -115,9 +128,20 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
   const [staffHR, setStaffHR] = useState<StaffHRProfile[]>([]);
   const [branchSchedules, setBranchSchedules] = useState<BranchSchedule[]>([]);
   const [payrollNotes, setPayrollNotes] = useState<PayrollNote[]>([]);
+  const [cyberStations, setCyberStations] = useState<CyberStation[]>([]);
+  const [cyberSessions, setCyberSessions] = useState<CyberSession[]>([]);
+  const [cyberPackages, setCyberPackages] = useState<CyberPackage[]>([]);
+  const [cyberVouchers, setCyberVouchers] = useState<CyberVoucher[]>([]);
+  const [walletTransactions, setWalletTransactions] = useState<WalletTransaction[]>([]);
+  const [printJobs, setPrintJobs] = useState<PrintJob[]>([]);
 
   const isManagerOrOwner =
     member?.role === 'owner' || member?.role === 'manager' || !!adminViewBusinessId;
+  const bizType = business?.type || 'shop';
+  const isCyberEnabled = bizType === 'cyber' || Boolean(business?.settings.cyberEnabled);
+  const canRunCyberSessions =
+    isManagerOrOwner || Boolean(permissions.runSessions) || permissions.makeSales;
+  const canManageCyber = isManagerOrOwner || Boolean(permissions.manageCyber);
 
   // Live Firestore subscriptions gated on auth + unlocked business + rules permissions
   useEffect(() => {
@@ -209,6 +233,19 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
       subscribeCol<PayrollNote>('payrollNotes', setPayrollNotes, 200);
     }
 
+    if (isCyberEnabled) {
+      subscribeCol<CyberStation>('cyberStations', setCyberStations, 120, 'sortOrder');
+      subscribeCol<CyberPackage>('cyberPackages', setCyberPackages, 100);
+      if (canRunCyberSessions || canManageCyber) {
+        subscribeCol<CyberSession>('cyberSessions', setCyberSessions, 250);
+        subscribeCol<CyberVoucher>('cyberVouchers', setCyberVouchers, 300);
+        subscribeCol<PrintJob>('printJobs', setPrintJobs, 250);
+      }
+      if (canRunCyberSessions || permissions.manageCustomersSuppliers) {
+        subscribeCol<WalletTransaction>('walletTransactions', setWalletTransactions, 200);
+      }
+    }
+
     return () => {
       for (const u of unsubs) u();
     };
@@ -217,6 +254,9 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
     business?.id,
     isLocked,
     isManagerOrOwner,
+    isCyberEnabled,
+    canRunCyberSessions,
+    canManageCyber,
     permissions.manageStock,
     permissions.viewReports,
     permissions.manageCustomersSuppliers,
@@ -252,7 +292,6 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
     }
   }, [business, member?.role, adminViewBusinessId, onboardingDismissedLocal, hasCatalogItems]);
 
-  const bizType = business?.type || 'shop';
   const canViewSalesHistory =
     permissions.makeSales || permissions.viewReports || isManagerOrOwner;
   const canManageSettings = member?.role === 'owner' || !!adminViewBusinessId;
@@ -275,8 +314,33 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
     if (bizType === 'cyber') {
       items.push(
         { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, show: true },
+        {
+          id: 'cyber-stations',
+          label: 'Cyber Stations',
+          icon: Monitor,
+          show: canRunCyberSessions || canManageCyber,
+        },
+        { id: 'cyber-dashboard', label: 'Cyber Dashboard', icon: Activity, show: true },
+        {
+          id: 'print-jobs',
+          label: 'Print Job Log',
+          icon: Printer,
+          show: canRunCyberSessions || canManageCyber,
+        },
+        {
+          id: 'cyber-packages',
+          label: 'Packages & Vouchers',
+          icon: Ticket,
+          show: canRunCyberSessions || canManageCyber,
+        },
         { id: 'pos', label: 'Quick Bill / Sales', icon: ShoppingBag, show: permissions.makeSales },
-        { id: 'services', label: 'Services & Price List', icon: Printer, show: true },
+        { id: 'services', label: 'Services & Price List', icon: FileText, show: true },
+        {
+          id: 'shifts',
+          label: 'End-of-Day Close',
+          icon: Calculator,
+          show: permissions.makeSales || isManagerOrOwner,
+        },
         { id: 'inventory', label: 'Products', icon: Package, show: permissions.manageStock },
         { id: 'sales', label: 'Sales History', icon: Receipt, show: canViewSalesHistory },
         { id: 'customers', label: 'Customers & Debts', icon: Users, show: canViewCustomers },
@@ -317,6 +381,30 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
         { id: 'customers', label: 'Customers & Debts', icon: Users, show: canViewCustomers },
         { id: 'suppliers', label: 'Suppliers & POs', icon: Truck, show: canViewSuppliers },
         { id: 'expenses', label: 'Expenses', icon: Wallet, show: canViewExpenses },
+        ...(isCyberEnabled
+          ? [
+              {
+                id: 'cyber-stations',
+                label: 'Cyber Stations',
+                icon: Monitor,
+                show: canRunCyberSessions || canManageCyber,
+              },
+              { id: 'cyber-dashboard', label: 'Cyber Dashboard', icon: Activity, show: true },
+              {
+                id: 'print-jobs',
+                label: 'Print Job Log',
+                icon: Printer,
+                show: canRunCyberSessions || canManageCyber,
+              },
+              {
+                id: 'cyber-packages',
+                label: 'Packages & Vouchers',
+                icon: Ticket,
+                show: canRunCyberSessions || canManageCyber,
+              },
+              { id: 'services', label: 'Cyber Services', icon: FileText, show: true },
+            ]
+          : []),
         { id: 'settings', label: 'Settings', icon: Settings, show: canManageSettings }
       );
     } else {
@@ -329,6 +417,36 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
         { id: 'customers', label: 'Customers & Debts', icon: Users, show: canViewCustomers },
         { id: 'suppliers', label: 'Suppliers & POs', icon: Truck, show: canViewSuppliers },
         { id: 'expenses', label: 'Expenses', icon: Wallet, show: canViewExpenses },
+        ...(isCyberEnabled
+          ? [
+              {
+                id: 'cyber-stations',
+                label: 'Cyber Stations',
+                icon: Monitor,
+                show: canRunCyberSessions || canManageCyber,
+              },
+              { id: 'cyber-dashboard', label: 'Cyber Dashboard', icon: Activity, show: true },
+              {
+                id: 'print-jobs',
+                label: 'Print Job Log',
+                icon: Printer,
+                show: canRunCyberSessions || canManageCyber,
+              },
+              {
+                id: 'cyber-packages',
+                label: 'Packages & Vouchers',
+                icon: Ticket,
+                show: canRunCyberSessions || canManageCyber,
+              },
+              { id: 'services', label: 'Cyber Services', icon: FileText, show: true },
+              {
+                id: 'shifts',
+                label: 'End-of-Day Close',
+                icon: Calculator,
+                show: permissions.makeSales || isManagerOrOwner,
+              },
+            ]
+          : []),
         { id: 'settings', label: 'Settings', icon: Settings, show: canManageSettings }
       );
     }
@@ -336,6 +454,9 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
     return items.filter((i) => i.show);
   }, [
     bizType,
+    isCyberEnabled,
+    canRunCyberSessions,
+    canManageCyber,
     permissions.makeSales,
     permissions.manageStock,
     canViewSalesHistory,
@@ -358,10 +479,9 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
   const comingSoonItems = useMemo(() => {
     const base = [
       { id: 'cs_reports', label: 'Reports', icon: BarChart3, show: isManagerOrOwner || permissions.viewReports },
-      { id: 'cs_stations', label: 'Cyber Stations', icon: Monitor, show: bizType === 'cyber' },
     ];
     return base.filter((i) => i.show);
-  }, [isManagerOrOwner, permissions.viewReports, bizType]);
+  }, [isManagerOrOwner, permissions.viewReports]);
 
   const allActiveNav = [...navItems, ...accountNavItems];
   const activeNav = allActiveNav.find((i) => i.id === activeTab) || allActiveNav[0];
@@ -369,7 +489,7 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
   const mobileTabs = useMemo(() => {
     const preferredOrder =
       bizType === 'cyber'
-        ? ['dashboard', 'pos', 'services', 'sales']
+        ? ['cyber-stations', 'pos', 'print-jobs', 'cyber-dashboard']
         : ['dashboard', 'pos', 'inventory', 'sales'];
     const picked = preferredOrder
       .map((id) => allActiveNav.find((n) => n.id === id))
@@ -745,7 +865,59 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
             />
           )}
 
-          {activeTab === 'services' && bizType === 'cyber' && (
+          {activeTab === 'cyber-stations' &&
+            isCyberEnabled &&
+            (canRunCyberSessions || canManageCyber) && (
+              <CyberStationsPage
+                stations={cyberStations}
+                sessions={cyberSessions}
+                services={services}
+                products={products}
+                customers={customers}
+                packages={cyberPackages}
+                vouchers={cyberVouchers}
+                onNavigate={setActiveTab}
+              />
+            )}
+
+          {activeTab === 'cyber-dashboard' && isCyberEnabled && (
+            <CyberDashboardPage
+              stations={cyberStations}
+              sessions={cyberSessions}
+              packages={cyberPackages}
+              vouchers={cyberVouchers}
+              printJobs={printJobs}
+              sales={sales}
+              attendance={attendance}
+              members={members}
+              onNavigate={setActiveTab}
+            />
+          )}
+
+          {activeTab === 'print-jobs' &&
+            isCyberEnabled &&
+            (canRunCyberSessions || canManageCyber) && (
+              <PrintJobsPage
+                services={services}
+                stations={cyberStations}
+                sessions={cyberSessions}
+                customers={customers}
+                printJobs={printJobs}
+              />
+            )}
+
+          {activeTab === 'cyber-packages' &&
+            isCyberEnabled &&
+            (canRunCyberSessions || canManageCyber) && (
+              <CyberPackagesVouchersPage
+                packages={cyberPackages}
+                vouchers={cyberVouchers}
+                customers={customers}
+                walletTransactions={walletTransactions}
+              />
+            )}
+
+          {activeTab === 'services' && isCyberEnabled && (
             <CyberServicesPage
               services={services}
               onQuickBill={permissions.makeSales ? () => setActiveTab('pos') : undefined}
@@ -753,7 +925,7 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
           )}
 
           {activeTab === 'shifts' &&
-            bizType === 'supermarket' &&
+            (bizType === 'supermarket' || isCyberEnabled) &&
             (permissions.makeSales || isManagerOrOwner) && (
               <CashierShiftsPage shifts={cashierShifts} sales={sales} />
             )}

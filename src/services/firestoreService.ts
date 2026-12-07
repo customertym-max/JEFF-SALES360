@@ -30,9 +30,14 @@ import {
   BusinessType,
   CashierShift,
   Customer,
+  CyberBillingMode,
+  CyberPackage,
   CyberService,
   CyberSession,
   CyberStation,
+  CyberStationStatus,
+  CyberStationType,
+  CyberVoucher,
   DebtPayment,
   DEFAULT_OWNER_PERMISSIONS,
   defaultSettingsForType,
@@ -41,11 +46,13 @@ import {
   MONTHLY_PRICE_KES,
   normalizeEmail,
   PayrollNote,
+  PrintJob,
   Product,
   Purchase,
   PurchaseStatus,
   RecurringExpense,
   Sale,
+  SaleLineItem,
   ScheduleRow,
   StaffHRProfile,
   StaffInvite,
@@ -56,6 +63,7 @@ import {
   Supplier,
   SupplierPayment,
   UserProfile,
+  WalletTransaction,
 } from '../types';
 import { normalizeKenyanPhone, ParsedCSVProductRow } from '../utils/validation';
 
@@ -602,6 +610,7 @@ export async function createSaleTransaction(params: {
   customer?: Customer | null;
   creditDueDays?: number;
   resumeHeldSaleId?: string;
+  cyberSessionId?: string;
 }): Promise<{ receiptNumber: string }> {
   const isCompleted = params.sale.status === 'completed';
   const branchRef = doc(db, 'businesses', params.businessId, 'branches', params.sale.branchId);
@@ -613,8 +622,16 @@ export async function createSaleTransaction(params: {
       ? Number(params.sale.totalAmount || 0)
       : Number(params.sale.paymentSplit?.credit || 0);
 
+  const walletUsed =
+    params.sale.paymentMethod === 'wallet'
+      ? Number(params.sale.totalAmount || 0)
+      : Number(params.sale.walletPaid || 0);
+
   if (isCompleted && creditAdded > 0 && !params.customer) {
     throw new Error('Please select or quick-add a registered customer for Credit / Debt sales.');
+  }
+  if (isCompleted && walletUsed > 0 && !params.customer) {
+    throw new Error('Please select a registered customer to pay from Prepaid Wallet.');
   }
 
   const dueDays = Math.max(1, Number(params.creditDueDays || 30));
@@ -644,7 +661,7 @@ export async function createSaleTransaction(params: {
         }
       }
 
-      // Enforce credit limit when online
+      // Enforce credit limit & wallet balance when online
       if (isCompleted && creditAdded > 0) {
         const cust = liveCustomer || params.customer;
         if (cust) {
@@ -655,6 +672,16 @@ export async function createSaleTransaction(params: {
               `Credit limit exceeded (${formatKES(curBal + creditAdded)} > ${formatKES(limitAmt)}). Owner/Manager override required.`
             );
           }
+        }
+      }
+
+      if (isCompleted && walletUsed > 0) {
+        const cust = liveCustomer || params.customer;
+        const curWallet = Number(cust?.prepaidWalletBalance || 0);
+        if (curWallet < walletUsed) {
+          throw new Error(
+            `Insufficient prepaid wallet balance (${formatKES(curWallet)} available, ${formatKES(walletUsed)} required).`
+          );
         }
       }
 
@@ -806,6 +833,30 @@ export async function createSaleTransaction(params: {
             loyaltyPoints: nextPts,
             updatedAt: serverTimestamp(),
           };
+          if (walletUsed > 0) {
+            const curWallet = Number(cust.prepaidWalletBalance || 0);
+            const nextWallet = Math.max(0, Number((curWallet - walletUsed).toFixed(2)));
+            custUpdates.prepaidWalletBalance = nextWallet;
+            const wtxId = generateId('wtx');
+            tx.set(doc(db, 'businesses', params.businessId, 'walletTransactions', wtxId), {
+              id: wtxId,
+              businessId: params.businessId,
+              branchId: salePayload.branchId,
+              customerId: cust.id,
+              customerName: cust.name.slice(0, 120),
+              type: 'spend',
+              amount: walletUsed,
+              balanceAfter: nextWallet,
+              method: 'wallet',
+              reference: finalReceiptNumber,
+              sessionId: params.cyberSessionId || '',
+              saleId: salePayload.id,
+              notes: `Receipt ${finalReceiptNumber}`,
+              recordedBy: salePayload.cashierUid,
+              recordedByName: salePayload.cashierName.slice(0, 120),
+              createdAt: serverTimestamp(),
+            });
+          }
           if (creditAdded > 0) {
             const existingDue = cust.creditDueDate || '';
             const targetDue = salePayload.creditDueDate || newDueDate;
@@ -829,6 +880,14 @@ export async function createSaleTransaction(params: {
       if (limitAmt > 0 && curBal + creditAdded > limitAmt && !params.sale.creditOverrideReason?.trim()) {
         throw new Error(
           `Credit limit exceeded (${formatKES(curBal + creditAdded)} > ${formatKES(limitAmt)}). Owner/Manager override required.`
+        );
+      }
+    }
+    if (isCompleted && walletUsed > 0 && params.customer) {
+      const curWallet = Number(params.customer.prepaidWalletBalance || 0);
+      if (curWallet < walletUsed) {
+        throw new Error(
+          `Insufficient prepaid wallet balance (${formatKES(curWallet)} available, ${formatKES(walletUsed)} required).`
         );
       }
     }
@@ -959,6 +1018,30 @@ export async function createSaleTransaction(params: {
           loyaltyPoints: increment(earned - redeemed),
           updatedAt: serverTimestamp(),
         };
+        if (walletUsed > 0) {
+          const curWallet = Number(params.customer.prepaidWalletBalance || 0);
+          const nextWallet = Math.max(0, Number((curWallet - walletUsed).toFixed(2)));
+          custUpdates.prepaidWalletBalance = increment(-walletUsed);
+          const wtxId = generateId('wtx');
+          batch.set(doc(db, 'businesses', params.businessId, 'walletTransactions', wtxId), {
+            id: wtxId,
+            businessId: params.businessId,
+            branchId: salePayload.branchId,
+            customerId: params.customer.id,
+            customerName: params.customer.name.slice(0, 120),
+            type: 'spend',
+            amount: walletUsed,
+            balanceAfter: nextWallet,
+            method: 'wallet',
+            reference: finalReceiptNumber,
+            sessionId: params.cyberSessionId || '',
+            saleId: salePayload.id,
+            notes: `Receipt ${finalReceiptNumber}`,
+            recordedBy: salePayload.cashierUid,
+            recordedByName: salePayload.cashierName.slice(0, 120),
+            createdAt: serverTimestamp(),
+          });
+        }
         if (creditAdded > 0) {
           const curBal = Number(params.customer.creditBalance || 0);
           const existingDue = params.customer.creditDueDate || '';
@@ -994,7 +1077,8 @@ export async function createSaleTransaction(params: {
         if (
           msg.includes('not enough stock') ||
           msg.includes('credit limit exceeded') ||
-          msg.includes('registered customer')
+          msg.includes('registered customer') ||
+          msg.includes('prepaid wallet')
         ) {
           throw txErr;
         }
@@ -1026,7 +1110,8 @@ export async function createSaleTransaction(params: {
       err instanceof Error &&
       (err.message.includes('Not enough stock') ||
         err.message.includes('Credit limit exceeded') ||
-        err.message.includes('registered customer'))
+        err.message.includes('registered customer') ||
+        err.message.includes('prepaid wallet'))
     ) {
       throw err;
     }
@@ -1813,22 +1898,40 @@ export async function saveCyberStation(
   station: Omit<CyberStation, 'id' | 'businessId' | 'createdAt' | 'updatedAt'> & { id?: string }
 ): Promise<string> {
   const id = station.id || generateId('pc');
+  const nextStatus = station.status || 'free';
+  const offlineSince =
+    nextStatus === 'offline' ? station.offlineSince || new Date().toISOString() : '';
   try {
     notifyPendingWrite(1);
     if (station.id) {
       await updateDoc(doc(db, 'businesses', businessId, 'cyberStations', id), {
         name: station.name.slice(0, 60),
-        status: station.status,
+        type: station.type || 'PC',
+        status: nextStatus,
         ratePerHour: Number(station.ratePerHour),
         minCharge: Number(station.minCharge),
-        currentSessionId: station.currentSessionId,
+        sortOrder: Number(station.sortOrder ?? 0),
+        notes: (station.notes || '').slice(0, 240),
+        offlineSince,
+        active: station.active ?? true,
+        currentSessionId: station.currentSessionId || '',
         updatedAt: serverTimestamp(),
       });
     } else {
       await setDoc(doc(db, 'businesses', businessId, 'cyberStations', id), {
-        ...station,
         id,
         businessId,
+        branchId: station.branchId,
+        name: station.name.slice(0, 60),
+        type: station.type || 'PC',
+        status: nextStatus,
+        ratePerHour: Number(station.ratePerHour),
+        minCharge: Number(station.minCharge),
+        sortOrder: Number(station.sortOrder ?? 0),
+        notes: (station.notes || '').slice(0, 240),
+        offlineSince,
+        active: station.active ?? true,
+        currentSessionId: station.currentSessionId || '',
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -1836,6 +1939,92 @@ export async function saveCyberStation(
     return id;
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `businesses/${businessId}/cyberStations/${id}`);
+  }
+}
+
+export async function bulkCreateCyberStations(params: {
+  businessId: string;
+  branchId: string;
+  prefix: string;
+  startNum: number;
+  endNum: number;
+  type: CyberStationType;
+  ratePerHour: number;
+  minCharge: number;
+  baseSortOrder?: number;
+}): Promise<number> {
+  const count = Math.max(0, Math.min(100, params.endNum - params.startNum + 1));
+  if (count <= 0) throw new Error('End number must be greater than or equal to start number.');
+  const batch = writeBatch(db);
+  let order = params.baseSortOrder ?? 0;
+  for (let i = params.startNum; i <= params.endNum && i < params.startNum + 100; i++) {
+    const id = generateId('pc');
+    order += 1;
+    batch.set(doc(db, 'businesses', params.businessId, 'cyberStations', id), {
+      id,
+      businessId: params.businessId,
+      branchId: params.branchId,
+      name: `${params.prefix.trim()} ${i}`.slice(0, 60),
+      type: params.type,
+      status: 'free',
+      ratePerHour: Number(params.ratePerHour),
+      minCharge: Number(params.minCharge),
+      sortOrder: order,
+      notes: '',
+      offlineSince: '',
+      active: true,
+      currentSessionId: '',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+  try {
+    notifyPendingWrite(1);
+    await batch.commit();
+    return count;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `businesses/${params.businessId}/cyberStations`);
+  }
+}
+
+export async function reorderCyberStations(
+  businessId: string,
+  orderedIds: Array<{ id: string; sortOrder: number }>
+): Promise<void> {
+  const batch = writeBatch(db);
+  for (const row of orderedIds) {
+    batch.update(doc(db, 'businesses', businessId, 'cyberStations', row.id), {
+      sortOrder: row.sortOrder,
+      updatedAt: serverTimestamp(),
+    });
+  }
+  try {
+    notifyPendingWrite(1);
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `businesses/${businessId}/cyberStations`);
+  }
+}
+
+export async function setCyberStationStatus(params: {
+  businessId: string;
+  stationId: string;
+  status: CyberStationStatus;
+  notes?: string;
+}): Promise<void> {
+  const payload: Record<string, unknown> = {
+    status: params.status,
+    offlineSince: params.status === 'offline' ? new Date().toISOString() : '',
+    updatedAt: serverTimestamp(),
+  };
+  if (params.notes !== undefined) {
+    payload.notes = params.notes.slice(0, 240);
+  }
+  try {
+    notifyPendingWrite(1);
+    await updateDoc(doc(db, 'businesses', params.businessId, 'cyberStations', params.stationId), payload);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `businesses/${params.businessId}/cyberStations/${params.stationId}`);
   }
 }
 
@@ -1874,21 +2063,44 @@ export async function startCyberSession(params: {
   businessId: string;
   station: CyberStation;
   session: Omit<CyberSession, 'id' | 'businessId' | 'createdAt' | 'updatedAt'>;
+  voucherId?: string;
 }): Promise<string> {
   const sessionId = generateId('csess');
+  const nowIso = params.session.startedAt || new Date().toISOString();
   const batch = writeBatch(db);
   batch.set(doc(db, 'businesses', params.businessId, 'cyberSessions', sessionId), {
     ...params.session,
     id: sessionId,
     businessId: params.businessId,
+    startedAt: nowIso,
+    pausedAt: '',
+    totalPausedMs: 0,
+    lastResumedAt: nowIso,
+    items: params.session.items || [],
+    itemsTotal: Number(params.session.itemsTotal || 0),
+    discount: Number(params.session.discount || 0),
+    walletPaid: Number(params.session.walletPaid || 0),
+    paymentMethod: params.session.paymentMethod || '',
+    status: 'active',
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   });
   batch.update(doc(db, 'businesses', params.businessId, 'cyberStations', params.station.id), {
     status: 'in_use',
     currentSessionId: sessionId,
+    offlineSince: '',
     updatedAt: serverTimestamp(),
   });
+  if (params.voucherId) {
+    batch.update(doc(db, 'businesses', params.businessId, 'cyberVouchers', params.voucherId), {
+      status: 'used',
+      sessionId,
+      usedAt: nowIso,
+      customerId: params.session.customerId || '',
+      customerName: (params.session.customerName || 'Walk-in Customer').slice(0, 120),
+      updatedAt: serverTimestamp(),
+    });
+  }
 
   try {
     notifyPendingWrite(1);
@@ -1899,59 +2111,896 @@ export async function startCyberSession(params: {
   }
 }
 
-export async function updateCyberSessionServices(
-  businessId: string,
-  session: CyberSession
-): Promise<void> {
+export async function pauseCyberSession(params: {
+  businessId: string;
+  session: CyberSession;
+}): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'businesses', params.businessId, 'cyberSessions', params.session.id), {
+    status: 'paused',
+    pausedAt: nowIso,
+    updatedAt: serverTimestamp(),
+  });
+  batch.update(doc(db, 'businesses', params.businessId, 'cyberStations', params.session.stationId), {
+    status: 'paused',
+    updatedAt: serverTimestamp(),
+  });
   try {
     notifyPendingWrite(1);
-    await updateDoc(doc(db, 'businesses', businessId, 'cyberSessions', session.id), {
-      services: session.services,
-      servicesTotal: session.servicesTotal,
-      totalCost: session.timeCost + session.servicesTotal,
-      updatedAt: serverTimestamp(),
-    });
+    await batch.commit();
   } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `businesses/${businessId}/cyberSessions/${session.id}`);
+    handleFirestoreError(err, OperationType.UPDATE, `businesses/${params.businessId}/cyberSessions/${params.session.id}`);
   }
 }
 
-export async function endAndPayCyberSession(params: {
+export async function resumeCyberSession(params: {
   businessId: string;
-  stationId: string;
   session: CyberSession;
-  sale: Omit<Sale, 'createdAt' | 'updatedAt'>;
 }): Promise<void> {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const pausedAtMs = params.session.pausedAt ? new Date(params.session.pausedAt).getTime() : nowMs;
+  const addedPause = Number.isFinite(pausedAtMs) ? Math.max(0, nowMs - pausedAtMs) : 0;
+  const nextTotalPausedMs = Math.max(0, Number(params.session.totalPausedMs || 0) + addedPause);
+
   const batch = writeBatch(db);
   batch.update(doc(db, 'businesses', params.businessId, 'cyberSessions', params.session.id), {
-    endedAt: params.session.endedAt,
-    durationMinutes: params.session.durationMinutes,
-    timeCost: params.session.timeCost,
-    services: params.session.services,
-    servicesTotal: params.session.servicesTotal,
-    totalCost: params.session.totalCost,
-    status: 'paid',
-    saleId: params.sale.id,
+    status: 'active',
+    pausedAt: '',
+    totalPausedMs: nextTotalPausedMs,
+    lastResumedAt: nowIso,
     updatedAt: serverTimestamp(),
   });
+  batch.update(doc(db, 'businesses', params.businessId, 'cyberStations', params.session.stationId), {
+    status: 'in_use',
+    updatedAt: serverTimestamp(),
+  });
+  try {
+    notifyPendingWrite(1);
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `businesses/${params.businessId}/cyberSessions/${params.session.id}`);
+  }
+}
 
-  batch.update(doc(db, 'businesses', params.businessId, 'cyberStations', params.stationId), {
+export async function transferCyberSession(params: {
+  businessId: string;
+  session: CyberSession;
+  fromStationId: string;
+  toStation: CyberStation;
+}): Promise<void> {
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'businesses', params.businessId, 'cyberStations', params.fromStationId), {
     status: 'free',
     currentSessionId: '',
     updatedAt: serverTimestamp(),
   });
+  batch.update(doc(db, 'businesses', params.businessId, 'cyberStations', params.toStation.id), {
+    status: params.session.status === 'paused' ? 'paused' : 'in_use',
+    currentSessionId: params.session.id,
+    offlineSince: '',
+    updatedAt: serverTimestamp(),
+  });
+  batch.update(doc(db, 'businesses', params.businessId, 'cyberSessions', params.session.id), {
+    stationId: params.toStation.id,
+    stationName: params.toStation.name.slice(0, 60),
+    updatedAt: serverTimestamp(),
+  });
+  try {
+    notifyPendingWrite(1);
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `businesses/${params.businessId}/cyberSessions/${params.session.id}`);
+  }
+}
 
-  batch.set(doc(db, 'businesses', params.businessId, 'sales', params.sale.id), {
-    ...params.sale,
+export async function updateCyberSessionExtras(params: {
+  businessId: string;
+  session: CyberSession;
+  services: CyberSession['services'];
+  servicesTotal: number;
+  items: SaleLineItem[];
+  itemsTotal: number;
+  timeCost: number;
+}): Promise<void> {
+  const discount = Number(params.session.discount || 0);
+  const totalCost = Math.max(0, Math.round(params.timeCost + params.servicesTotal + params.itemsTotal - discount));
+  try {
+    notifyPendingWrite(1);
+    await updateDoc(doc(db, 'businesses', params.businessId, 'cyberSessions', params.session.id), {
+      services: params.services,
+      servicesTotal: params.servicesTotal,
+      items: params.items,
+      itemsTotal: params.itemsTotal,
+      totalCost,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `businesses/${params.businessId}/cyberSessions/${params.session.id}`);
+  }
+}
+
+export async function adjustCyberSession(params: {
+  businessId: string;
+  session: CyberSession;
+  startedAt?: string;
+  timeCost?: number;
+  discount?: number;
+  waiveReason?: string;
+  adjustedReason: string;
+  actorUid: string;
+  actorName: string;
+}): Promise<void> {
+  const nextTimeCost = params.timeCost !== undefined ? Math.max(0, params.timeCost) : params.session.timeCost;
+  const nextDiscount = params.discount !== undefined ? Math.max(0, params.discount) : Number(params.session.discount || 0);
+  const nextTotal = Math.max(
+    0,
+    Math.round(
+      nextTimeCost +
+        Number(params.session.servicesTotal || 0) +
+        Number(params.session.itemsTotal || 0) -
+        nextDiscount
+    )
+  );
+  const updates: Record<string, unknown> = {
+    timeCost: nextTimeCost,
+    discount: nextDiscount,
+    totalCost: nextTotal,
+    adjustedBy: params.actorUid,
+    adjustedReason: params.adjustedReason.slice(0, 240),
+    updatedAt: serverTimestamp(),
+  };
+  if (params.startedAt) updates.startedAt = params.startedAt;
+  if (params.waiveReason !== undefined) updates.waiveReason = params.waiveReason.slice(0, 240);
+
+  try {
+    notifyPendingWrite(1);
+    await updateDoc(doc(db, 'businesses', params.businessId, 'cyberSessions', params.session.id), updates);
+    await logAudit(
+      params.businessId,
+      params.actorUid,
+      params.actorName,
+      'CYBER_SESSION_ADJUSTED',
+      'cyberSession',
+      params.session.id,
+      `Adjusted ${params.session.stationName} (${params.session.customerName}): ${params.adjustedReason}`
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `businesses/${params.businessId}/cyberSessions/${params.session.id}`);
+  }
+}
+
+export async function completeCyberSession(params: {
+  businessId: string;
+  session: CyberSession;
+  stationId: string;
+  endedAt: string;
+  durationMinutes: number;
+  timeCost: number;
+  servicesTotal: number;
+  itemsTotal: number;
+  discount: number;
+  totalCost: number;
+  mode: 'paid' | 'pending_payment';
+  paymentMethod?: Sale['paymentMethod'];
+  paymentSplit?: Sale['paymentSplit'];
+  mpesaRef?: string;
+  amountPaid?: number;
+  changeGiven?: number;
+  walletPaid?: number;
+  waiveReason?: string;
+  adjustedReason?: string;
+  customer?: Customer | null;
+  productsMap?: Map<string, Product>;
+  branch?: Branch;
+  branchIndex?: number;
+  allowNegativeStock?: boolean;
+  creditDueDays?: number;
+  creditOverrideReason?: string;
+  actorUid: string;
+  actorName: string;
+}): Promise<{ sale: Sale | null; receiptNumber: string }> {
+  const finalStatus = params.mode === 'pending_payment' ? 'pending_payment' : 'paid';
+  let createdSale: Sale | null = null;
+  let receiptNumber = '';
+
+  const buildSaleLineItems = (): SaleLineItem[] => {
+    const lines: SaleLineItem[] = [];
+    if (params.timeCost > 0 || (params.session.services.length === 0 && (!params.session.items || params.session.items.length === 0))) {
+      lines.push({
+        productId: `cyber_time_${params.stationId}`,
+        name: `${params.session.stationName} (${params.durationMinutes} min${params.session.billingMode === 'daily_pass' ? ' Daily Pass' : params.session.packageName ? ` · ${params.session.packageName}` : ''})`.slice(0, 150),
+        qty: 1,
+        unitPrice: params.timeCost,
+        buyingPrice: 0,
+        discount: 0,
+        total: params.timeCost,
+        unit: 'session',
+        isCyber: true,
+      });
+    }
+    for (const s of params.session.services || []) {
+      lines.push({
+        productId: s.serviceId,
+        name: s.name.slice(0, 150),
+        qty: Number(s.qty || 1),
+        unitPrice: Number(s.unitPrice || 0),
+        buyingPrice: 0,
+        discount: 0,
+        total: Number(s.total || 0),
+        unit: 'service',
+        isCyber: true,
+      });
+    }
+    for (const it of params.session.items || []) {
+      lines.push({
+        ...it,
+        isCyber: Boolean(it.isCyber),
+      });
+    }
+    return lines;
+  };
+
+  if (params.mode === 'paid' && (params.totalCost > 0 || (params.session.items && params.session.items.length > 0))) {
+    const saleId = generateId('sale');
+    const lines = buildSaleLineItems();
+    const subtotal = lines.reduce((sum, l) => sum + Number(l.unitPrice) * Number(l.qty), 0);
+    const totalProfit = lines.reduce(
+      (sum, l) => sum + (Number(l.total) - Number(l.buyingPrice || 0) * Number(l.qty)),
+      0
+    ) - Number(params.discount || 0);
+
+    const salePayload: Omit<Sale, 'createdAt' | 'updatedAt'> = {
+      id: saleId,
+      businessId: params.businessId,
+      branchId: params.session.branchId,
+      receiptNumber: 'PENDING',
+      items: lines,
+      subtotal,
+      discountTotal: Number(params.discount || 0),
+      vatAmount: 0,
+      totalAmount: params.totalCost,
+      profitTotal: Number(totalProfit.toFixed(2)),
+      paymentMethod: params.paymentMethod || 'cash',
+      paymentSplit: params.paymentSplit || {
+        cash: params.paymentMethod === 'cash' ? params.totalCost : 0,
+        mpesa: params.paymentMethod === 'mpesa' ? params.totalCost : 0,
+        card: params.paymentMethod === 'card' ? params.totalCost : 0,
+        credit: params.paymentMethod === 'credit' ? params.totalCost : 0,
+      },
+      mpesaRef: (params.mpesaRef || '').slice(0, 40),
+      amountPaid: Number(params.amountPaid ?? params.totalCost),
+      changeGiven: Number(params.changeGiven ?? 0),
+      customerId: params.customer?.id || params.session.customerId || '',
+      customerName: params.customer?.name || params.session.customerName || 'Walk-in Customer',
+      cashierUid: params.actorUid,
+      cashierName: params.actorName.slice(0, 120),
+      status: 'completed',
+      voidReason: '',
+      voidedBy: '',
+      clientTimestamp: params.endedAt,
+      walletPaid: Number(params.walletPaid || 0),
+      creditOverrideReason: params.creditOverrideReason || '',
+    };
+
+    const res = await createSaleTransaction({
+      businessId: params.businessId,
+      sale: salePayload,
+      productsMap: params.productsMap || new Map(),
+      branch: params.branch,
+      branchIndex: params.branchIndex,
+      allowNegativeStock: params.allowNegativeStock,
+      customer: params.customer,
+      creditDueDays: params.creditDueDays,
+      cyberSessionId: params.session.id,
+    });
+    receiptNumber = res.receiptNumber;
+    createdSale = {
+      ...salePayload,
+      receiptNumber,
+      createdAt: null,
+      updatedAt: null,
+    };
+  }
+
+  const batch = writeBatch(db);
+  const sessUpdate: Record<string, unknown> = {
+    endedAt: params.endedAt,
+    pausedAt: '',
+    durationMinutes: params.durationMinutes,
+    timeCost: params.timeCost,
+    services: params.session.services || [],
+    servicesTotal: params.servicesTotal,
+    items: params.session.items || [],
+    itemsTotal: params.itemsTotal,
+    discount: params.discount,
+    totalCost: params.totalCost,
+    walletPaid: Number(params.walletPaid || 0),
+    paymentMethod: params.mode === 'pending_payment' ? 'pending' : params.paymentMethod || 'cash',
+    status: finalStatus,
+    saleId: createdSale?.id || '',
+    updatedAt: serverTimestamp(),
+  };
+  if (params.waiveReason) sessUpdate.waiveReason = params.waiveReason.slice(0, 240);
+  if (params.adjustedReason) {
+    sessUpdate.adjustedReason = params.adjustedReason.slice(0, 240);
+    sessUpdate.adjustedBy = params.actorUid;
+  }
+
+  batch.update(doc(db, 'businesses', params.businessId, 'cyberSessions', params.session.id), sessUpdate);
+  if (params.stationId) {
+    batch.update(doc(db, 'businesses', params.businessId, 'cyberStations', params.stationId), {
+      status: 'free',
+      currentSessionId: '',
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  try {
+    notifyPendingWrite(1);
+    await batch.commit();
+    if (params.adjustedReason || params.waiveReason) {
+      await logAudit(
+        params.businessId,
+        params.actorUid,
+        params.actorName,
+        'CYBER_DISCOUNT_WAIVE',
+        'cyberSession',
+        params.session.id,
+        `${params.session.stationName} (${formatKES(params.discount)} off): ${params.adjustedReason || params.waiveReason}`
+      );
+    }
+    return { sale: createdSale, receiptNumber };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `businesses/${params.businessId}/cyberSessions/${params.session.id}`);
+  }
+}
+
+export async function settlePendingCyberSession(params: {
+  businessId: string;
+  session: CyberSession;
+  paymentMethod: Sale['paymentMethod'];
+  paymentSplit: Sale['paymentSplit'];
+  mpesaRef?: string;
+  amountPaid: number;
+  changeGiven: number;
+  walletPaid?: number;
+  customer?: Customer | null;
+  productsMap?: Map<string, Product>;
+  branch?: Branch;
+  branchIndex?: number;
+  allowNegativeStock?: boolean;
+  creditDueDays?: number;
+  creditOverrideReason?: string;
+  actorUid: string;
+  actorName: string;
+}): Promise<{ sale: Sale | null; receiptNumber: string }> {
+  return completeCyberSession({
+    businessId: params.businessId,
+    session: params.session,
+    stationId: '',
+    endedAt: params.session.endedAt || new Date().toISOString(),
+    durationMinutes: params.session.durationMinutes,
+    timeCost: params.session.timeCost,
+    servicesTotal: params.session.servicesTotal,
+    itemsTotal: Number(params.session.itemsTotal || 0),
+    discount: Number(params.session.discount || 0),
+    totalCost: params.session.totalCost,
+    mode: 'paid',
+    paymentMethod: params.paymentMethod,
+    paymentSplit: params.paymentSplit,
+    mpesaRef: params.mpesaRef,
+    amountPaid: params.amountPaid,
+    changeGiven: params.changeGiven,
+    walletPaid: params.walletPaid,
+    customer: params.customer,
+    productsMap: params.productsMap,
+    branch: params.branch,
+    branchIndex: params.branchIndex,
+    allowNegativeStock: params.allowNegativeStock,
+    creditDueDays: params.creditDueDays,
+    creditOverrideReason: params.creditOverrideReason,
+    actorUid: params.actorUid,
+    actorName: params.actorName,
+  });
+}
+
+export async function voidCyberSession(params: {
+  businessId: string;
+  session: CyberSession;
+  station?: CyberStation | null;
+  reason: string;
+  actorUid: string;
+  actorName: string;
+}): Promise<void> {
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'businesses', params.businessId, 'cyberSessions', params.session.id), {
+    status: 'voided',
+    voidReason: params.reason.slice(0, 240),
+    voidedBy: params.actorUid,
+    updatedAt: serverTimestamp(),
+  });
+  if (params.station && params.station.currentSessionId === params.session.id) {
+    batch.update(doc(db, 'businesses', params.businessId, 'cyberStations', params.station.id), {
+      status: 'free',
+      currentSessionId: '',
+      updatedAt: serverTimestamp(),
+    });
+  }
+  try {
+    notifyPendingWrite(1);
+    await batch.commit();
+    await logAudit(
+      params.businessId,
+      params.actorUid,
+      params.actorName,
+      'CYBER_SESSION_VOIDED',
+      'cyberSession',
+      params.session.id,
+      `Voided ${params.session.stationName} (${params.session.customerName}): ${params.reason}`
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `businesses/${params.businessId}/cyberSessions/${params.session.id}`);
+  }
+}
+
+export async function saveCyberPackage(
+  businessId: string,
+  pkg: Omit<CyberPackage, 'id' | 'businessId' | 'createdAt' | 'updatedAt'> & { id?: string }
+): Promise<string> {
+  const id = pkg.id || generateId('pkg');
+  try {
+    notifyPendingWrite(1);
+    if (pkg.id) {
+      await updateDoc(doc(db, 'businesses', businessId, 'cyberPackages', id), {
+        name: pkg.name.slice(0, 80),
+        minutes: Number(pkg.minutes),
+        price: Number(pkg.price),
+        validityDays: Number(pkg.validityDays),
+        stationTypesAllowed: pkg.stationTypesAllowed || [],
+        isDailyPass: Boolean(pkg.isDailyPass),
+        active: pkg.active,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(doc(db, 'businesses', businessId, 'cyberPackages', id), {
+        ...pkg,
+        id,
+        businessId,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `businesses/${businessId}/cyberPackages/${id}`);
+  }
+}
+
+export async function generateCyberVouchersBatch(params: {
+  businessId: string;
+  branchId: string;
+  pkg: CyberPackage;
+  quantity: number;
+  prefix: string;
+  actorUid: string;
+}): Promise<CyberVoucher[]> {
+  const qty = Math.max(1, Math.min(100, params.quantity));
+  const cleanPrefix = params.prefix.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10) || 'CYB';
+  const batch = writeBatch(db);
+  const created: CyberVoucher[] = [];
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const expIso = new Date(Date.now() + params.pkg.validityDays * 86400000).toISOString();
+
+  for (let i = 0; i < qty; i++) {
+    let rand = '';
+    for (let c = 0; c < 6; c++) {
+      rand += chars[Math.floor(Math.random() * chars.length)];
+    }
+    const code = `${cleanPrefix}-${rand}`;
+    const id = generateId('vch');
+    const voucherDoc: CyberVoucher = {
+      id,
+      businessId: params.businessId,
+      branchId: params.branchId,
+      code,
+      packageId: params.pkg.id,
+      packageName: params.pkg.name,
+      minutes: params.pkg.minutes,
+      price: params.pkg.price,
+      validityDays: params.pkg.validityDays,
+      stationTypesAllowed: params.pkg.stationTypesAllowed || [],
+      status: 'available',
+      customerId: '',
+      customerName: '',
+      sessionId: '',
+      saleId: '',
+      soldAt: '',
+      usedAt: '',
+      expiresAt: expIso,
+      createdBy: params.actorUid,
+      createdAt: null,
+      updatedAt: null,
+    };
+    batch.set(doc(db, 'businesses', params.businessId, 'cyberVouchers', id), {
+      ...voucherDoc,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    created.push(voucherDoc);
+  }
+
+  try {
+    notifyPendingWrite(1);
+    await batch.commit();
+    return created;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `businesses/${params.businessId}/cyberVouchers`);
+  }
+}
+
+export async function sellCyberPackageVoucher(params: {
+  businessId: string;
+  branchId: string;
+  pkg: CyberPackage;
+  voucher?: CyberVoucher | null;
+  prefix: string;
+  paymentMethod: Sale['paymentMethod'];
+  mpesaRef?: string;
+  customer?: Customer | null;
+  branch?: Branch;
+  branchIndex?: number;
+  actorUid: string;
+  actorName: string;
+}): Promise<{ sale: Sale; voucher: CyberVoucher }> {
+  const saleId = generateId('sale');
+  const nowIso = new Date().toISOString();
+  const expIso = new Date(Date.now() + params.pkg.validityDays * 86400000).toISOString();
+
+  let targetVoucher = params.voucher || null;
+  const isNewVoucher = !targetVoucher;
+  if (!targetVoucher) {
+    const cleanPrefix = params.prefix.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10) || 'CYB';
+    const rand = Math.random().toString(36).toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6).padEnd(6, 'X');
+    targetVoucher = {
+      id: generateId('vch'),
+      businessId: params.businessId,
+      branchId: params.branchId,
+      code: `${cleanPrefix}-${rand}`,
+      packageId: params.pkg.id,
+      packageName: params.pkg.name,
+      minutes: params.pkg.minutes,
+      price: params.pkg.price,
+      validityDays: params.pkg.validityDays,
+      stationTypesAllowed: params.pkg.stationTypesAllowed || [],
+      status: 'sold',
+      customerId: params.customer?.id || '',
+      customerName: params.customer?.name || 'Walk-in Customer',
+      sessionId: '',
+      saleId,
+      soldAt: nowIso,
+      usedAt: '',
+      expiresAt: expIso,
+      createdBy: params.actorUid,
+      createdAt: null,
+      updatedAt: null,
+    };
+  }
+
+  const salePayload: Omit<Sale, 'createdAt' | 'updatedAt'> = {
+    id: saleId,
+    businessId: params.businessId,
+    branchId: params.branchId,
+    receiptNumber: 'PENDING',
+    items: [
+      {
+        productId: params.pkg.id,
+        name: `Prepaid Package: ${params.pkg.name} [${targetVoucher.code}]`.slice(0, 150),
+        qty: 1,
+        unitPrice: params.pkg.price,
+        buyingPrice: 0,
+        discount: 0,
+        total: params.pkg.price,
+        unit: 'pkg',
+        isCyber: true,
+      },
+    ],
+    subtotal: params.pkg.price,
+    discountTotal: 0,
+    vatAmount: 0,
+    totalAmount: params.pkg.price,
+    profitTotal: params.pkg.price,
+    paymentMethod: params.paymentMethod,
+    paymentSplit: {
+      cash: params.paymentMethod === 'cash' ? params.pkg.price : 0,
+      mpesa: params.paymentMethod === 'mpesa' ? params.pkg.price : 0,
+      card: params.paymentMethod === 'card' ? params.pkg.price : 0,
+      credit: params.paymentMethod === 'credit' ? params.pkg.price : 0,
+    },
+    mpesaRef: (params.mpesaRef || '').slice(0, 40),
+    amountPaid: params.pkg.price,
+    changeGiven: 0,
+    customerId: params.customer?.id || '',
+    customerName: params.customer?.name || 'Walk-in Customer',
+    cashierUid: params.actorUid,
+    cashierName: params.actorName.slice(0, 120),
+    status: 'completed',
+    voidReason: '',
+    voidedBy: '',
+    clientTimestamp: nowIso,
+    walletPaid: params.paymentMethod === 'wallet' ? params.pkg.price : 0,
+  };
+
+  const { receiptNumber } = await createSaleTransaction({
+    businessId: params.businessId,
+    sale: salePayload,
+    productsMap: new Map(),
+    branch: params.branch,
+    branchIndex: params.branchIndex,
+    customer: params.customer,
+  });
+
+  try {
+    notifyPendingWrite(1);
+    if (isNewVoucher) {
+      await setDoc(doc(db, 'businesses', params.businessId, 'cyberVouchers', targetVoucher.id), {
+        ...targetVoucher,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(doc(db, 'businesses', params.businessId, 'cyberVouchers', targetVoucher.id), {
+        status: 'sold',
+        customerId: params.customer?.id || '',
+        customerName: params.customer?.name || 'Walk-in Customer',
+        saleId,
+        soldAt: nowIso,
+        expiresAt: expIso,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `businesses/${params.businessId}/cyberVouchers/${targetVoucher.id}`);
+  }
+
+  return {
+    sale: { ...salePayload, receiptNumber, createdAt: null, updatedAt: null },
+    voucher: { ...targetVoucher, status: 'sold', saleId, soldAt: nowIso, expiresAt: expIso },
+  };
+}
+
+export async function recordWalletTopUp(params: {
+  businessId: string;
+  branchId: string;
+  customer: Customer;
+  amount: number;
+  method: 'cash' | 'mpesa' | 'card';
+  reference: string;
+  notes: string;
+  actorUid: string;
+  actorName: string;
+}): Promise<number> {
+  const id = generateId('wtx');
+  const amt = Math.max(1, Number(params.amount));
+  const curWallet = Number(params.customer.prepaidWalletBalance || 0);
+  const nextWallet = Number((curWallet + amt).toFixed(2));
+
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'businesses', params.businessId, 'walletTransactions', id), {
+    id,
+    businessId: params.businessId,
+    branchId: params.branchId,
+    customerId: params.customer.id,
+    customerName: params.customer.name.slice(0, 120),
+    type: 'topup',
+    amount: amt,
+    balanceAfter: nextWallet,
+    method: params.method,
+    reference: params.reference.slice(0, 60),
+    sessionId: '',
+    saleId: '',
+    notes: params.notes.slice(0, 240),
+    recordedBy: params.actorUid,
+    recordedByName: params.actorName.slice(0, 120),
     createdAt: serverTimestamp(),
+  });
+  batch.update(doc(db, 'businesses', params.businessId, 'customers', params.customer.id), {
+    prepaidWalletBalance: increment(amt),
     updatedAt: serverTimestamp(),
   });
 
   try {
     notifyPendingWrite(1);
     await batch.commit();
+    await logAudit(
+      params.businessId,
+      params.actorUid,
+      params.actorName,
+      'WALLET_TOPUP',
+      'customer',
+      params.customer.id,
+      `Topped up ${params.customer.name} prepaid wallet +${formatKES(amt)} via ${params.method.toUpperCase()}`
+    );
+    return nextWallet;
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, `businesses/${params.businessId}/cyberSessions/${params.session.id}`);
+    handleFirestoreError(err, OperationType.WRITE, `businesses/${params.businessId}/walletTransactions/${id}`);
+  }
+}
+
+export async function savePrintJob(params: {
+  businessId: string;
+  branchId: string;
+  station?: CyberStation | null;
+  session?: CyberSession | null;
+  customer?: Customer | null;
+  serviceId: string;
+  jobType: string;
+  pages: number;
+  ratePerPage: number;
+  paymentMethod: PrintJob['paymentMethod'];
+  mpesaRef: string;
+  notes: string;
+  branch?: Branch;
+  branchIndex?: number;
+  actorUid: string;
+  actorName: string;
+}): Promise<{ jobId: string; sale: Sale | null }> {
+  const jobId = generateId('pj');
+  const totalAmount = Math.max(0, Math.round(Number(params.pages) * Number(params.ratePerPage)));
+  const today = new Date().toISOString().slice(0, 10);
+  const nowIso = new Date().toISOString();
+  let createdSale: Sale | null = null;
+
+  if (
+    (params.paymentMethod === 'cash' || params.paymentMethod === 'mpesa' || params.paymentMethod === 'card') &&
+    totalAmount > 0
+  ) {
+    const saleId = generateId('sale');
+    const salePayload: Omit<Sale, 'createdAt' | 'updatedAt'> = {
+      id: saleId,
+      businessId: params.businessId,
+      branchId: params.branchId,
+      receiptNumber: 'PENDING',
+      items: [
+        {
+          productId: params.serviceId || jobId,
+          name: `${params.jobType} (${params.pages} pg)`.slice(0, 150),
+          qty: Number(params.pages),
+          unitPrice: Number(params.ratePerPage),
+          buyingPrice: 0,
+          discount: 0,
+          total: totalAmount,
+          unit: 'page',
+          isCyber: true,
+        },
+      ],
+      subtotal: totalAmount,
+      discountTotal: 0,
+      vatAmount: 0,
+      totalAmount,
+      profitTotal: totalAmount,
+      paymentMethod: params.paymentMethod,
+      paymentSplit: {
+        cash: params.paymentMethod === 'cash' ? totalAmount : 0,
+        mpesa: params.paymentMethod === 'mpesa' ? totalAmount : 0,
+        card: params.paymentMethod === 'card' ? totalAmount : 0,
+        credit: 0,
+      },
+      mpesaRef: params.mpesaRef.slice(0, 40),
+      amountPaid: totalAmount,
+      changeGiven: 0,
+      customerId: params.customer?.id || '',
+      customerName: params.customer?.name || 'Walk-in Customer',
+      cashierUid: params.actorUid,
+      cashierName: params.actorName.slice(0, 120),
+      status: 'completed',
+      voidReason: '',
+      voidedBy: '',
+      clientTimestamp: nowIso,
+    };
+    const { receiptNumber } = await createSaleTransaction({
+      businessId: params.businessId,
+      sale: salePayload,
+      productsMap: new Map(),
+      branch: params.branch,
+      branchIndex: params.branchIndex,
+      customer: params.customer,
+    });
+    createdSale = { ...salePayload, receiptNumber, createdAt: null, updatedAt: null };
+  } else if (params.paymentMethod === 'session' && params.session) {
+    const nextServices = [
+      ...(params.session.services || []),
+      {
+        serviceId: params.serviceId || jobId,
+        name: `${params.jobType} (${params.pages} pg)`.slice(0, 120),
+        qty: Number(params.pages),
+        unitPrice: Number(params.ratePerPage),
+        total: totalAmount,
+      },
+    ];
+    const nextServicesTotal = nextServices.reduce((s, it) => s + Number(it.total || 0), 0);
+    await updateCyberSessionExtras({
+      businessId: params.businessId,
+      session: params.session,
+      services: nextServices,
+      servicesTotal: nextServicesTotal,
+      items: params.session.items || [],
+      itemsTotal: Number(params.session.itemsTotal || 0),
+      timeCost: params.session.timeCost,
+    });
+  }
+
+  try {
+    notifyPendingWrite(1);
+    await setDoc(doc(db, 'businesses', params.businessId, 'printJobs', jobId), {
+      id: jobId,
+      businessId: params.businessId,
+      branchId: params.branchId,
+      date: today,
+      stationId: params.station?.id || params.session?.stationId || '',
+      stationName: params.station?.name || params.session?.stationName || '',
+      customerId: params.customer?.id || params.session?.customerId || '',
+      customerName: params.customer?.name || params.session?.customerName || 'Walk-in Customer',
+      serviceId: params.serviceId || '',
+      jobType: params.jobType.slice(0, 80),
+      pages: Number(params.pages),
+      ratePerPage: Number(params.ratePerPage),
+      totalAmount,
+      paymentMethod: params.paymentMethod,
+      mpesaRef: params.mpesaRef.slice(0, 40),
+      sessionId: params.session?.id || '',
+      saleId: createdSale?.id || '',
+      notes: params.notes.slice(0, 240),
+      attendantUid: params.actorUid,
+      attendantName: params.actorName.slice(0, 120),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return { jobId, sale: createdSale };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `businesses/${params.businessId}/printJobs/${jobId}`);
+  }
+}
+
+export async function editPrintJob(params: {
+  businessId: string;
+  job: PrintJob;
+  jobType: string;
+  pages: number;
+  ratePerPage: number;
+  paymentMethod: PrintJob['paymentMethod'];
+  notes: string;
+  editReason: string;
+  actorUid: string;
+  actorName: string;
+}): Promise<void> {
+  const totalAmount = Math.max(0, Math.round(Number(params.pages) * Number(params.ratePerPage)));
+  try {
+    notifyPendingWrite(1);
+    await updateDoc(doc(db, 'businesses', params.businessId, 'printJobs', params.job.id), {
+      jobType: params.jobType.slice(0, 80),
+      pages: Number(params.pages),
+      ratePerPage: Number(params.ratePerPage),
+      totalAmount,
+      paymentMethod: params.paymentMethod,
+      notes: params.notes.slice(0, 240),
+      editedBy: params.actorUid,
+      editedByName: params.actorName.slice(0, 120),
+      editReason: params.editReason.slice(0, 240),
+      updatedAt: serverTimestamp(),
+    });
+    await logAudit(
+      params.businessId,
+      params.actorUid,
+      params.actorName,
+      'PRINT_JOB_EDITED',
+      'printJob',
+      params.job.id,
+      `Edited print job (${params.job.pages} -> ${params.pages} pages, ${params.editReason})`
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `businesses/${params.businessId}/printJobs/${params.job.id}`);
   }
 }
 
@@ -2658,6 +3707,8 @@ export async function closeCashierShift(params: {
   cardSalesTotal: number;
   salesCount: number;
   notes?: string;
+  actorUid?: string;
+  actorName?: string;
 }): Promise<void> {
   const expectedCash = Number(params.shift.openingFloat) + Number(params.cashSalesTotal);
   const variance = Number(params.closingCashCount) - expectedCash;
@@ -2676,6 +3727,15 @@ export async function closeCashierShift(params: {
       closedAt: new Date().toISOString(),
       updatedAt: serverTimestamp(),
     });
+    await logAudit(
+      params.businessId,
+      params.actorUid || params.shift.cashierUid,
+      params.actorName || params.shift.cashierName,
+      'END_OF_DAY_CLOSE',
+      'cashierShift',
+      params.shift.id,
+      `Closed shift for ${params.shift.cashierName}: Expected ${formatKES(expectedCash)}, Counted ${formatKES(params.closingCashCount)}, Variance ${variance >= 0 ? '+' : ''}${formatKES(variance)}`
+    );
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `businesses/${params.businessId}/cashierShifts/${params.shift.id}`);
   }
@@ -2788,6 +3848,55 @@ export async function seedSampleBusinessData(params: {
         updatedAt: serverTimestamp(),
       });
     }
+
+    const demoStations: Array<{
+      id: string;
+      name: string;
+      type: CyberStationType;
+      ratePerHour: number;
+      minCharge: number;
+      sortOrder: number;
+    }> = [
+      { id: 'demo_st_1', name: 'PC 1', type: 'PC', ratePerHour: 60, minCharge: 20, sortOrder: 1 },
+      { id: 'demo_st_2', name: 'PC 2', type: 'PC', ratePerHour: 60, minCharge: 20, sortOrder: 2 },
+      { id: 'demo_st_3', name: 'PC 3', type: 'PC', ratePerHour: 60, minCharge: 20, sortOrder: 3 },
+      { id: 'demo_st_4', name: 'PC 4', type: 'PC', ratePerHour: 60, minCharge: 20, sortOrder: 4 },
+      { id: 'demo_st_5', name: 'PC 5', type: 'PC', ratePerHour: 60, minCharge: 20, sortOrder: 5 },
+      { id: 'demo_st_6', name: 'PC 6', type: 'PC', ratePerHour: 60, minCharge: 20, sortOrder: 6 },
+      { id: 'demo_st_7', name: 'Gaming PC 1', type: 'Gaming PC', ratePerHour: 120, minCharge: 50, sortOrder: 7 },
+      { id: 'demo_st_8', name: 'Wi-Fi Desk', type: 'Wi-Fi voucher point', ratePerHour: 50, minCharge: 20, sortOrder: 8 },
+    ];
+    for (const st of demoStations) {
+      batch.set(doc(db, 'businesses', params.businessId, 'cyberStations', st.id), {
+        ...st,
+        businessId: params.businessId,
+        branchId: params.branchId,
+        status: 'free',
+        notes: '',
+        offlineSince: '',
+        active: true,
+        currentSessionId: '',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const demoPackages = [
+      { id: 'demo_pkg_1', name: '30 Mins Quick Browse', minutes: 30, price: 30, validityDays: 1, stationTypesAllowed: ['PC'], isDailyPass: false },
+      { id: 'demo_pkg_2', name: '1 Hour Standard', minutes: 60, price: 50, validityDays: 1, stationTypesAllowed: ['PC', 'Wi-Fi voucher point'], isDailyPass: false },
+      { id: 'demo_pkg_3', name: '3 Hours Study Bundle', minutes: 180, price: 140, validityDays: 3, stationTypesAllowed: ['PC'], isDailyPass: false },
+      { id: 'demo_pkg_4', name: 'Gaming 1 Hour', minutes: 60, price: 100, validityDays: 1, stationTypesAllowed: ['Gaming PC'], isDailyPass: false },
+      { id: 'demo_pkg_5', name: 'Full-Day Pass (10 Hrs)', minutes: 600, price: 250, validityDays: 1, stationTypesAllowed: ['PC', 'Wi-Fi voucher point'], isDailyPass: true },
+    ];
+    for (const pkg of demoPackages) {
+      batch.set(doc(db, 'businesses', params.businessId, 'cyberPackages', pkg.id), {
+        ...pkg,
+        businessId: params.businessId,
+        active: true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
   }
 
   // Stage 2 demo Customers, Suppliers & Expenses
@@ -2805,6 +3914,7 @@ export async function seedSampleBusinessData(params: {
       notes: 'Regular household shopper',
       creditLimit: 5000,
       loyaltyPoints: 45,
+      prepaidWalletBalance: 200,
       totalSpent: 14500,
       creditBalance: 1200,
       creditDueDate: pastDue,
@@ -2819,6 +3929,7 @@ export async function seedSampleBusinessData(params: {
       notes: 'Wholesale buyer',
       creditLimit: 10000,
       loyaltyPoints: 120,
+      prepaidWalletBalance: 500,
       totalSpent: 32000,
       creditBalance: 2500,
       creditDueDate: nextDue,
@@ -2833,6 +3944,7 @@ export async function seedSampleBusinessData(params: {
       notes: 'Cash / M-Pesa customer',
       creditLimit: 2000,
       loyaltyPoints: 18,
+      prepaidWalletBalance: 0,
       totalSpent: 4800,
       creditBalance: 0,
       creditDueDate: '',
@@ -2955,6 +4067,8 @@ export async function clearSampleBusinessData(businessId: string): Promise<void>
     batch.delete(doc(db, 'businesses', businessId, 'customers', `demo_cust_${i}`));
     batch.delete(doc(db, 'businesses', businessId, 'suppliers', `demo_sup_${i}`));
     batch.delete(doc(db, 'businesses', businessId, 'expenses', `demo_exp_${i}`));
+    batch.delete(doc(db, 'businesses', businessId, 'cyberStations', `demo_st_${i}`));
+    batch.delete(doc(db, 'businesses', businessId, 'cyberPackages', `demo_pkg_${i}`));
   }
   for (const s of KENYAN_CYBER_DEFAULT_SERVICES) {
     batch.delete(doc(db, 'businesses', businessId, 'services', s.id));
@@ -2976,6 +4090,12 @@ export async function exportBusinessSnapshot(businessId: string): Promise<Record
     'stockMovements',
     'cashierShifts',
     'services',
+    'cyberStations',
+    'cyberSessions',
+    'cyberPackages',
+    'cyberVouchers',
+    'walletTransactions',
+    'printJobs',
     'customers',
     'debtPayments',
     'suppliers',

@@ -184,7 +184,9 @@ export const CashierShiftsPage: React.FC<{
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-base font-bold text-slate-900 dark:text-white">
-            Cashier Shifts & Cash Drawer Reconciliation
+            {business?.type === 'cyber' || business?.settings.cyberEnabled
+              ? 'End-of-Day Close & Cash Drawer Reconciliation'
+              : 'Cashier Shifts & Cash Drawer Reconciliation'}
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
             Track opening float, expected cash from sales, closing drawer count, and variance per shift.

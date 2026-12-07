@@ -63,6 +63,8 @@ const PERMISSION_LABELS: Array<{ key: keyof StaffPermissions; label: string }> =
   { key: 'viewReports', label: 'View Financial Reports' },
   { key: 'manageExpenses', label: 'Manage Expenses' },
   { key: 'manageCustomersSuppliers', label: 'Manage Customers & Suppliers' },
+  { key: 'manageCyber', label: 'Manage Cyber Stations & Packages' },
+  { key: 'runSessions', label: 'Run Cyber Sessions & Print Jobs' },
 ];
 
 type StaffTab = 'staff' | 'invites' | 'attendance' | 'schedule' | 'payroll' | 'performance';
@@ -1318,7 +1320,7 @@ export const StaffPage: React.FC<{
                     >
                       <input
                         type="checkbox"
-                        checked={perms[item.key]}
+                        checked={Boolean(perms[item.key])}
                         onChange={(e) => setPerms((prev) => ({ ...prev, [item.key]: e.target.checked }))}
                       />
                       <span>{item.label}</span>

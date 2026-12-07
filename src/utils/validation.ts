@@ -223,8 +223,52 @@ export const staffSchema = z.object({
 
 export const cyberStationSchema = z.object({
   name: z.string().trim().min(1, 'Station name is required').max(60),
+  type: z.enum(['PC', 'Gaming PC', 'Printer', 'Wi-Fi voucher point', 'Other']).default('PC'),
+  ratePerHour: z.coerce.number().min(0, 'Hourly rate cannot be negative'),
+  minCharge: z.coerce.number().min(0, 'Minimum charge cannot be negative'),
+  notes: z.string().trim().max(240).optional().default(''),
+});
+
+export const bulkCyberStationsSchema = z.object({
+  prefix: z.string().trim().min(1, 'Prefix is required (e.g. PC)').max(24),
+  startNum: z.coerce.number().int().min(1, 'Start number must be at least 1').max(500),
+  endNum: z.coerce.number().int().min(1).max(500),
+  type: z.enum(['PC', 'Gaming PC', 'Printer', 'Wi-Fi voucher point', 'Other']).default('PC'),
   ratePerHour: z.coerce.number().min(0),
   minCharge: z.coerce.number().min(0),
+});
+
+export const cyberPackageSchema = z.object({
+  name: z.string().trim().min(1, 'Package name is required').max(80),
+  minutes: z.coerce.number().int().min(5, 'Duration must be at least 5 minutes').max(43200),
+  price: z.coerce.number().min(0, 'Price cannot be negative'),
+  validityDays: z.coerce.number().int().min(1, 'Validity must be at least 1 day').max(365),
+  isDailyPass: z.boolean().default(false),
+  stationTypesAllowed: z.array(z.string()).default([]),
+});
+
+export const cyberVoucherBatchSchema = z.object({
+  packageId: z.string().trim().min(1, 'Select a package'),
+  quantity: z.coerce.number().int().min(1, 'Generate at least 1 voucher').max(100, 'Max 100 vouchers per batch'),
+  prefix: z.string().trim().min(2, 'Prefix must be 2–10 characters').max(10),
+});
+
+export const printJobSchema = z.object({
+  jobType: z.string().trim().min(1, 'Job type is required').max(80),
+  pages: z.coerce.number().int().min(1, 'Pages must be at least 1').max(50000),
+  ratePerPage: z.coerce.number().min(0, 'Rate per page cannot be negative'),
+  notes: z.string().trim().max(240).optional().default(''),
+});
+
+export const walletTopUpSchema = z.object({
+  amount: z.coerce.number().positive('Top-up amount must be greater than zero'),
+  method: z.enum(['cash', 'mpesa', 'card']),
+  reference: z.string().trim().max(60).optional().default(''),
+  notes: z.string().trim().max(240).optional().default(''),
+});
+
+export const sessionAdjustmentSchema = z.object({
+  reason: z.string().trim().min(3, 'Enter a reason (at least 3 characters)').max(240),
 });
 
 export const cyberServiceSchema = z.object({

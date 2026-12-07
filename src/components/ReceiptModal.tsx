@@ -199,11 +199,15 @@ export const ReceiptModal: React.FC<{
               </div>
             </div>
 
-            {business.settings.receiptFooter && (
-              <div className="text-center text-[10px] text-slate-600 pt-1">
-                {business.settings.receiptFooter}
-              </div>
-            )}
+            {(() => {
+              const isCyberSale = sale.items.some((i) => i.isCyber);
+              const footerText =
+                (isCyberSale && business.settings.cyberReceiptFooter) ||
+                business.settings.receiptFooter;
+              return footerText ? (
+                <div className="text-center text-[10px] text-slate-600 pt-1">{footerText}</div>
+              ) : null;
+            })()}
           </div>
         </div>
       </div>

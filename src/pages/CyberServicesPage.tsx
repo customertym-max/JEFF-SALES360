@@ -31,7 +31,7 @@ export const CyberServicesPage: React.FC<{
   services: CyberService[];
   onQuickBill?: () => void;
 }> = ({ services, onQuickBill }) => {
-  const { business, member, adminViewBusinessId } = useAuth();
+  const { business, member, permissions, adminViewBusinessId } = useAuth();
   const { showToast } = useToast();
 
   const [search, setSearch] = useState('');
@@ -48,7 +48,10 @@ export const CyberServicesPage: React.FC<{
   const [seeding, setSeeding] = useState(false);
 
   const canManage =
-    member?.role === 'owner' || member?.role === 'manager' || !!adminViewBusinessId;
+    member?.role === 'owner' ||
+    member?.role === 'manager' ||
+    Boolean(permissions.manageCyber) ||
+    !!adminViewBusinessId;
 
   const categories = useMemo(() => {
     const set = new Set<string>(['All']);
