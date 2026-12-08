@@ -285,6 +285,7 @@ export const AuthScreen: React.FC<{
                         <option value="shop">Shop / Mini-Mart</option>
                         <option value="cyber">Cyber Cafe</option>
                         <option value="supermarket">Supermarket</option>
+                        <option value="kinyozi">Kinyozi / Barbershop</option>
                       </select>
                     </div>
                   </div>
@@ -710,6 +711,7 @@ export const BusinessOnboardingWizard: React.FC = () => {
                 <option value="shop">Retail Shop / Duka / Minimart</option>
                 <option value="cyber">Cyber Cafe & Printing Hub</option>
                 <option value="supermarket">Supermarket / Wholesale</option>
+                <option value="kinyozi">Kinyozi / Barbershop & Salon</option>
               </select>
             </div>
           </div>

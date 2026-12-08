@@ -1,6 +1,6 @@
 {
   "name": "JEFF SALES360",
-  "description": "Multi-tenant POS, Inventory, Cyber Cafe & Business Management SaaS for Kenyan shops, cyber cafes, and supermarkets.",
+  "description": "Multi-tenant POS, Inventory, Cyber Cafe & Kinyozi Business Management SaaS for Kenyan shops, cyber cafes, supermarkets, and barbershops.",
   "requestFramePermissions": ["camera"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

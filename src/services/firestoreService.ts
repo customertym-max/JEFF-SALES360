@@ -60,6 +60,14 @@ import {
   ErrorLogEntry,
   Expense,
   generateId,
+  KinyoziBarber,
+  KinyoziChair,
+  KinyoziChairStatus,
+  KinyoziChairType,
+  KinyoziPayModel,
+  KinyoziService,
+  KinyoziServiceAddon,
+  KinyoziWorkingHours,
   MONTHLY_PRICE_KES,
   normalizeEmail,
   PayrollNote,
@@ -4454,6 +4462,522 @@ export async function seedDefaultCyberServices(businessId: string): Promise<void
 }
 
 // ============================================================================
+// KINYOZI / BARBERSHOP (STAGE K1): SERVICES, CHAIRS & BARBERS
+// ============================================================================
+export const KINYOZI_DEFAULT_ADDONS: KinyoziServiceAddon[] = [
+  { id: 'addon_dye', name: 'Hair Dye Add-on', price: 200, durationMinutes: 15 },
+  { id: 'addon_wash', name: 'Hair Wash Add-on', price: 100, durationMinutes: 10 },
+  { id: 'addon_scrub', name: 'Facial Scrub Add-on', price: 300, durationMinutes: 15 },
+  { id: 'addon_towel', name: 'Hot Towel Finish', price: 100, durationMinutes: 5 },
+];
+
+export const KINYOZI_DEFAULT_SERVICES: Array<{
+  id: string;
+  name: string;
+  category: string;
+  price: number;
+  durationMinutes: number;
+  priceVaries?: boolean;
+  addons?: KinyoziServiceAddon[];
+}> = [
+  { id: 'k_srv_adult_cut', name: 'Haircut (Adult)', category: 'Haircuts', price: 300, durationMinutes: 30, addons: [KINYOZI_DEFAULT_ADDONS[1], KINYOZI_DEFAULT_ADDONS[3]] },
+  { id: 'k_srv_kids_cut', name: 'Kids Cut', category: 'Haircuts', price: 200, durationMinutes: 25 },
+  { id: 'k_srv_skin_fade', name: 'Skin Fade', category: 'Haircuts', price: 400, durationMinutes: 40, addons: [KINYOZI_DEFAULT_ADDONS[0], KINYOZI_DEFAULT_ADDONS[1]] },
+  { id: 'k_srv_shave', name: 'Shave', category: 'Beard & Shave', price: 150, durationMinutes: 20, addons: [KINYOZI_DEFAULT_ADDONS[3]] },
+  { id: 'k_srv_beard_trim', name: 'Beard Trim / Shaping', category: 'Beard & Shave', price: 200, durationMinutes: 20, addons: [KINYOZI_DEFAULT_ADDONS[0], KINYOZI_DEFAULT_ADDONS[3]] },
+  { id: 'k_srv_cut_beard', name: 'Haircut + Beard', category: 'Haircuts', price: 450, durationMinutes: 45, addons: [KINYOZI_DEFAULT_ADDONS[1], KINYOZI_DEFAULT_ADDONS[2]] },
+  { id: 'k_srv_dread_retwist', name: 'Dreadlocks (Retwist)', category: 'Dreadlocks & Braids', price: 1000, durationMinutes: 90, priceVaries: true, addons: [KINYOZI_DEFAULT_ADDONS[1]] },
+  { id: 'k_srv_dread_starter', name: 'Dreadlocks (Starter)', category: 'Dreadlocks & Braids', price: 2500, durationMinutes: 150, priceVaries: true },
+  { id: 'k_srv_cornrows', name: 'Cornrows / Braids', category: 'Dreadlocks & Braids', price: 800, durationMinutes: 75, priceVaries: true },
+  { id: 'k_srv_hair_wash', name: 'Hair Wash', category: 'Wash & Grooming', price: 150, durationMinutes: 15 },
+  { id: 'k_srv_hair_dye', name: 'Hair Dye / Colour', category: 'Wash & Grooming', price: 400, durationMinutes: 30, priceVaries: true },
+  { id: 'k_srv_facial', name: 'Facial / Scrub', category: 'Wash & Grooming', price: 500, durationMinutes: 30 },
+  { id: 'k_srv_head_massage', name: 'Head Massage', category: 'Wash & Grooming', price: 300, durationMinutes: 20 },
+  { id: 'k_srv_eyebrows', name: 'Eyebrow Shaping', category: 'Beard & Shave', price: 100, durationMinutes: 10 },
+  { id: 'k_srv_ironing', name: 'Ironing / Straightening', category: 'Haircuts', price: 300, durationMinutes: 25 },
+];
+
+export const KINYOZI_SALON_SERVICES: Array<{
+  id: string;
+  name: string;
+  category: string;
+  price: number;
+  durationMinutes: number;
+  priceVaries?: boolean;
+}> = [
+  { id: 'k_srv_weave', name: 'Weave', category: 'Salon & Beauty', price: 1500, durationMinutes: 120, priceVaries: true },
+  { id: 'k_srv_relaxer', name: 'Relaxer', category: 'Salon & Beauty', price: 1000, durationMinutes: 60, priceVaries: true },
+  { id: 'k_srv_manicure', name: 'Manicure', category: 'Salon & Beauty', price: 500, durationMinutes: 45 },
+  { id: 'k_srv_pedicure', name: 'Pedicure', category: 'Salon & Beauty', price: 800, durationMinutes: 60 },
+];
+
+export async function seedDefaultKinyoziServices(params: {
+  businessId: string;
+  includeSalon?: boolean;
+  actorUid?: string;
+  actorName?: string;
+}): Promise<number> {
+  const list = params.includeSalon
+    ? [...KINYOZI_DEFAULT_SERVICES, ...KINYOZI_SALON_SERVICES]
+    : KINYOZI_DEFAULT_SERVICES;
+  const batch = writeBatch(db);
+  for (const s of list) {
+    batch.set(doc(db, 'businesses', params.businessId, 'kinyoziServices', s.id), {
+      id: s.id,
+      businessId: params.businessId,
+      name: s.name,
+      category: s.category,
+      price: s.price,
+      durationMinutes: s.durationMinutes,
+      defaultCommissionRate: null,
+      priceVaries: Boolean(s.priceVaries),
+      addons: 'addons' in s && Array.isArray(s.addons) ? s.addons : [],
+      active: true,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+  try {
+    notifyPendingWrite(1);
+    await batch.commit();
+    if (params.actorUid && params.actorName) {
+      await logAudit(
+        params.businessId,
+        params.actorUid,
+        params.actorName,
+        'KINYOZI_SERVICES_SEEDED',
+        'kinyoziService',
+        params.businessId,
+        `Loaded ${list.length} default Kinyozi services${params.includeSalon ? ' (including Salon services)' : ''}`
+      );
+    }
+    return list.length;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `businesses/${params.businessId}/kinyoziServices`);
+  }
+}
+
+export async function saveKinyoziService(params: {
+  businessId: string;
+  service: Omit<KinyoziService, 'id' | 'businessId' | 'createdAt' | 'updatedAt'> & { id?: string };
+  previous?: KinyoziService | null;
+  actorUid?: string;
+  actorName?: string;
+}): Promise<string> {
+  const id = params.service.id || generateId('ksrv');
+  const cleanAddons: KinyoziServiceAddon[] = (params.service.addons || []).slice(0, 20).map((a) => ({
+    id: (a.id || generateId('kadd')).slice(0, 128),
+    name: a.name.trim().slice(0, 80),
+    price: Math.max(0, Number(a.price || 0)),
+    durationMinutes: Math.max(0, Math.min(480, Math.round(Number(a.durationMinutes || 0)))),
+  }));
+  const rate =
+    params.service.defaultCommissionRate === null || params.service.defaultCommissionRate === undefined
+      ? null
+      : Math.max(0, Math.min(100, Number(params.service.defaultCommissionRate)));
+
+  try {
+    notifyPendingWrite(1);
+    if (params.service.id) {
+      await updateDoc(doc(db, 'businesses', params.businessId, 'kinyoziServices', id), {
+        name: params.service.name.trim().slice(0, 120),
+        category: params.service.category.trim().slice(0, 80),
+        price: Math.max(0, Number(params.service.price)),
+        durationMinutes: Math.max(1, Math.min(720, Math.round(Number(params.service.durationMinutes || 30)))),
+        defaultCommissionRate: rate,
+        priceVaries: Boolean(params.service.priceVaries),
+        addons: cleanAddons,
+        active: Boolean(params.service.active),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(doc(db, 'businesses', params.businessId, 'kinyoziServices', id), {
+        id,
+        businessId: params.businessId,
+        name: params.service.name.trim().slice(0, 120),
+        category: params.service.category.trim().slice(0, 80),
+        price: Math.max(0, Number(params.service.price)),
+        durationMinutes: Math.max(1, Math.min(720, Math.round(Number(params.service.durationMinutes || 30)))),
+        defaultCommissionRate: rate,
+        priceVaries: Boolean(params.service.priceVaries),
+        addons: cleanAddons,
+        active: params.service.active ?? true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    if (params.actorUid && params.actorName) {
+      const prev = params.previous;
+      const changes: string[] = [];
+      if (!prev) {
+        changes.push(`Created service "${params.service.name}" at KES ${params.service.price}`);
+      } else {
+        if (prev.price !== Number(params.service.price)) {
+          changes.push(`Price KES ${prev.price} -> KES ${params.service.price}`);
+        }
+        if (prev.defaultCommissionRate !== rate) {
+          changes.push(`Commission ${prev.defaultCommissionRate ?? 'default'}% -> ${rate ?? 'default'}%`);
+        }
+        if (prev.active !== Boolean(params.service.active)) {
+          changes.push(params.service.active ? 'Restored active' : 'Archived');
+        }
+        if (changes.length === 0) {
+          changes.push(`Updated service "${params.service.name}"`);
+        }
+      }
+      await logAudit(
+        params.businessId,
+        params.actorUid,
+        params.actorName,
+        prev ? 'KINYOZI_SERVICE_UPDATED' : 'KINYOZI_SERVICE_CREATED',
+        'kinyoziService',
+        id,
+        `${params.service.name}: ${changes.join('; ')}`.slice(0, 500)
+      );
+    }
+    return id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `businesses/${params.businessId}/kinyoziServices/${id}`);
+  }
+}
+
+export async function softDeleteKinyoziService(params: {
+  businessId: string;
+  serviceId: string;
+  serviceName: string;
+  actorUid: string;
+  actorName: string;
+}): Promise<void> {
+  try {
+    notifyPendingWrite(1);
+    await updateDoc(doc(db, 'businesses', params.businessId, 'kinyoziServices', params.serviceId), {
+      active: false,
+      updatedAt: serverTimestamp(),
+    });
+    await logAudit(
+      params.businessId,
+      params.actorUid,
+      params.actorName,
+      'KINYOZI_SERVICE_ARCHIVED',
+      'kinyoziService',
+      params.serviceId,
+      `Archived service "${params.serviceName}"`
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `businesses/${params.businessId}/kinyoziServices/${params.serviceId}`);
+  }
+}
+
+export async function saveKinyoziChair(params: {
+  businessId: string;
+  chair: Omit<KinyoziChair, 'id' | 'businessId' | 'createdAt' | 'updatedAt'> & { id?: string };
+  actorUid?: string;
+  actorName?: string;
+}): Promise<string> {
+  const id = params.chair.id || generateId('kchr');
+  try {
+    notifyPendingWrite(1);
+    if (params.chair.id) {
+      await updateDoc(doc(db, 'businesses', params.businessId, 'kinyoziChairs', id), {
+        name: params.chair.name.trim().slice(0, 60),
+        chairType: params.chair.chairType || 'Barber Chair',
+        status: params.chair.status || 'free',
+        assignedBarberId: (params.chair.assignedBarberId || '').slice(0, 128),
+        assignedBarberName: (params.chair.assignedBarberName || '').slice(0, 120),
+        currentCustomerName: (params.chair.currentCustomerName || '').slice(0, 120),
+        currentServiceName: (params.chair.currentServiceName || '').slice(0, 120),
+        serviceStartedAt: (params.chair.serviceStartedAt || '').slice(0, 40),
+        notes: (params.chair.notes || '').slice(0, 240),
+        sortOrder: Math.max(0, Math.min(10000, Number(params.chair.sortOrder ?? 0))),
+        active: params.chair.active ?? true,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(doc(db, 'businesses', params.businessId, 'kinyoziChairs', id), {
+        id,
+        businessId: params.businessId,
+        branchId: params.chair.branchId,
+        name: params.chair.name.trim().slice(0, 60),
+        chairType: params.chair.chairType || 'Barber Chair',
+        status: params.chair.status || 'free',
+        assignedBarberId: (params.chair.assignedBarberId || '').slice(0, 128),
+        assignedBarberName: (params.chair.assignedBarberName || '').slice(0, 120),
+        currentCustomerName: (params.chair.currentCustomerName || '').slice(0, 120),
+        currentServiceName: (params.chair.currentServiceName || '').slice(0, 120),
+        serviceStartedAt: (params.chair.serviceStartedAt || '').slice(0, 40),
+        notes: (params.chair.notes || '').slice(0, 240),
+        sortOrder: Math.max(0, Math.min(10000, Number(params.chair.sortOrder ?? 0))),
+        active: params.chair.active ?? true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    if (params.actorUid && params.actorName) {
+      await logAudit(
+        params.businessId,
+        params.actorUid,
+        params.actorName,
+        params.chair.id ? 'KINYOZI_CHAIR_UPDATED' : 'KINYOZI_CHAIR_CREATED',
+        'kinyoziChair',
+        id,
+        `${params.chair.id ? 'Updated' : 'Created'} chair "${params.chair.name}" (${params.chair.chairType})`
+      );
+    }
+    return id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `businesses/${params.businessId}/kinyoziChairs/${id}`);
+  }
+}
+
+export async function bulkCreateKinyoziChairs(params: {
+  businessId: string;
+  branchId: string;
+  prefix: string;
+  startNum: number;
+  endNum: number;
+  chairType: KinyoziChairType;
+  baseSortOrder?: number;
+  actorUid?: string;
+  actorName?: string;
+}): Promise<number> {
+  const count = Math.max(0, Math.min(50, params.endNum - params.startNum + 1));
+  if (count <= 0) throw new Error('End number must be greater than or equal to start number.');
+  const batch = writeBatch(db);
+  let order = params.baseSortOrder ?? 0;
+  for (let i = params.startNum; i <= params.endNum && i < params.startNum + 50; i++) {
+    const id = generateId('kchr');
+    order += 1;
+    batch.set(doc(db, 'businesses', params.businessId, 'kinyoziChairs', id), {
+      id,
+      businessId: params.businessId,
+      branchId: params.branchId,
+      name: `${params.prefix.trim()} ${i}`.slice(0, 60),
+      chairType: params.chairType,
+      status: 'free',
+      assignedBarberId: '',
+      assignedBarberName: '',
+      currentCustomerName: '',
+      currentServiceName: '',
+      serviceStartedAt: '',
+      notes: '',
+      sortOrder: order,
+      active: true,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+  try {
+    notifyPendingWrite(1);
+    await batch.commit();
+    if (params.actorUid && params.actorName) {
+      await logAudit(
+        params.businessId,
+        params.actorUid,
+        params.actorName,
+        'KINYOZI_CHAIRS_BULK_CREATED',
+        'kinyoziChair',
+        params.branchId,
+        `Created ${count} chairs (${params.prefix} ${params.startNum}–${params.endNum})`
+      );
+    }
+    return count;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `businesses/${params.businessId}/kinyoziChairs`);
+  }
+}
+
+export async function updateKinyoziChairStatus(params: {
+  businessId: string;
+  chairId: string;
+  status: KinyoziChairStatus;
+  assignedBarberId?: string;
+  assignedBarberName?: string;
+  currentCustomerName?: string;
+  currentServiceName?: string;
+  serviceStartedAt?: string;
+  notes?: string;
+}): Promise<void> {
+  const isBusy = params.status === 'busy';
+  const payload: Record<string, unknown> = {
+    status: params.status,
+    assignedBarberId: (params.assignedBarberId ?? '').slice(0, 128),
+    assignedBarberName: (params.assignedBarberName ?? '').slice(0, 120),
+    currentCustomerName: isBusy ? (params.currentCustomerName ?? '').slice(0, 120) : '',
+    currentServiceName: isBusy ? (params.currentServiceName ?? '').slice(0, 120) : '',
+    serviceStartedAt: isBusy ? (params.serviceStartedAt || new Date().toISOString()).slice(0, 40) : '',
+    updatedAt: serverTimestamp(),
+  };
+  if (params.notes !== undefined) {
+    payload.notes = params.notes.slice(0, 240);
+  }
+  try {
+    notifyPendingWrite(1);
+    await updateDoc(doc(db, 'businesses', params.businessId, 'kinyoziChairs', params.chairId), payload);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `businesses/${params.businessId}/kinyoziChairs/${params.chairId}`);
+  }
+}
+
+export async function softDeleteKinyoziChair(params: {
+  businessId: string;
+  chairId: string;
+  chairName: string;
+  actorUid: string;
+  actorName: string;
+}): Promise<void> {
+  try {
+    notifyPendingWrite(1);
+    await updateDoc(doc(db, 'businesses', params.businessId, 'kinyoziChairs', params.chairId), {
+      active: false,
+      status: 'out_of_service',
+      assignedBarberId: '',
+      assignedBarberName: '',
+      currentCustomerName: '',
+      currentServiceName: '',
+      serviceStartedAt: '',
+      updatedAt: serverTimestamp(),
+    });
+    await logAudit(
+      params.businessId,
+      params.actorUid,
+      params.actorName,
+      'KINYOZI_CHAIR_ARCHIVED',
+      'kinyoziChair',
+      params.chairId,
+      `Archived chair "${params.chairName}"`
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `businesses/${params.businessId}/kinyoziChairs/${params.chairId}`);
+  }
+}
+
+export async function saveKinyoziBarber(params: {
+  businessId: string;
+  barber: Omit<KinyoziBarber, 'id' | 'businessId' | 'createdAt' | 'updatedAt'> & { id?: string };
+  previous?: KinyoziBarber | null;
+  actorUid?: string;
+  actorName?: string;
+}): Promise<string> {
+  const id = params.barber.id || generateId('kbrb');
+  const trimmedPhone = (params.barber.phone || '').trim();
+  const normalizedPhone = trimmedPhone ? normalizeKenyanPhone(trimmedPhone) || trimmedPhone : '';
+  const wh: KinyoziWorkingHours = {
+    start: (params.barber.workingHours?.start || '08:00').slice(0, 10),
+    end: (params.barber.workingHours?.end || '20:00').slice(0, 10),
+    breakStart: (params.barber.workingHours?.breakStart || '').slice(0, 10),
+    breakEnd: (params.barber.workingHours?.breakEnd || '').slice(0, 10),
+    daysOff: (params.barber.workingHours?.daysOff || []).slice(0, 7),
+  };
+  const cleanOverrides: Record<string, number> = {};
+  for (const [k, v] of Object.entries(params.barber.serviceCommissionOverrides || {}).slice(0, 80)) {
+    const num = Number(v);
+    if (!Number.isNaN(num) && num >= 0 && num <= 100) {
+      cleanOverrides[k] = num;
+    }
+  }
+  const cleanPayload = {
+    branchId: params.barber.branchId,
+    staffUid: (params.barber.staffUid || '').slice(0, 128),
+    name: params.barber.name.trim().slice(0, 120),
+    phone: normalizedPhone.slice(0, 30),
+    chairId: (params.barber.chairId || '').slice(0, 128),
+    chairName: (params.barber.chairName || '').slice(0, 60),
+    workingHours: wh,
+    skills: (params.barber.skills || []).slice(0, 60),
+    photoUrl: (params.barber.photoUrl || '').slice(0, 150000),
+    active: Boolean(params.barber.active),
+    payModel: params.barber.payModel as KinyoziPayModel,
+    commissionRate: Math.max(0, Math.min(100, Number(params.barber.commissionRate || 0))),
+    serviceCommissionOverrides: cleanOverrides,
+    chairRentAmount: Math.max(0, Number(params.barber.chairRentAmount || 0)),
+    chairRentFrequency: params.barber.chairRentFrequency || 'daily',
+    baseSalary: Math.max(0, Number(params.barber.baseSalary || 0)),
+    fixedPerServiceAmount: Math.max(0, Number(params.barber.fixedPerServiceAmount || 0)),
+  };
+
+  try {
+    notifyPendingWrite(1);
+    if (params.barber.id) {
+      await updateDoc(doc(db, 'businesses', params.businessId, 'kinyoziBarbers', id), {
+        ...cleanPayload,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(doc(db, 'businesses', params.businessId, 'kinyoziBarbers', id), {
+        id,
+        businessId: params.businessId,
+        ...cleanPayload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    if (params.actorUid && params.actorName) {
+      const prev = params.previous;
+      const details: string[] = [];
+      if (!prev) {
+        details.push(`Added barber "${cleanPayload.name}" (${cleanPayload.payModel})`);
+      } else {
+        if (prev.payModel !== cleanPayload.payModel) {
+          details.push(`Pay model ${prev.payModel} -> ${cleanPayload.payModel}`);
+        }
+        if (prev.commissionRate !== cleanPayload.commissionRate) {
+          details.push(`Commission ${prev.commissionRate}% -> ${cleanPayload.commissionRate}%`);
+        }
+        if (prev.chairRentAmount !== cleanPayload.chairRentAmount) {
+          details.push(`Chair rent KES ${prev.chairRentAmount} -> KES ${cleanPayload.chairRentAmount}`);
+        }
+        if (prev.active !== cleanPayload.active) {
+          details.push(cleanPayload.active ? 'Reactivated' : 'Deactivated');
+        }
+        if (details.length === 0) {
+          details.push(`Updated profile for "${cleanPayload.name}"`);
+        }
+      }
+      await logAudit(
+        params.businessId,
+        params.actorUid,
+        params.actorName,
+        prev ? 'KINYOZI_BARBER_UPDATED' : 'KINYOZI_BARBER_CREATED',
+        'kinyoziBarber',
+        id,
+        details.join('; ').slice(0, 500)
+      );
+    }
+    return id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `businesses/${params.businessId}/kinyoziBarbers/${id}`);
+  }
+}
+
+export async function softDeleteKinyoziBarber(params: {
+  businessId: string;
+  barberId: string;
+  barberName: string;
+  actorUid: string;
+  actorName: string;
+}): Promise<void> {
+  try {
+    notifyPendingWrite(1);
+    await updateDoc(doc(db, 'businesses', params.businessId, 'kinyoziBarbers', params.barberId), {
+      active: false,
+      updatedAt: serverTimestamp(),
+    });
+    await logAudit(
+      params.businessId,
+      params.actorUid,
+      params.actorName,
+      'KINYOZI_BARBER_DEACTIVATED',
+      'kinyoziBarber',
+      params.barberId,
+      `Deactivated barber "${params.barberName}"`
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `businesses/${params.businessId}/kinyoziBarbers/${params.barberId}`);
+  }
+}
+
+// ============================================================================
 // OPTIONAL DEMO DATA SEED & CLEAR (TAILORED BY BUSINESS TYPE)
 // ============================================================================
 export async function seedSampleBusinessData(params: {
@@ -4493,11 +5017,21 @@ export async function seedSampleBusinessData(params: {
     { id: 'demo_prod_5', name: 'Safaricom / Airtel Airtime Scratch 100', sku: 'AIR-100', barcode: '6161100093334', category: 'Airtime & Bundles', buyingPrice: 95, sellingPrice: 100, stockQty: 25, reorderLevel: 5, unit: 'pcs', expiryDate: '' },
   ];
 
+  const kinyoziProducts = [
+    { id: 'demo_prod_1', name: 'Beard Oil 50ml', sku: 'KIN-OIL50', barcode: '6161100081010', category: 'Grooming Retail', buyingPrice: 350, sellingPrice: 600, stockQty: 14, reorderLevel: 4, unit: 'pcs', expiryDate: laterDate },
+    { id: 'demo_prod_2', name: 'Aftershave Splash 100ml', sku: 'KIN-AFT100', barcode: '6161100082027', category: 'Grooming Retail', buyingPrice: 280, sellingPrice: 450, stockQty: 18, reorderLevel: 5, unit: 'pcs', expiryDate: laterDate },
+    { id: 'demo_prod_3', name: 'Hair Wax / Pomade 150g', sku: 'KIN-WAX150', barcode: '6161100083034', category: 'Hair Care', buyingPrice: 300, sellingPrice: 500, stockQty: 12, reorderLevel: 4, unit: 'pcs', expiryDate: laterDate },
+    { id: 'demo_prod_4', name: 'Dreadlock Locking Gel 250g', sku: 'KIN-GEL250', barcode: '6161100084041', category: 'Hair Care', buyingPrice: 420, sellingPrice: 700, stockQty: 8, reorderLevel: 3, unit: 'pcs', expiryDate: laterDate },
+    { id: 'demo_prod_5', name: 'Disposable Neck Strips (Roll)', sku: 'KIN-NCK01', barcode: '6161100085058', category: 'Consumables', buyingPrice: 120, sellingPrice: 200, stockQty: 20, reorderLevel: 6, unit: 'pack', expiryDate: '' },
+  ];
+
   const chosenProducts =
     params.businessType === 'supermarket'
       ? supermarketProducts
       : params.businessType === 'cyber'
       ? cyberProducts
+      : params.businessType === 'kinyozi'
+      ? kinyoziProducts
       : shopProducts;
 
   for (const p of chosenProducts) {
@@ -4511,6 +5045,100 @@ export async function seedSampleBusinessData(params: {
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+  }
+
+  if (params.businessType === 'kinyozi') {
+    for (const s of KINYOZI_DEFAULT_SERVICES) {
+      batch.set(doc(db, 'businesses', params.businessId, 'kinyoziServices', s.id), {
+        id: s.id,
+        businessId: params.businessId,
+        name: s.name,
+        category: s.category,
+        price: s.price,
+        durationMinutes: s.durationMinutes,
+        defaultCommissionRate: null,
+        priceVaries: Boolean(s.priceVaries),
+        addons: 'addons' in s && Array.isArray(s.addons) ? s.addons : [],
+        active: true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    const demoChairs: Array<{ id: string; name: string; chairType: KinyoziChairType; sortOrder: number }> = [
+      { id: 'demo_chair_1', name: 'Chair 1', chairType: 'Barber Chair', sortOrder: 1 },
+      { id: 'demo_chair_2', name: 'Chair 2', chairType: 'Barber Chair', sortOrder: 2 },
+      { id: 'demo_chair_3', name: 'Wash Basin', chairType: 'Wash Basin', sortOrder: 3 },
+    ];
+    for (const c of demoChairs) {
+      batch.set(doc(db, 'businesses', params.businessId, 'kinyoziChairs', c.id), {
+        id: c.id,
+        businessId: params.businessId,
+        branchId: params.branchId,
+        name: c.name,
+        chairType: c.chairType,
+        status: 'free',
+        assignedBarberId: '',
+        assignedBarberName: '',
+        currentCustomerName: '',
+        currentServiceName: '',
+        serviceStartedAt: '',
+        notes: '',
+        sortOrder: c.sortOrder,
+        active: true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    const demoBarbers = [
+      {
+        id: 'demo_barber_1',
+        name: 'Juma Mwangi',
+        phone: '+254712345611',
+        chairId: 'demo_chair_1',
+        chairName: 'Chair 1',
+        payModel: 'commission' as KinyoziPayModel,
+        commissionRate: 40,
+        chairRentAmount: 0,
+        chairRentFrequency: 'daily' as const,
+        baseSalary: 0,
+        fixedPerServiceAmount: 0,
+        skills: ['k_srv_adult_cut', 'k_srv_skin_fade', 'k_srv_beard_trim', 'k_srv_cut_beard'],
+      },
+      {
+        id: 'demo_barber_2',
+        name: 'Amina Hassan',
+        phone: '+254722345622',
+        chairId: 'demo_chair_2',
+        chairName: 'Chair 2',
+        payModel: 'salary_plus_commission' as KinyoziPayModel,
+        commissionRate: 25,
+        chairRentAmount: 0,
+        chairRentFrequency: 'daily' as const,
+        baseSalary: 15000,
+        fixedPerServiceAmount: 0,
+        skills: ['k_srv_dread_retwist', 'k_srv_cornrows', 'k_srv_hair_wash', 'k_srv_facial'],
+      },
+    ];
+    for (const b of demoBarbers) {
+      batch.set(doc(db, 'businesses', params.businessId, 'kinyoziBarbers', b.id), {
+        ...b,
+        businessId: params.businessId,
+        branchId: params.branchId,
+        staffUid: '',
+        workingHours: {
+          start: '08:00',
+          end: '20:00',
+          breakStart: '13:00',
+          breakEnd: '14:00',
+          daysOff: ['Sun'],
+        },
+        photoUrl: '',
+        active: true,
+        serviceCommissionOverrides: {},
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
   }
 
   if (params.businessType === 'cyber') {
@@ -5013,6 +5641,8 @@ export async function clearSampleBusinessData(
       ['customers', `demo_cust_${i}`],
       ['suppliers', `demo_sup_${i}`],
       ['cyberStations', `demo_st_${i}`],
+      ['kinyoziChairs', `demo_chair_${i}`],
+      ['kinyoziBarbers', `demo_barber_${i}`],
     ];
     for (const [col, docId] of archiveTargets) {
       try {
@@ -5035,6 +5665,19 @@ export async function clearSampleBusinessData(
       const sSnap = await getDoc(doc(db, 'businesses', businessId, 'services', s.id));
       if (sSnap.exists()) {
         batch.update(doc(db, 'businesses', businessId, 'services', s.id), {
+          active: false,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch {
+      // ignore missing
+    }
+  }
+  for (const ks of [...KINYOZI_DEFAULT_SERVICES, ...KINYOZI_SALON_SERVICES]) {
+    try {
+      const ksSnap = await getDoc(doc(db, 'businesses', businessId, 'kinyoziServices', ks.id));
+      if (ksSnap.exists()) {
+        batch.update(doc(db, 'businesses', businessId, 'kinyoziServices', ks.id), {
           active: false,
           updatedAt: serverTimestamp(),
         });

@@ -8,10 +8,16 @@ import {
   sanitizeErrorMessage,
 } from '../../lib/firebase';
 import {
+  DEFAULT_ATTENDANT_PERMISSIONS,
   DEFAULT_OWNER_PERMISSIONS,
   Sale,
+  defaultSettingsForType,
   generateId,
 } from '../../types';
+import {
+  KINYOZI_DEFAULT_SERVICES,
+  KINYOZI_SALON_SERVICES,
+} from '../firestoreService';
 import {
   DEFAULT_BUSINESS_TIMEZONE,
   extractSalePaymentSplits,
@@ -150,5 +156,44 @@ describe('Cyber Service Cash Sale ("printing" x 7 = KES 70) Payload & Rules Inte
     expect(rebuildEnd).toBeGreaterThan(rebuildStart);
     expect(rebuildBody).not.toContain('batch.delete');
     expect(rebuildBody).toContain('summaryPending: false');
+  });
+});
+
+describe('Kinyozi Stage K1 Setup, Catalog & Security Rules Integrity', () => {
+  it('enforces Stage K1 permissions, default settings, and service catalog presets', () => {
+    expect(DEFAULT_OWNER_PERMISSIONS.manageServices).toBe(true);
+    expect(DEFAULT_OWNER_PERMISSIONS.runQueue).toBe(true);
+    expect(DEFAULT_OWNER_PERMISSIONS.manageAppointments).toBe(true);
+    expect(DEFAULT_OWNER_PERMISSIONS.manageBarbers).toBe(true);
+    expect(DEFAULT_OWNER_PERMISSIONS.viewOwnEarnings).toBe(true);
+    expect(DEFAULT_OWNER_PERMISSIONS.makeSalesForOthers).toBe(true);
+
+    expect(DEFAULT_ATTENDANT_PERMISSIONS.manageServices).toBe(false);
+    expect(DEFAULT_ATTENDANT_PERMISSIONS.manageBarbers).toBe(false);
+    expect(DEFAULT_ATTENDANT_PERMISSIONS.makeSalesForOthers).toBe(false);
+
+    const kinyoziSettings = defaultSettingsForType('kinyozi');
+    expect(kinyoziSettings.kinyoziChairsEnabled).toBe(true);
+    expect(kinyoziSettings.kinyoziDefaultPayModel).toBe('commission');
+    expect(kinyoziSettings.kinyoziDefaultCommissionRate).toBe(50);
+    expect(kinyoziSettings.cyberEnabled).toBe(false);
+
+    expect(defaultSettingsForType('shop').cyberEnabled).toBe(false);
+    expect(defaultSettingsForType('cyber').cyberEnabled).toBe(true);
+    expect(KINYOZI_DEFAULT_SERVICES.length).toBeGreaterThanOrEqual(15);
+    expect(KINYOZI_SALON_SERVICES.length).toBeGreaterThanOrEqual(4);
+  });
+
+  it('protects Kinyozi Stage K1 collections in firestore.rules with soft-delete and RBAC', () => {
+    const rules = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
+    expect(rules).toContain("'kinyozi'");
+    expect(rules).toContain("'manageServices'");
+    expect(rules).toContain("'manageBarbers'");
+    expect(rules).toMatch(/match \/kinyoziServices\/\{serviceId\}[\s\S]*allow delete: if false;/);
+    expect(rules).toMatch(/match \/kinyoziChairs\/\{chairId\}[\s\S]*allow delete: if false;/);
+    expect(rules).toMatch(/match \/kinyoziBarbers\/\{barberId\}[\s\S]*allow delete: if false;/);
+    expect(rules).toMatch(
+      /match \/kinyoziBarbers\/\{barberId\}[\s\S]*hasPermission\(businessId, 'manageBarbers'\)/
+    );
   });
 });

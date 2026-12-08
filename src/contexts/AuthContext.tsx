@@ -27,7 +27,6 @@ import {
   Business,
   BusinessMember,
   BusinessType,
-  DEFAULT_OWNER_PERMISSIONS,
   PlatformConfig,
   StaffPermissions,
   SubscriptionDoc,
@@ -40,6 +39,7 @@ import {
   ensureSuperAdminRecord,
   upsertUserProfile,
 } from '../services/firestoreService';
+import { resolvePermissions } from '../utils/permissions';
 import { normalizeKenyanPhone } from '../utils/validation';
 
 interface CachedSubState {
@@ -577,23 +577,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   }, [subscription, effectiveBusinessId, nowTick, adminViewBusinessId, isSuperAdmin, isOnlineState, offlineGraceHours]);
 
-  const permissions: StaffPermissions = useMemo(() => {
-    if (member?.role === 'owner' || adminViewBusinessId) return DEFAULT_OWNER_PERMISSIONS;
-    const raw = member?.permissions;
-    const isManager = member?.role === 'manager';
-    return {
-      makeSales: raw?.makeSales ?? false,
-      editPrices: raw?.editPrices ?? false,
-      giveDiscounts: raw?.giveDiscounts ?? false,
-      voidSales: raw?.voidSales ?? false,
-      manageStock: raw?.manageStock ?? false,
-      viewReports: raw?.viewReports ?? false,
-      manageExpenses: raw?.manageExpenses ?? false,
-      manageCustomersSuppliers: raw?.manageCustomersSuppliers ?? false,
-      manageCyber: raw?.manageCyber ?? isManager,
-      runSessions: raw?.runSessions ?? (isManager || Boolean(raw?.makeSales)),
-    };
-  }, [member, adminViewBusinessId]);
+  const permissions: StaffPermissions = useMemo(
+    () => resolvePermissions(member, adminViewBusinessId),
+    [member, adminViewBusinessId]
+  );
 
   const setActiveBranchId = async (branchId: string) => {
     setActiveBranchState(branchId);

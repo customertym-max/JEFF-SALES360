@@ -124,7 +124,9 @@ service cloud.firestore {
         p.keys().hasOnly([
           'makeSales', 'editPrices', 'giveDiscounts', 'voidSales',
           'manageStock', 'viewReports', 'manageExpenses', 'manageCustomersSuppliers',
-          'manageCyber', 'runSessions'
+          'manageCyber', 'runSessions',
+          'manageServices', 'runQueue', 'manageAppointments', 'manageBarbers',
+          'viewOwnEarnings', 'makeSalesForOthers'
         ]) &&
         p.makeSales is bool &&
         p.editPrices is bool &&
@@ -135,7 +137,13 @@ service cloud.firestore {
         p.manageExpenses is bool &&
         p.manageCustomersSuppliers is bool &&
         (!('manageCyber' in p) || p.manageCyber is bool) &&
-        (!('runSessions' in p) || p.runSessions is bool);
+        (!('runSessions' in p) || p.runSessions is bool) &&
+        (!('manageServices' in p) || p.manageServices is bool) &&
+        (!('runQueue' in p) || p.runQueue is bool) &&
+        (!('manageAppointments' in p) || p.manageAppointments is bool) &&
+        (!('manageBarbers' in p) || p.manageBarbers is bool) &&
+        (!('viewOwnEarnings' in p) || p.viewOwnEarnings is bool) &&
+        (!('makeSalesForOthers' in p) || p.makeSalesForOthers is bool);
     }
 
     function isValidAdmin(d) {
@@ -223,7 +231,9 @@ service cloud.firestore {
           'onboardingCatalogStarted', 'categories',
           'loyaltyEnabled', 'loyaltyKesPerPoint', 'loyaltyPointValueKes',
           'defaultCreditLimit', 'creditDueDays',
-          'expenseCategories', 'archivedExpenseCategories', 'businessTimezone', 'lastExportedAt'
+          'expenseCategories', 'archivedExpenseCategories', 'businessTimezone', 'lastExportedAt',
+          'kinyoziChairsEnabled', 'kinyoziDefaultPayModel', 'kinyoziDefaultCommissionRate',
+          'kinyoziOpeningTime', 'kinyoziClosingTime', 'kinyoziWorkingDays'
         ]) &&
         s.vatRate is number && s.vatRate >= 0 && s.vatRate <= 50 &&
         s.vatEnabled is bool &&
@@ -260,7 +270,13 @@ service cloud.firestore {
         (!('expenseCategories' in s) || (s.expenseCategories is list && s.expenseCategories.size() <= 50)) &&
         (!('archivedExpenseCategories' in s) || (s.archivedExpenseCategories is list && s.archivedExpenseCategories.size() <= 50)) &&
         (!('businessTimezone' in s) || (s.businessTimezone is string && s.businessTimezone.size() >= 3 && s.businessTimezone.size() <= 60)) &&
-        (!('lastExportedAt' in s) || (s.lastExportedAt is string && s.lastExportedAt.size() <= 40));
+        (!('lastExportedAt' in s) || (s.lastExportedAt is string && s.lastExportedAt.size() <= 40)) &&
+        (!('kinyoziChairsEnabled' in s) || s.kinyoziChairsEnabled is bool) &&
+        (!('kinyoziDefaultPayModel' in s) || (s.kinyoziDefaultPayModel in ['commission', 'chair_rent', 'salary_plus_commission', 'fixed_per_service'])) &&
+        (!('kinyoziDefaultCommissionRate' in s) || (s.kinyoziDefaultCommissionRate is number && s.kinyoziDefaultCommissionRate >= 0 && s.kinyoziDefaultCommissionRate <= 100)) &&
+        (!('kinyoziOpeningTime' in s) || (s.kinyoziOpeningTime is string && s.kinyoziOpeningTime.size() <= 10)) &&
+        (!('kinyoziClosingTime' in s) || (s.kinyoziClosingTime is string && s.kinyoziClosingTime.size() <= 10)) &&
+        (!('kinyoziWorkingDays' in s) || (s.kinyoziWorkingDays is list && s.kinyoziWorkingDays.size() <= 7));
     }
 
     function isValidBusiness(d) {
@@ -268,7 +284,7 @@ service cloud.firestore {
         d.keys().hasOnly(['id', 'name', 'type', 'location', 'phone', 'email', 'kraPin', 'logoUrl', 'ownerUid', 'settings', 'lastLoginAt', 'lastSaleAt', 'closureRequested', 'closedAt', 'createdAt', 'updatedAt']) &&
         isValidId(d.id) &&
         d.name is string && d.name.size() >= 2 && d.name.size() <= 150 &&
-        d.type in ['shop', 'cyber', 'supermarket'] &&
+        d.type in ['shop', 'cyber', 'supermarket', 'kinyozi'] &&
         d.location is string && d.location.size() >= 1 && d.location.size() <= 200 &&
         isValidPhone(d.phone) &&
         d.email is string && d.email.size() >= 3 && d.email.size() <= 200 &&
@@ -1132,6 +1148,103 @@ service cloud.firestore {
         isValidId(d.closedByUid) &&
         d.closedByName is string && d.closedByName.size() >= 1 && d.closedByName.size() <= 120 &&
         d.closedAt is string && d.closedAt.size() >= 4 && d.closedAt.size() <= 40 &&
+        d.createdAt is timestamp &&
+        d.updatedAt is timestamp;
+    }
+
+    function isValidKinyoziService(d) {
+      return d.keys().hasAll([
+          'id', 'businessId', 'name', 'category', 'price', 'durationMinutes',
+          'defaultCommissionRate', 'priceVaries', 'addons', 'active', 'createdAt', 'updatedAt'
+        ]) &&
+        d.keys().hasOnly([
+          'id', 'businessId', 'name', 'category', 'price', 'durationMinutes',
+          'defaultCommissionRate', 'priceVaries', 'addons', 'active', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(d.id) &&
+        isValidId(d.businessId) &&
+        d.name is string && d.name.size() >= 1 && d.name.size() <= 120 &&
+        d.category is string && d.category.size() >= 1 && d.category.size() <= 80 &&
+        d.price is number && d.price >= 0 &&
+        d.durationMinutes is number && d.durationMinutes >= 1 && d.durationMinutes <= 720 &&
+        (d.defaultCommissionRate == null || (d.defaultCommissionRate is number && d.defaultCommissionRate >= 0 && d.defaultCommissionRate <= 100)) &&
+        d.priceVaries is bool &&
+        d.addons is list && d.addons.size() <= 20 && (d.addons.size() == 0 || d.addons[0] is map) &&
+        d.active is bool &&
+        d.createdAt is timestamp &&
+        d.updatedAt is timestamp;
+    }
+
+    function isValidKinyoziChair(d) {
+      return d.keys().hasAll([
+          'id', 'businessId', 'branchId', 'name', 'chairType', 'status',
+          'assignedBarberId', 'assignedBarberName', 'currentCustomerName', 'currentServiceName',
+          'serviceStartedAt', 'notes', 'sortOrder', 'active', 'createdAt', 'updatedAt'
+        ]) &&
+        d.keys().hasOnly([
+          'id', 'businessId', 'branchId', 'name', 'chairType', 'status',
+          'assignedBarberId', 'assignedBarberName', 'currentCustomerName', 'currentServiceName',
+          'serviceStartedAt', 'notes', 'sortOrder', 'active', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(d.id) &&
+        isValidId(d.businessId) &&
+        isValidId(d.branchId) &&
+        d.name is string && d.name.size() >= 1 && d.name.size() <= 60 &&
+        d.chairType in ['Barber Chair', 'Wash Basin', 'Styling Station', 'VIP Booth', 'Other'] &&
+        d.status in ['free', 'busy', 'reserved', 'out_of_service'] &&
+        d.assignedBarberId is string && d.assignedBarberId.size() <= 128 &&
+        d.assignedBarberName is string && d.assignedBarberName.size() <= 120 &&
+        d.currentCustomerName is string && d.currentCustomerName.size() <= 120 &&
+        d.currentServiceName is string && d.currentServiceName.size() <= 120 &&
+        d.serviceStartedAt is string && d.serviceStartedAt.size() <= 40 &&
+        d.notes is string && d.notes.size() <= 240 &&
+        d.sortOrder is number && d.sortOrder >= 0 && d.sortOrder <= 10000 &&
+        d.active is bool &&
+        d.createdAt is timestamp &&
+        d.updatedAt is timestamp;
+    }
+
+    function isValidKinyoziBarber(d) {
+      return d.keys().hasAll([
+          'id', 'businessId', 'branchId', 'staffUid', 'name', 'phone',
+          'chairId', 'chairName', 'workingHours', 'skills', 'photoUrl', 'active',
+          'payModel', 'commissionRate', 'serviceCommissionOverrides',
+          'chairRentAmount', 'chairRentFrequency', 'baseSalary', 'fixedPerServiceAmount',
+          'createdAt', 'updatedAt'
+        ]) &&
+        d.keys().hasOnly([
+          'id', 'businessId', 'branchId', 'staffUid', 'name', 'phone',
+          'chairId', 'chairName', 'workingHours', 'skills', 'photoUrl', 'active',
+          'payModel', 'commissionRate', 'serviceCommissionOverrides',
+          'chairRentAmount', 'chairRentFrequency', 'baseSalary', 'fixedPerServiceAmount',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(d.id) &&
+        isValidId(d.businessId) &&
+        isValidId(d.branchId) &&
+        d.staffUid is string && d.staffUid.size() <= 128 &&
+        d.name is string && d.name.size() >= 2 && d.name.size() <= 120 &&
+        d.phone is string && d.phone.size() <= 30 &&
+        d.chairId is string && d.chairId.size() <= 128 &&
+        d.chairName is string && d.chairName.size() <= 60 &&
+        d.workingHours is map &&
+        d.workingHours.keys().hasAll(['start', 'end', 'breakStart', 'breakEnd', 'daysOff']) &&
+        d.workingHours.keys().hasOnly(['start', 'end', 'breakStart', 'breakEnd', 'daysOff']) &&
+        d.workingHours.start is string && d.workingHours.start.size() <= 10 &&
+        d.workingHours.end is string && d.workingHours.end.size() <= 10 &&
+        d.workingHours.breakStart is string && d.workingHours.breakStart.size() <= 10 &&
+        d.workingHours.breakEnd is string && d.workingHours.breakEnd.size() <= 10 &&
+        d.workingHours.daysOff is list && d.workingHours.daysOff.size() <= 7 &&
+        d.skills is list && d.skills.size() <= 60 && (d.skills.size() == 0 || d.skills[0] is string) &&
+        d.photoUrl is string && d.photoUrl.size() <= 150000 &&
+        d.active is bool &&
+        d.payModel in ['commission', 'chair_rent', 'salary_plus_commission', 'fixed_per_service'] &&
+        d.commissionRate is number && d.commissionRate >= 0 && d.commissionRate <= 100 &&
+        d.serviceCommissionOverrides is map && d.serviceCommissionOverrides.keys().size() <= 80 &&
+        d.chairRentAmount is number && d.chairRentAmount >= 0 &&
+        d.chairRentFrequency in ['daily', 'weekly', 'monthly'] &&
+        d.baseSalary is number && d.baseSalary >= 0 &&
+        d.fixedPerServiceAmount is number && d.fixedPerServiceAmount >= 0 &&
         d.createdAt is timestamp &&
         d.updatedAt is timestamp;
     }
@@ -2466,6 +2579,121 @@ service cloud.firestore {
           incoming().updatedAt == request.time &&
           (isSuperAdmin() || (hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'viewReports'))));
         allow delete: if isSuperAdmin() || (isValidId(reportId) && hasActiveSubscription(businessId) && isBusinessOwner(businessId));
+      }
+
+      // Kinyozi Stage K1: Services & Price List (soft-delete only via active: false)
+      match /kinyoziServices/{serviceId} {
+        allow get: if isValidId(serviceId) && (isSuperAdmin() || canOperate(businessId));
+        allow list: if isSuperAdmin() || canOperate(businessId);
+        allow create: if isSignedIn() && isValidId(serviceId) && isValidKinyoziService(incoming()) &&
+          incoming().id == serviceId &&
+          incoming().businessId == businessId &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (isSuperAdmin() || (hasActiveSubscription(businessId) && (
+            isBusinessManagerOrOwner(businessId) ||
+            hasPermission(businessId, 'manageServices')
+          )));
+        allow update: if isSignedIn() && isValidId(serviceId) && isValidKinyoziService(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().businessId == existing().businessId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'category', 'price', 'durationMinutes', 'defaultCommissionRate',
+            'priceVaries', 'addons', 'active', 'updatedAt'
+          ]) &&
+          (isSuperAdmin() || (hasActiveSubscription(businessId) && (
+            isBusinessManagerOrOwner(businessId) ||
+            hasPermission(businessId, 'manageServices')
+          )));
+        allow delete: if false;
+      }
+
+      // Kinyozi Stage K1: Chairs / Stations Live Board (soft-delete only via active: false)
+      match /kinyoziChairs/{chairId} {
+        allow get: if isValidId(chairId) && (isSuperAdmin() || canOperate(businessId));
+        allow list: if isSuperAdmin() || canOperate(businessId);
+        allow create: if isSignedIn() && isValidId(chairId) && isValidKinyoziChair(incoming()) &&
+          incoming().id == chairId &&
+          incoming().businessId == businessId &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (isSuperAdmin() || (hasActiveSubscription(businessId) && (
+            isBusinessManagerOrOwner(businessId) ||
+            hasPermission(businessId, 'manageBarbers') ||
+            hasPermission(businessId, 'manageServices')
+          )));
+        allow update: if isSignedIn() && isValidId(chairId) && isValidKinyoziChair(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().businessId == existing().businessId &&
+          incoming().branchId == existing().branchId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (isSuperAdmin() || (hasActiveSubscription(businessId) && (
+            (
+              (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageBarbers') || hasPermission(businessId, 'manageServices')) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'name', 'chairType', 'status', 'assignedBarberId', 'assignedBarberName',
+                'currentCustomerName', 'currentServiceName', 'serviceStartedAt',
+                'notes', 'sortOrder', 'active', 'updatedAt'
+              ])
+            ) ||
+            (
+              (hasPermission(businessId, 'runQueue') || hasPermission(businessId, 'makeSales')) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'assignedBarberId', 'assignedBarberName',
+                'currentCustomerName', 'currentServiceName', 'serviceStartedAt',
+                'notes', 'updatedAt'
+              ])
+            )
+          )));
+        allow delete: if false;
+      }
+
+      // Kinyozi Stage K1: Barber Profiles & Pay Models (only manager/owner/manageBarbers can write; soft-delete only)
+      match /kinyoziBarbers/{barberId} {
+        allow get: if isValidId(barberId) && (isSuperAdmin() || (canOperate(businessId) && (
+          isBusinessManagerOrOwner(businessId) ||
+          hasPermission(businessId, 'manageBarbers') ||
+          hasPermission(businessId, 'makeSales') ||
+          hasPermission(businessId, 'runQueue') ||
+          hasPermission(businessId, 'manageAppointments') ||
+          existing().staffUid == request.auth.uid
+        )));
+        allow list: if isSuperAdmin() || (canOperate(businessId) && (
+          isBusinessManagerOrOwner(businessId) ||
+          hasPermission(businessId, 'manageBarbers') ||
+          hasPermission(businessId, 'makeSales') ||
+          hasPermission(businessId, 'runQueue') ||
+          hasPermission(businessId, 'manageAppointments') ||
+          existing().staffUid == request.auth.uid
+        ));
+        allow create: if isSignedIn() && isValidId(barberId) && isValidKinyoziBarber(incoming()) &&
+          incoming().id == barberId &&
+          incoming().businessId == businessId &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (isSuperAdmin() || (hasActiveSubscription(businessId) && (
+            isBusinessManagerOrOwner(businessId) ||
+            hasPermission(businessId, 'manageBarbers')
+          )));
+        allow update: if isSignedIn() && isValidId(barberId) && isValidKinyoziBarber(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().businessId == existing().businessId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'branchId', 'staffUid', 'name', 'phone', 'chairId', 'chairName',
+            'workingHours', 'skills', 'photoUrl', 'active', 'payModel',
+            'commissionRate', 'serviceCommissionOverrides', 'chairRentAmount',
+            'chairRentFrequency', 'baseSalary', 'fixedPerServiceAmount', 'updatedAt'
+          ]) &&
+          (isSuperAdmin() || (hasActiveSubscription(businessId) && (
+            isBusinessManagerOrOwner(businessId) ||
+            hasPermission(businessId, 'manageBarbers')
+          )));
+        allow delete: if false;
       }
     }
   }

@@ -2,10 +2,12 @@ import React, { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'rea
 import {
   Activity,
   AlertTriangle,
+  Armchair,
   BarChart3,
   Barcode,
   Building2,
   Calculator,
+  CalendarClock,
   Clock,
   CreditCard,
   Eye,
@@ -22,6 +24,7 @@ import {
   Printer,
   Receipt,
   RefreshCw,
+  Scissors,
   Settings,
   Shield,
   ShoppingBag,
@@ -52,6 +55,9 @@ import { CyberStationsPage } from '../pages/CyberStationsPage';
 import { CyberPackagesVouchersPage } from '../pages/CyberPackagesVouchersPage';
 import { PrintJobsPage } from '../pages/PrintJobsPage';
 import { CyberDashboardPage } from '../pages/CyberDashboardPage';
+import { KinyoziServicesPage } from '../pages/KinyoziServicesPage';
+import { KinyoziChairsPage } from '../pages/KinyoziChairsPage';
+import { KinyoziBarbersPage } from '../pages/KinyoziBarbersPage';
 import { CashierShiftsPage } from '../pages/CashierShiftsPage';
 import { CustomersPage } from '../pages/CustomersPage';
 import { SuppliersPage } from '../pages/SuppliersPage';
@@ -77,6 +83,9 @@ import {
   DatePresetId,
   DebtPayment,
   Expense,
+  KinyoziBarber,
+  KinyoziChair,
+  KinyoziService,
   PayrollNote,
   PrintJob,
   Product,
@@ -160,6 +169,9 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
   const [cyberVouchers, setCyberVouchers] = useState<CyberVoucher[]>([]);
   const [walletTransactions, setWalletTransactions] = useState<WalletTransaction[]>([]);
   const [printJobs, setPrintJobs] = useState<PrintJob[]>([]);
+  const [kinyoziServices, setKinyoziServices] = useState<KinyoziService[]>([]);
+  const [kinyoziChairs, setKinyoziChairs] = useState<KinyoziChair[]>([]);
+  const [kinyoziBarbers, setKinyoziBarbers] = useState<KinyoziBarber[]>([]);
   const [fixingTotals, setFixingTotals] = useState(false);
   const lastSummaryRetryKeyRef = useRef<string>('');
 
@@ -167,6 +179,14 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
     member?.role === 'owner' || member?.role === 'manager' || !!adminViewBusinessId;
   const bizType = business?.type || 'shop';
   const isCyberEnabled = bizType === 'cyber' || Boolean(business?.settings.cyberEnabled);
+  const isKinyoziChairsEnabled =
+    bizType === 'kinyozi' && business?.settings.kinyoziChairsEnabled !== false;
+  const canReadKinyoziBarbers =
+    isManagerOrOwner ||
+    Boolean(permissions.manageBarbers) ||
+    permissions.makeSales ||
+    Boolean(permissions.runQueue) ||
+    Boolean(permissions.manageAppointments);
   const canRunCyberSessions =
     isManagerOrOwner || Boolean(permissions.runSessions) || permissions.makeSales;
   const canManageCyber = isManagerOrOwner || Boolean(permissions.manageCyber);
@@ -181,11 +201,12 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
       colName: string,
       setter: React.Dispatch<React.SetStateAction<T[]>>,
       maxRows = 100,
-      orderField = 'createdAt'
+      orderField = 'createdAt',
+      orderDir: 'asc' | 'desc' = 'desc'
     ) => {
       const q = query(
         collection(db, 'businesses', bizId, colName),
-        orderBy(orderField, 'desc'),
+        orderBy(orderField, orderDir),
         limit(maxRows)
       );
       const unsub = onSnapshot(
@@ -274,15 +295,25 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
       }
     }
 
+    if (bizType === 'kinyozi') {
+      subscribeCol<KinyoziService>('kinyoziServices', setKinyoziServices, 150, 'name', 'asc');
+      subscribeCol<KinyoziChair>('kinyoziChairs', setKinyoziChairs, 100, 'sortOrder', 'asc');
+      if (canReadKinyoziBarbers) {
+        subscribeCol<KinyoziBarber>('kinyoziBarbers', setKinyoziBarbers, 100);
+      }
+    }
+
     return () => {
       for (const u of unsubs) u();
     };
   }, [
     user,
     business?.id,
+    bizType,
     isLocked,
     isManagerOrOwner,
     isCyberEnabled,
+    canReadKinyoziBarbers,
     canRunCyberSessions,
     canManageCyber,
     permissions.manageStock,
@@ -351,8 +382,9 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
   const hasCatalogItems = useMemo(
     () =>
       products.some((p) => p.branchId === activeBranchId && p.active) ||
-      services.some((s) => s.active),
-    [products, services, activeBranchId]
+      services.some((s) => s.active) ||
+      kinyoziServices.some((s) => s.active),
+    [products, services, kinyoziServices, activeBranchId]
   );
 
   // Auto-open first-run onboarding once per session if owner has not completed or dismissed setup
@@ -492,6 +524,36 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
         { id: 'reports', label: 'Reports', icon: BarChart3, show: isManagerOrOwner || permissions.viewReports },
         { id: 'settings', label: 'Settings', icon: Settings, show: canManageSettings }
       );
+    } else if (bizType === 'kinyozi') {
+      items.push(
+        { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, show: true },
+        { id: 'pos', label: 'Quick Sale (POS)', icon: ShoppingBag, show: permissions.makeSales },
+        {
+          id: 'kinyozi-chairs',
+          label: 'Chairs & Stations',
+          icon: Armchair,
+          show: isKinyoziChairsEnabled,
+        },
+        {
+          id: 'kinyozi-services',
+          label: 'Services & Price List',
+          icon: Scissors,
+          show: true,
+        },
+        {
+          id: 'kinyozi-barbers',
+          label: 'Barbers & Commissions',
+          icon: UserCheck,
+          show: isManagerOrOwner || Boolean(permissions.manageBarbers),
+        },
+        { id: 'customers', label: 'Customers & Debts', icon: Users, show: canViewCustomers },
+        { id: 'inventory', label: 'Products & Stock', icon: Package, show: permissions.manageStock },
+        { id: 'sales', label: 'Sales History', icon: Receipt, show: canViewSalesHistory },
+        { id: 'suppliers', label: 'Suppliers & POs', icon: Truck, show: canViewSuppliers },
+        { id: 'expenses', label: 'Expenses', icon: Wallet, show: canViewExpenses },
+        { id: 'reports', label: 'Reports', icon: BarChart3, show: isManagerOrOwner || permissions.viewReports },
+        { id: 'settings', label: 'Settings', icon: Settings, show: canManageSettings }
+      );
     } else {
       // SHOP
       items.push(
@@ -541,10 +603,12 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
   }, [
     bizType,
     isCyberEnabled,
+    isKinyoziChairsEnabled,
     canRunCyberSessions,
     canManageCyber,
     permissions.makeSales,
     permissions.manageStock,
+    permissions.manageBarbers,
     permissions.viewReports,
     canViewSalesHistory,
     canViewCustomers,
@@ -563,12 +627,30 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
     return items.filter((i) => i.show);
   }, [isManagerOrOwner]);
 
-  const comingSoonItems: Array<{
-    id: string;
-    label: string;
-    icon: React.ComponentType<{ className?: string }>;
-    show: boolean;
-  }> = [];
+  const comingSoonItems = useMemo(() => {
+    if (bizType !== 'kinyozi') {
+      return [] as Array<{
+        id: string;
+        label: string;
+        icon: React.ComponentType<{ className?: string }>;
+        show: boolean;
+      }>;
+    }
+    return [
+      {
+        id: 'kinyozi-queue',
+        label: 'Walk-in Queue (Stage K2)',
+        icon: Clock,
+        show: isManagerOrOwner || Boolean(permissions.runQueue),
+      },
+      {
+        id: 'kinyozi-appointments',
+        label: 'Appointments (Stage K3)',
+        icon: CalendarClock,
+        show: isManagerOrOwner || Boolean(permissions.manageAppointments),
+      },
+    ].filter((i) => i.show);
+  }, [bizType, isManagerOrOwner, permissions.runQueue, permissions.manageAppointments]);
 
   const handleOpenReport = (report: ReportId, preset?: DatePresetId) => {
     if (!(isManagerOrOwner || permissions.viewReports)) return;
@@ -583,12 +665,19 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
     const preferredOrder =
       bizType === 'cyber'
         ? ['cyber-stations', 'pos', 'print-jobs', 'cyber-dashboard']
+        : bizType === 'kinyozi'
+        ? [
+            'dashboard',
+            'pos',
+            isKinyoziChairsEnabled ? 'kinyozi-chairs' : 'sales',
+            'kinyozi-services',
+          ]
         : ['dashboard', 'pos', 'inventory', 'sales'];
     const picked = preferredOrder
       .map((id) => allActiveNav.find((n) => n.id === id))
       .filter((n): n is NonNullable<typeof n> => Boolean(n));
     return picked.length >= 2 ? picked.slice(0, 4) : allActiveNav.slice(0, 4);
-  }, [bizType, allActiveNav]);
+  }, [bizType, isKinyoziChairsEnabled, allActiveNav]);
 
   const inventoryInitialTab: InventoryTabId =
     activeTab === 'inv-categories'
@@ -1018,11 +1107,42 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
               expenses={expenses}
               customers={customers}
               suppliers={suppliers}
+              kinyoziServicesCount={kinyoziServices.filter((s) => s.active).length}
+              kinyoziChairsCount={
+                kinyoziChairs.filter((c) => c.active && c.branchId === activeBranchId).length
+              }
+              kinyoziBarbersCount={
+                kinyoziBarbers.filter((b) => b.active && b.branchId === activeBranchId).length
+              }
               onNavigate={setActiveTab}
               onOpenReport={isManagerOrOwner || permissions.viewReports ? handleOpenReport : undefined}
               onResumeOnboarding={() => setOnboardingOpen(true)}
             />
           )}
+
+          {activeTab === 'kinyozi-chairs' && bizType === 'kinyozi' && (
+            <KinyoziChairsPage
+              chairs={kinyoziChairs}
+              barbers={kinyoziBarbers}
+              services={kinyoziServices}
+              onNavigate={setActiveTab}
+            />
+          )}
+
+          {activeTab === 'kinyozi-services' && bizType === 'kinyozi' && (
+            <KinyoziServicesPage services={kinyoziServices} />
+          )}
+
+          {activeTab === 'kinyozi-barbers' &&
+            bizType === 'kinyozi' &&
+            (isManagerOrOwner || Boolean(permissions.manageBarbers)) && (
+              <KinyoziBarbersPage
+                barbers={kinyoziBarbers}
+                chairs={kinyoziChairs}
+                services={kinyoziServices}
+                members={members}
+              />
+            )}
 
           {activeTab === 'pos' && permissions.makeSales && (
             <POSPage

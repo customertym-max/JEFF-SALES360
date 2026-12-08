@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Armchair,
   ArrowUpRight,
   Building2,
   Calculator,
@@ -12,10 +13,12 @@ import {
   Package,
   Printer,
   Receipt,
+  Scissors,
   ShieldCheck,
   ShoppingBag,
   TrendingUp,
   Truck,
+  UserCheck,
   Users,
   Wallet,
 } from 'lucide-react';
@@ -72,6 +75,9 @@ export const DashboardPage: React.FC<{
   expenses?: Expense[];
   customers?: Customer[];
   suppliers?: Supplier[];
+  kinyoziServicesCount?: number;
+  kinyoziChairsCount?: number;
+  kinyoziBarbersCount?: number;
   onNavigate: (tab: string) => void;
   onOpenReport?: (report: ReportId, preset?: DatePresetId) => void;
   onResumeOnboarding?: () => void;
@@ -86,6 +92,9 @@ export const DashboardPage: React.FC<{
   expenses = [],
   customers = [],
   suppliers = [],
+  kinyoziServicesCount = 0,
+  kinyoziChairsCount = 0,
+  kinyoziBarbersCount = 0,
   onNavigate,
   onOpenReport,
   onResumeOnboarding,
@@ -328,7 +337,8 @@ export const DashboardPage: React.FC<{
     const step3 =
       Boolean(business?.settings.onboardingCatalogStarted) ||
       branchProductsCount > 0 ||
-      services.length > 0;
+      services.length > 0 ||
+      kinyoziServicesCount > 0;
     const completedCount = [step1, step2, step3].filter(Boolean).length;
     const allDone = completedCount === 3;
     return {
@@ -343,7 +353,14 @@ export const DashboardPage: React.FC<{
         !allDone &&
         !business?.settings.onboardingDismissed,
     };
-  }, [business?.settings, branchProductsCount, services.length, member?.role, adminViewBusinessId]);
+  }, [
+    business?.settings,
+    branchProductsCount,
+    services.length,
+    kinyoziServicesCount,
+    member?.role,
+    adminViewBusinessId,
+  ]);
 
   const handleDismissChecklist = async () => {
     if (!business || !user || dismissingChecklist) return;
@@ -416,7 +433,11 @@ export const DashboardPage: React.FC<{
                 className="inline-flex items-center gap-2 rounded-xl bg-green-600 hover:bg-green-700 text-white px-5 py-3 text-sm font-bold min-h-[48px]"
               >
                 <ShoppingBag className="w-4 h-4" />
-                {business?.type === 'cyber' ? 'Open Quick Bill' : 'Open POS'}
+                {business?.type === 'cyber'
+                  ? 'Open Quick Bill'
+                  : business?.type === 'kinyozi'
+                  ? 'Open Quick Sale'
+                  : 'Open POS'}
               </button>
             )}
             <button
@@ -604,6 +625,8 @@ export const DashboardPage: React.FC<{
                 label:
                   business?.type === 'cyber'
                     ? '3. Add cyber services or products'
+                    : business?.type === 'kinyozi'
+                    ? '3. Load Kinyozi price list & barbers'
                     : '3. Add your first products or CSV',
               },
             ].map((step) => (
@@ -929,7 +952,11 @@ export const DashboardPage: React.FC<{
           <div className="flex items-center justify-between">
             <div>
               <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                Top 5 {business?.type === 'cyber' ? 'Services & Items' : 'Selling Products'} (30d)
+                Top 5{' '}
+                {business?.type === 'cyber' || business?.type === 'kinyozi'
+                  ? 'Services & Items'
+                  : 'Selling Products'}{' '}
+                (30d)
               </h3>
               <p className="text-xs text-slate-500">Ranked by total KES revenue</p>
             </div>
@@ -995,7 +1022,11 @@ export const DashboardPage: React.FC<{
               >
                 <span className="inline-flex items-center gap-2">
                   <ShoppingBag className="w-4 h-4 text-green-600" />
-                  {business?.type === 'cyber' ? 'Open Quick Bill POS' : 'Open Point of Sale'}
+                  {business?.type === 'cyber'
+                    ? 'Open Quick Bill POS'
+                    : business?.type === 'kinyozi'
+                    ? 'Open Quick Sale POS'
+                    : 'Open Point of Sale'}
                 </span>
                 <ArrowUpRight className="w-4 h-4 text-slate-400" />
               </button>
@@ -1025,6 +1056,47 @@ export const DashboardPage: React.FC<{
                 </span>
                 <ArrowUpRight className="w-4 h-4 text-slate-400" />
               </button>
+            )}
+            {business?.type === 'kinyozi' && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('kinyozi-services')}
+                  className="flex items-center justify-between rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-3 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 min-h-[44px]"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Scissors className="w-4 h-4 text-blue-900 dark:text-blue-400" />
+                    Services &amp; Price List ({kinyoziServicesCount})
+                  </span>
+                  <ArrowUpRight className="w-4 h-4 text-slate-400" />
+                </button>
+                {business?.settings.kinyoziChairsEnabled !== false && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('kinyozi-chairs')}
+                    className="flex items-center justify-between rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-3 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 min-h-[44px]"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <Armchair className="w-4 h-4 text-blue-900 dark:text-blue-400" />
+                      Chairs &amp; Stations ({kinyoziChairsCount})
+                    </span>
+                    <ArrowUpRight className="w-4 h-4 text-slate-400" />
+                  </button>
+                )}
+                {(isManagerOrOwner || Boolean(permissions.manageBarbers)) && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('kinyozi-barbers')}
+                    className="flex items-center justify-between rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-3 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 min-h-[44px]"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <UserCheck className="w-4 h-4 text-blue-900 dark:text-blue-400" />
+                      Barbers &amp; Pay Models ({kinyoziBarbersCount})
+                    </span>
+                    <ArrowUpRight className="w-4 h-4 text-slate-400" />
+                  </button>
+                )}
+              </>
             )}
             {business?.type === 'supermarket' && (
               <button

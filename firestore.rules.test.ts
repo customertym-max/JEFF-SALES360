@@ -24,6 +24,12 @@ function makeDefaultPermissions(overrides: Record<string, boolean> = {}) {
     manageCustomersSuppliers: false,
     manageCyber: false,
     runSessions: false,
+    manageServices: false,
+    runQueue: false,
+    manageAppointments: false,
+    manageBarbers: false,
+    viewOwnEarnings: false,
+    makeSalesForOthers: false,
     ...overrides,
   };
 }
@@ -36,6 +42,10 @@ describe('Firestore Security Rules Invariants (Static & Emulator)', () => {
     expect(rules).toContain('match /adminAuditLogs/{logId}');
     expect(rules).toContain('match /errorLogs/{logId}');
     expect(rules).toContain('match /closureRequests/{businessId}');
+    expect(rules).toContain('match /kinyoziServices/{serviceId}');
+    expect(rules).toContain('match /kinyoziChairs/{chairId}');
+    expect(rules).toContain('match /kinyoziBarbers/{barberId}');
+    expect(rules).toContain("'kinyozi'");
     expect(rules).toContain('hasActiveSubscription(businessId)');
   });
 });
@@ -658,5 +668,202 @@ describe.runIf(Boolean(EMULATOR_HOST))('Firestore Rules Emulator Suite (@firebas
       })
     );
   });
+
+  it('enforces Kinyozi Stage K1 business isolation, RBAC (attendant cannot alter barber pay/commission), and soft-delete rules', async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const adminDb = ctx.firestore();
+      const now = Timestamp.now();
+      const future = Timestamp.fromMillis(Date.now() + 7 * 86400_000);
+
+      await setDoc(doc(adminDb, 'businesses', 'biz_kinyozi'), {
+        id: 'biz_kinyozi',
+        name: 'Royal Cuts Kinyozi',
+        type: 'kinyozi',
+        location: 'Westlands, Nairobi',
+        phone: '+254711998877',
+        email: 'owner@royalcuts.ke',
+        kraPin: '',
+        logoUrl: '',
+        ownerUid: 'owner_k',
+        settings: {
+          vatRate: 16,
+          vatEnabled: false,
+          currency: 'KES',
+          receiptFooter: 'Looking sharp!',
+          paperSize: '80mm',
+          cyberEnabled: false,
+          paymentMethods: ['Cash', 'M-Pesa'],
+          units: ['service', 'pcs'],
+          kinyoziChairsEnabled: true,
+          kinyoziDefaultPayModel: 'commission',
+          kinyoziDefaultCommissionRate: 40,
+          kinyoziOpeningTime: '08:00',
+          kinyoziClosingTime: '21:00',
+          kinyoziWorkingDays: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'],
+        },
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      await setDoc(doc(adminDb, 'businesses', 'biz_kinyozi', 'subscription', 'current'), {
+        businessId: 'biz_kinyozi',
+        status: 'active',
+        trialEndsAt: future,
+        currentPeriodStart: now,
+        currentPeriodEnd: future,
+        manualLocked: false,
+        createdAt: now,
+        updatedAt: now,
+        updatedBy: 'super_1',
+      });
+
+      await setDoc(doc(adminDb, 'businesses', 'biz_kinyozi', 'members', 'owner_k'), {
+        uid: 'owner_k',
+        businessId: 'biz_kinyozi',
+        name: 'Owner K',
+        email: 'owner@royalcuts.ke',
+        phone: '+254711998877',
+        role: 'owner',
+        active: true,
+        branchId: 'br_k1',
+        permissions: makeDefaultPermissions({
+          makeSales: true,
+          manageServices: true,
+          manageBarbers: true,
+          runQueue: true,
+        }),
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      await setDoc(doc(adminDb, 'businesses', 'biz_kinyozi', 'members', 'attendant_k'), {
+        uid: 'attendant_k',
+        businessId: 'biz_kinyozi',
+        name: 'Barber Staff',
+        email: 'barber@royalcuts.ke',
+        phone: '+254722887766',
+        role: 'attendant',
+        active: true,
+        branchId: 'br_k1',
+        permissions: makeDefaultPermissions({
+          makeSales: true,
+          runQueue: true,
+          viewOwnEarnings: true,
+        }),
+        createdAt: now,
+        updatedAt: now,
+      });
+    });
+
+    const ownerDb = testEnv.authenticatedContext('owner_k', { email: 'owner@royalcuts.ke', email_verified: true }).firestore();
+    const attendantDb = testEnv.authenticatedContext('attendant_k', { email: 'barber@royalcuts.ke', email_verified: true }).firestore();
+    const outsiderDb = testEnv.authenticatedContext('owner_1', { email: 'owner1@shop.ke', email_verified: true }).firestore();
+
+    // Owner creates service, chair, barber
+    await assertSucceeds(
+      setDoc(doc(ownerDb, 'businesses', 'biz_kinyozi', 'kinyoziServices', 'ksrv_fade'), {
+        id: 'ksrv_fade',
+        businessId: 'biz_kinyozi',
+        name: 'Skin Fade',
+        category: 'Haircuts',
+        price: 400,
+        durationMinutes: 40,
+        defaultCommissionRate: null,
+        priceVaries: false,
+        addons: [{ id: 'add_wash', name: 'Hair Wash', price: 100, durationMinutes: 10 }],
+        active: true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    await assertSucceeds(
+      setDoc(doc(ownerDb, 'businesses', 'biz_kinyozi', 'kinyoziChairs', 'kchr_1'), {
+        id: 'kchr_1',
+        businessId: 'biz_kinyozi',
+        branchId: 'br_k1',
+        name: 'Chair 1',
+        chairType: 'Barber Chair',
+        status: 'free',
+        assignedBarberId: '',
+        assignedBarberName: '',
+        currentCustomerName: '',
+        currentServiceName: '',
+        serviceStartedAt: '',
+        notes: '',
+        sortOrder: 1,
+        active: true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    await assertSucceeds(
+      setDoc(doc(ownerDb, 'businesses', 'biz_kinyozi', 'kinyoziBarbers', 'kbrb_1'), {
+        id: 'kbrb_1',
+        businessId: 'biz_kinyozi',
+        branchId: 'br_k1',
+        staffUid: 'attendant_k',
+        name: 'Juma Mwangi',
+        phone: '+254722887766',
+        chairId: 'kchr_1',
+        chairName: 'Chair 1',
+        workingHours: {
+          start: '08:00',
+          end: '20:00',
+          breakStart: '13:00',
+          breakEnd: '14:00',
+          daysOff: ['Sun'],
+        },
+        skills: ['ksrv_fade'],
+        photoUrl: '',
+        active: true,
+        payModel: 'commission',
+        commissionRate: 40,
+        serviceCommissionOverrides: {},
+        chairRentAmount: 0,
+        chairRentFrequency: 'daily',
+        baseSalary: 0,
+        fixedPerServiceAmount: 0,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    // Attendant can toggle chair live status on board, but CANNOT alter barber payModel/commissionRate or edit services
+    await assertSucceeds(
+      updateDoc(doc(attendantDb, 'businesses', 'biz_kinyozi', 'kinyoziChairs', 'kchr_1'), {
+        status: 'busy',
+        assignedBarberId: 'kbrb_1',
+        assignedBarberName: 'Juma Mwangi',
+        currentCustomerName: 'Walk-in',
+        currentServiceName: 'Skin Fade',
+        serviceStartedAt: '2026-12-08T09:00:00.000Z',
+        updatedAt: serverTimestamp(),
+      })
+    );
+    await assertFails(
+      updateDoc(doc(attendantDb, 'businesses', 'biz_kinyozi', 'kinyoziBarbers', 'kbrb_1'), {
+        commissionRate: 80,
+        updatedAt: serverTimestamp(),
+      })
+    );
+    await assertFails(
+      updateDoc(doc(attendantDb, 'businesses', 'biz_kinyozi', 'kinyoziServices', 'ksrv_fade'), {
+        price: 10,
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    // Soft delete only: hard delete fails even for owner
+    await assertFails(deleteDoc(doc(ownerDb, 'businesses', 'biz_kinyozi', 'kinyoziServices', 'ksrv_fade')));
+    await assertFails(deleteDoc(doc(ownerDb, 'businesses', 'biz_kinyozi', 'kinyoziChairs', 'kchr_1')));
+    await assertFails(deleteDoc(doc(ownerDb, 'businesses', 'biz_kinyozi', 'kinyoziBarbers', 'kbrb_1')));
+
+    // Cross-tenant isolation
+    await assertFails(getDoc(doc(outsiderDb, 'businesses', 'biz_kinyozi', 'kinyoziServices', 'ksrv_fade')));
+    await assertFails(getDoc(doc(outsiderDb, 'businesses', 'biz_kinyozi', 'kinyoziBarbers', 'kbrb_1')));
+  });
 });
+
 

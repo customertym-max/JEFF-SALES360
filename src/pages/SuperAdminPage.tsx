@@ -933,6 +933,7 @@ export const SuperAdminPage: React.FC<{
                   <option value="shop">Shop</option>
                   <option value="cyber">Cyber Cafe</option>
                   <option value="supermarket">Supermarket</option>
+                  <option value="kinyozi">Kinyozi / Barbershop</option>
                 </select>
               </div>
 

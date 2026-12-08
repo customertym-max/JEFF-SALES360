@@ -82,7 +82,7 @@
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
         "name": { "type": "string", "maxLength": 150 },
-        "type": { "type": "string", "enum": ["shop", "cyber", "supermarket"] },
+        "type": { "type": "string", "enum": ["shop", "cyber", "supermarket", "kinyozi"] },
         "location": { "type": "string", "maxLength": 200 },
         "phone": { "type": "string", "maxLength": 30 },
         "email": { "type": "string", "maxLength": 200 },
@@ -966,6 +966,79 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "businessId", "businessName", "requestedByUid", "requestedByName", "reason", "lastExportedAt", "status", "confirmedByUid", "confirmedAt", "createdAt", "updatedAt"]
+    },
+    "KinyoziService": {
+      "title": "KinyoziService",
+      "description": "Barbershop/salon service price list item with duration, default commission override, and add-ons.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 120 },
+        "category": { "type": "string", "maxLength": 80 },
+        "price": { "type": "number" },
+        "durationMinutes": { "type": "number" },
+        "defaultCommissionRate": { "type": ["number", "null"] },
+        "priceVaries": { "type": "boolean" },
+        "addons": { "type": "array" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "name", "category", "price", "durationMinutes", "defaultCommissionRate", "priceVaries", "addons", "active", "createdAt", "updatedAt"]
+    },
+    "KinyoziChair": {
+      "title": "KinyoziChair",
+      "description": "Barbershop chair or styling station with live status and elapsed service tracking.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 60 },
+        "chairType": { "type": "string", "enum": ["Barber Chair", "Wash Basin", "Styling Station", "VIP Booth", "Other"] },
+        "status": { "type": "string", "enum": ["free", "busy", "reserved", "out_of_service"] },
+        "assignedBarberId": { "type": "string", "maxLength": 128 },
+        "assignedBarberName": { "type": "string", "maxLength": 120 },
+        "currentCustomerName": { "type": "string", "maxLength": 120 },
+        "currentServiceName": { "type": "string", "maxLength": 120 },
+        "serviceStartedAt": { "type": "string", "maxLength": 40 },
+        "notes": { "type": "string", "maxLength": 240 },
+        "sortOrder": { "type": "number" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "branchId", "name", "chairType", "status", "assignedBarberId", "assignedBarberName", "currentCustomerName", "currentServiceName", "serviceStartedAt", "notes", "sortOrder", "active", "createdAt", "updatedAt"]
+    },
+    "KinyoziBarber": {
+      "title": "KinyoziBarber",
+      "description": "Barber/stylist profile with assigned chair, working hours, skills, and pay model configuration.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "staffUid": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "chairId": { "type": "string", "maxLength": 128 },
+        "chairName": { "type": "string", "maxLength": 60 },
+        "workingHours": { "type": "object" },
+        "skills": { "type": "array" },
+        "photoUrl": { "type": "string", "maxLength": 150000 },
+        "active": { "type": "boolean" },
+        "payModel": { "type": "string", "enum": ["commission", "chair_rent", "salary_plus_commission", "fixed_per_service"] },
+        "commissionRate": { "type": "number" },
+        "serviceCommissionOverrides": { "type": "object" },
+        "chairRentAmount": { "type": "number" },
+        "chairRentFrequency": { "type": "string", "enum": ["daily", "weekly", "monthly"] },
+        "baseSalary": { "type": "number" },
+        "fixedPerServiceAmount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "branchId", "staffUid", "name", "phone", "chairId", "chairName", "workingHours", "skills", "photoUrl", "active", "payModel", "commissionRate", "serviceCommissionOverrides", "chairRentAmount", "chairRentFrequency", "baseSalary", "fixedPerServiceAmount", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -1140,6 +1213,18 @@
     "/closureRequests/{businessId}": {
       "schema": { "$ref": "#/entities/ClosureRequest" },
       "description": "Owner-initiated business account closure requests awaiting super admin confirmation."
+    },
+    "/businesses/{businessId}/kinyoziServices/{serviceId}": {
+      "schema": { "$ref": "#/entities/KinyoziService" },
+      "description": "Kinyozi barbershop & salon service price list."
+    },
+    "/businesses/{businessId}/kinyoziChairs/{chairId}": {
+      "schema": { "$ref": "#/entities/KinyoziChair" },
+      "description": "Kinyozi barbershop chairs and live status board."
+    },
+    "/businesses/{businessId}/kinyoziBarbers/{barberId}": {
+      "schema": { "$ref": "#/entities/KinyoziBarber" },
+      "description": "Kinyozi barbers/stylists, schedules, skills, and pay models."
     }
   }
 }

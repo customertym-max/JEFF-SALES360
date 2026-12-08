@@ -61,7 +61,7 @@ export const registerSchema = z
   .object({
     fullName: z.string().trim().min(2, 'Full name is required').max(120),
     businessName: z.string().trim().min(2, 'Business name is required').max(150),
-    businessType: z.enum(['shop', 'cyber', 'supermarket']),
+    businessType: z.enum(['shop', 'cyber', 'supermarket', 'kinyozi']),
     phone: z
       .string()
       .trim()
@@ -97,7 +97,7 @@ export const staffSignupSchema = z
 
 export const businessOnboardingSchema = z.object({
   name: z.string().trim().min(2, 'Business name is required').max(150),
-  type: z.enum(['shop', 'cyber', 'supermarket']),
+  type: z.enum(['shop', 'cyber', 'supermarket', 'kinyozi']),
   location: z.string().trim().min(2, 'Location is required').max(200),
   phone: z
     .string()
@@ -291,6 +291,59 @@ export const dailyClosingReportSchema = z.object({
   date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/, 'Enter a valid date (YYYY-MM-DD)'),
   countedCash: z.coerce.number().min(0, 'Counted cash cannot be negative'),
   notes: z.string().trim().max(400).optional().default(''),
+});
+
+export const kinyoziServiceAddonSchema = z.object({
+  id: z.string().trim().min(1).max(128),
+  name: z.string().trim().min(1, 'Add-on name is required').max(80),
+  price: z.coerce.number().min(0, 'Add-on price cannot be negative'),
+  durationMinutes: z.coerce.number().int().min(0, 'Duration cannot be negative').max(480),
+});
+
+export const kinyoziServiceSchema = z.object({
+  name: z.string().trim().min(1, 'Service name is required').max(120),
+  category: z.string().trim().min(1, 'Category is required').max(80),
+  price: z.coerce.number().min(0, 'Price cannot be negative'),
+  durationMinutes: z.coerce.number().int().min(1, 'Duration must be at least 1 minute').max(720),
+  defaultCommissionRate: z
+    .union([z.coerce.number().min(0, 'Rate must be 0–100%').max(100, 'Rate must be 0–100%'), z.null()])
+    .default(null),
+  priceVaries: z.boolean().default(false),
+  addons: z.array(kinyoziServiceAddonSchema).max(20).default([]),
+});
+
+export const kinyoziChairSchema = z.object({
+  name: z.string().trim().min(1, 'Chair name is required').max(60),
+  chairType: z
+    .enum(['Barber Chair', 'Wash Basin', 'Styling Station', 'VIP Booth', 'Other'])
+    .default('Barber Chair'),
+  notes: z.string().trim().max(240).optional().default(''),
+});
+
+export const bulkKinyoziChairsSchema = z.object({
+  prefix: z.string().trim().min(1, 'Prefix is required (e.g. Chair)').max(24),
+  startNum: z.coerce.number().int().min(1, 'Start number must be at least 1').max(200),
+  endNum: z.coerce.number().int().min(1).max(200),
+  chairType: z
+    .enum(['Barber Chair', 'Wash Basin', 'Styling Station', 'VIP Booth', 'Other'])
+    .default('Barber Chair'),
+});
+
+export const kinyoziBarberSchema = z.object({
+  name: z.string().trim().min(2, 'Barber name is required').max(120),
+  phone: z
+    .string()
+    .trim()
+    .refine((v) => v === '' || normalizeKenyanPhone(v) !== null, {
+      message: 'Enter a valid Kenyan phone number (07XX or 01XX) or leave blank',
+    })
+    .default(''),
+  payModel: z.enum(['commission', 'chair_rent', 'salary_plus_commission', 'fixed_per_service']),
+  commissionRate: z.coerce.number().min(0, 'Commission must be 0–100%').max(100, 'Commission must be 0–100%'),
+  chairRentAmount: z.coerce.number().min(0, 'Rent amount cannot be negative'),
+  chairRentFrequency: z.enum(['daily', 'weekly', 'monthly']).default('daily'),
+  baseSalary: z.coerce.number().min(0, 'Base salary cannot be negative'),
+  fixedPerServiceAmount: z.coerce.number().min(0, 'Fixed rate cannot be negative'),
 });
 
 export function mapOperationErrorToMessage(

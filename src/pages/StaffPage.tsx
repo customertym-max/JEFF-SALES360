@@ -33,9 +33,20 @@ import {
   saveStaffHRProfile,
   saveStaffMember,
 } from '../services/firestoreService';
+import { SaveErrorBanner } from '../components/SaveErrorBanner';
+import {
+  CORE_PERMISSION_DEFINITIONS,
+  CYBER_PERMISSION_DEFINITIONS,
+  KINYOZI_PERMISSION_DEFINITIONS,
+  PermissionDefinition,
+  ROLE_TEMPLATES,
+  resolvePermissions,
+  RoleTemplateId,
+  serializePermissions,
+} from '../utils/permissions';
+import { handleSaveFailure, SaveErrorState } from '../utils/safeSave';
 import {
   attendanceCorrectionSchema,
-  mapOperationErrorToMessage,
   payrollNoteSchema,
   staffHRSchema,
   staffSchema,
@@ -44,8 +55,6 @@ import {
   AttendanceRecord,
   BranchSchedule,
   BusinessMember,
-  DEFAULT_ATTENDANT_PERMISSIONS,
-  DEFAULT_MANAGER_PERMISSIONS,
   formatKES,
   PayrollNote,
   Sale,
@@ -54,19 +63,6 @@ import {
   StaffInvite,
   StaffPermissions,
 } from '../types';
-
-const PERMISSION_LABELS: Array<{ key: keyof StaffPermissions; label: string }> = [
-  { key: 'makeSales', label: 'Make POS & Cyber Sales' },
-  { key: 'editPrices', label: 'Edit Item Prices at POS' },
-  { key: 'giveDiscounts', label: 'Give Discounts' },
-  { key: 'voidSales', label: 'Void / Refund Sales' },
-  { key: 'manageStock', label: 'Manage Stock & Inventory' },
-  { key: 'viewReports', label: 'View Financial Reports' },
-  { key: 'manageExpenses', label: 'Manage Expenses' },
-  { key: 'manageCustomersSuppliers', label: 'Manage Customers & Suppliers' },
-  { key: 'manageCyber', label: 'Manage Cyber Stations & Packages' },
-  { key: 'runSessions', label: 'Run Cyber Sessions & Print Jobs' },
-];
 
 type StaffTab = 'staff' | 'invites' | 'attendance' | 'schedule' | 'payroll' | 'performance';
 
@@ -103,11 +99,12 @@ export const StaffPage: React.FC<{
   branchSchedules = [],
   payrollNotes = [],
 }) => {
-  const { business, branches, activeBranchId, user, member } = useAuth();
+  const { business, branches, activeBranchId, user, member, permissions } = useAuth();
   const { showToast } = useToast();
 
   const isOwner = member?.role === 'owner';
   const isManagerOrOwner = isOwner || member?.role === 'manager';
+  const canManageStaff = isManagerOrOwner || Boolean(permissions.manageStaff);
 
   const [tab, setTab] = useState<StaffTab>('staff');
 
@@ -118,15 +115,20 @@ export const StaffPage: React.FC<{
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
   const [role, setRole] = useState<'manager' | 'attendant'>('attendant');
+  const [selectedTemplate, setSelectedTemplate] = useState<RoleTemplateId | 'custom'>('attendant');
   const [branchId, setBranchId] = useState(activeBranchId);
   const [active, setActive] = useState(true);
-  const [perms, setPerms] = useState<StaffPermissions>(DEFAULT_ATTENDANT_PERMISSIONS);
+  const [perms, setPerms] = useState<StaffPermissions>(() => serializePermissions(null, 'attendant'));
   const [idNumber, setIdNumber] = useState('');
   const [payType, setPayType] = useState<'monthly' | 'daily'>('monthly');
   const [payRate, setPayRate] = useState('0');
   const [startDate, setStartDate] = useState('');
   const [hrNotes, setHrNotes] = useState('');
   const [saving, setSaving] = useState(false);
+  const [modalError, setModalError] = useState<SaveErrorState | null>(null);
+  const [pageError, setPageError] = useState<SaveErrorState | null>(null);
+  const [correctionError, setCorrectionError] = useState<SaveErrorState | null>(null);
+  const [noteError, setNoteError] = useState<SaveErrorState | null>(null);
 
   // Deactivate Confirmation Modal
   const [deactivateTarget, setDeactivateTarget] = useState<BusinessMember | null>(null);
@@ -157,11 +159,35 @@ export const StaffPage: React.FC<{
   // Performance tab state
   const [perfRange, setPerfRange] = useState<'today' | '7d' | '30d' | 'all'>('30d');
 
+  const availablePermissionDefs: PermissionDefinition[] = useMemo(() => {
+    const isCyber = business?.type === 'cyber' || Boolean(business?.settings?.cyberEnabled);
+    if (business?.type === 'kinyozi') {
+      return [
+        ...CORE_PERMISSION_DEFINITIONS,
+        ...KINYOZI_PERMISSION_DEFINITIONS,
+        ...(isCyber ? CYBER_PERMISSION_DEFINITIONS : []),
+      ];
+    }
+    return [
+      ...CORE_PERMISSION_DEFINITIONS,
+      ...(isCyber ? CYBER_PERMISSION_DEFINITIONS : []),
+    ];
+  }, [business?.type, business?.settings?.cyberEnabled]);
+
   const hrMap = useMemo(() => {
     const m = new Map<string, StaffHRProfile>();
     for (const h of staffHR) m.set(h.uid, h);
     return m;
   }, [staffHR]);
+
+  const applyRoleTemplate = (tplId: RoleTemplateId) => {
+    const tpl = ROLE_TEMPLATES.find((t) => t.id === tplId);
+    if (!tpl) return;
+    if (tpl.ownerOnly && !isOwner) return;
+    setSelectedTemplate(tplId);
+    setRole(tpl.role);
+    setPerms(serializePermissions(tpl.permissions, tpl.role));
+  };
 
   const openNewInvite = () => {
     setEditing(null);
@@ -169,38 +195,59 @@ export const StaffPage: React.FC<{
     setEmail('');
     setPhone('');
     setRole('attendant');
+    setSelectedTemplate('attendant');
     setBranchId(activeBranchId || branches[0]?.id || '');
     setActive(true);
-    setPerms(DEFAULT_ATTENDANT_PERMISSIONS);
+    setPerms(serializePermissions(null, 'attendant'));
     setIdNumber('');
     setPayType('monthly');
     setPayRate('0');
     setStartDate(new Date().toISOString().slice(0, 10));
     setHrNotes('');
+    setModalError(null);
     setModalOpen(true);
   };
 
   const openEditStaff = (m: BusinessMember) => {
     const hr = hrMap.get(m.uid);
+    const resolved = resolvePermissions(m);
+    const normalizedRole = m.role === 'manager' ? 'manager' : 'attendant';
     setEditing(m);
     setName(m.name);
     setEmail(m.email);
     setPhone(m.phone);
-    setRole(m.role === 'manager' ? 'manager' : 'attendant');
+    setRole(normalizedRole);
+    setSelectedTemplate('custom');
     setBranchId(m.branchId || activeBranchId);
     setActive(m.active);
-    setPerms(m.permissions);
+    setPerms(serializePermissions(resolved, normalizedRole));
     setIdNumber(hr?.idNumber || '');
     setPayType(hr?.payType || 'monthly');
     setPayRate(String(hr?.payRate ?? 0));
     setStartDate(hr?.startDate || '');
     setHrNotes(hr?.notes || '');
+    setModalError(null);
     setModalOpen(true);
   };
 
-  const handleSaveStaff = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitStaffSave = async () => {
     if (!business || !user || saving) return;
+    setModalError(null);
+
+    if (!canManageStaff) {
+      setModalError({
+        kind: 'permission',
+        message: 'You do not have permission to manage staff. Ask the business owner to enable Manage Staff.',
+      });
+      return;
+    }
+    if (!isOwner && role === 'manager') {
+      setModalError({
+        kind: 'permission',
+        message: 'Only the business owner can invite or assign a Manager.',
+      });
+      return;
+    }
 
     const parsed = staffSchema.safeParse({ name, email, phone, role, branchId });
     if (!parsed.success) {
@@ -220,6 +267,8 @@ export const StaffPage: React.FC<{
       return;
     }
 
+    const normalizedPerms = serializePermissions(perms, parsed.data.role);
+
     setSaving(true);
     try {
       if (editing) {
@@ -233,7 +282,7 @@ export const StaffPage: React.FC<{
           role: parsed.data.role,
           branchId: parsed.data.branchId,
           active,
-          permissions: perms,
+          permissions: normalizedPerms,
           actorUid: user.uid,
           actorName: member?.name || user.email || 'Owner',
         });
@@ -261,7 +310,7 @@ export const StaffPage: React.FC<{
           phone: parsed.data.phone,
           role: parsed.data.role,
           branchId: parsed.data.branchId,
-          permissions: perms,
+          permissions: normalizedPerms,
           actorUid: user.uid,
           actorName: member?.name || user.email || 'Owner',
         });
@@ -272,15 +321,34 @@ export const StaffPage: React.FC<{
       }
       setModalOpen(false);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not save staff member'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageStaff && (isOwner || parsed.data.role !== 'manager'),
+        actionLabel: editing ? 'edit staff member' : 'invite staff member',
+        requiredPermission: 'manageStaff',
+        route: 'staff-save',
+        path: `businesses/${business.id}/${editing ? 'members' : 'invites'}`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not save staff member',
+      });
+      setModalError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSaving(false);
     }
   };
 
+  const handleSaveStaff = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitStaffSave();
+  };
+
   const handleConfirmToggleActive = async () => {
     if (!business || !user || !deactivateTarget) return;
     const nextActive = !deactivateTarget.active;
+    const uiAllowed = canManageStaff && (isOwner || deactivateTarget.role === 'attendant');
     try {
       await saveStaffMember({
         businessId: business.id,
@@ -292,7 +360,10 @@ export const StaffPage: React.FC<{
         role: deactivateTarget.role === 'manager' ? 'manager' : 'attendant',
         branchId: deactivateTarget.branchId,
         active: nextActive,
-        permissions: deactivateTarget.permissions,
+        permissions: serializePermissions(
+          deactivateTarget.permissions,
+          deactivateTarget.role === 'manager' ? 'manager' : 'attendant'
+        ),
         actorUid: user.uid,
         actorName: member?.name || user.email || 'Owner',
       });
@@ -302,7 +373,20 @@ export const StaffPage: React.FC<{
       );
       setDeactivateTarget(null);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Failed to change staff status'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed,
+        actionLabel: nextActive ? 'reactivate staff member' : 'suspend staff member',
+        requiredPermission: 'manageStaff',
+        route: 'staff-status',
+        path: `businesses/${business.id}/members/${deactivateTarget.uid}`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Failed to change staff status',
+      });
+      setPageError(errState);
+      showToast(errState.message, 'error');
     }
   };
 
@@ -317,7 +401,20 @@ export const StaffPage: React.FC<{
       });
       showToast(`Invite revoked for ${inv.email}`, 'info');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not revoke invite'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageStaff,
+        actionLabel: 'revoke staff invite',
+        requiredPermission: 'manageStaff',
+        route: 'staff-invite-revoke',
+        path: `businesses/${business.id}/invites/${inv.email}`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not revoke invite',
+      });
+      setPageError(errState);
+      showToast(errState.message, 'error');
     }
   };
 
@@ -333,7 +430,20 @@ export const StaffPage: React.FC<{
       });
       showToast(`Archived ${m.name} (history preserved, access revoked)`, 'info');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not archive staff member'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: isOwner,
+        actionLabel: 'archive staff member',
+        requiredPermission: 'manageStaff',
+        route: 'staff-archive',
+        path: `businesses/${business.id}/members/${m.uid}`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not archive staff member',
+      });
+      setPageError(errState);
+      showToast(errState.message, 'error');
     }
   };
 
@@ -356,13 +466,25 @@ export const StaffPage: React.FC<{
         showToast('Clocked in!', 'success');
       }
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Attendance update failed'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: true,
+        actionLabel: 'update attendance',
+        route: 'staff-attendance-clock',
+        path: `businesses/${business.id}/attendance`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Attendance update failed',
+      });
+      setPageError(errState);
+      showToast(errState.message, 'error');
     }
   };
 
-  const handleSaveCorrection = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitCorrection = async () => {
     if (!business || !user || !correctTarget) return;
+    setCorrectionError(null);
     const isoIn = corrIn ? new Date(corrIn).toISOString() : '';
     const isoOut = corrOut ? new Date(corrOut).toISOString() : '';
     const parsed = attendanceCorrectionSchema.safeParse({
@@ -389,8 +511,26 @@ export const StaffPage: React.FC<{
       showToast('Attendance corrected & logged', 'success');
       setCorrectTarget(null);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Failed to correct attendance'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageStaff,
+        actionLabel: 'correct attendance',
+        requiredPermission: 'manageStaff',
+        route: 'staff-attendance-correct',
+        path: `businesses/${business.id}/attendance/${correctTarget.id}`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Failed to correct attendance',
+      });
+      setCorrectionError(errState);
+      showToast(errState.message, 'error');
     }
+  };
+
+  const handleSaveCorrection = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitCorrection();
   };
 
   // Monthly attendance summary
@@ -454,7 +594,20 @@ export const StaffPage: React.FC<{
       setScheduleDraft(null);
       showToast('Weekly shift schedule saved', 'success');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Failed to save shift schedule'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageStaff,
+        actionLabel: 'save weekly roster',
+        requiredPermission: 'manageStaff',
+        route: 'staff-schedule-save',
+        path: `businesses/${business.id}/staffSchedules/${scheduleBranchId}`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Failed to save shift schedule',
+      });
+      setPageError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSavingSchedule(false);
     }
@@ -496,9 +649,9 @@ export const StaffPage: React.FC<{
       });
   }, [members, hrMap, attendance, payrollMonth, payrollNotes]);
 
-  const handleSavePayrollNote = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitPayrollNote = async () => {
     if (!business || !user || !noteTarget) return;
+    setNoteError(null);
     const parsed = payrollNoteSchema.safeParse({
       type: noteType,
       amount: Number(noteAmount || 0),
@@ -527,8 +680,26 @@ export const StaffPage: React.FC<{
       setNoteAmount('');
       setNoteDesc('');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Failed to add payroll note'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageStaff,
+        actionLabel: 'add payroll note',
+        requiredPermission: 'manageStaff',
+        route: 'staff-payroll-note',
+        path: `businesses/${business.id}/payrollNotes`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Failed to add payroll note',
+      });
+      setNoteError(errState);
+      showToast(errState.message, 'error');
     }
+  };
+
+  const handleSavePayrollNote = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitPayrollNote();
   };
 
   const handleConfirmPaySalary = async () => {
@@ -550,7 +721,20 @@ export const StaffPage: React.FC<{
       showToast(`Marked salary paid & recorded Salaries expense for ${paySalaryTarget.member.name}`, 'success');
       setPaySalaryTarget(null);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Failed to mark salary paid'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageStaff && Boolean(permissions.manageExpenses),
+        actionLabel: 'mark salary paid',
+        requiredPermission: 'manageExpenses',
+        route: 'staff-payroll-pay',
+        path: `businesses/${business.id}/payrollNotes`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Failed to mark salary paid',
+      });
+      setPageError(errState);
+      showToast(errState.message, 'error');
     }
   };
 
@@ -630,7 +814,7 @@ export const StaffPage: React.FC<{
             <Clock className="w-4 h-4" />
             {myOpenShift ? 'Clock Out' : 'Clock In Shift'}
           </button>
-          {isManagerOrOwner && (
+          {canManageStaff && (
             <button
               onClick={openNewInvite}
               className="inline-flex items-center gap-1.5 rounded-xl bg-blue-900 hover:bg-blue-800 text-white px-4 py-2 text-xs font-semibold min-h-[40px]"
@@ -640,6 +824,8 @@ export const StaffPage: React.FC<{
           )}
         </div>
       </div>
+
+      <SaveErrorBanner error={pageError} onDismiss={() => setPageError(null)} />
 
       {/* STAFF & HR TAB */}
       {tab === 'staff' && (
@@ -667,6 +853,11 @@ export const StaffPage: React.FC<{
                   members.map((m) => {
                     const brName = branches.find((b) => b.id === m.branchId)?.name || 'Main';
                     const hr = hrMap.get(m.uid);
+                    const canModifyTarget =
+                      canManageStaff &&
+                      m.role !== 'owner' &&
+                      m.uid !== user?.uid &&
+                      (isOwner || m.role === 'attendant');
                     return (
                       <tr key={m.uid}>
                         <td className="py-3 px-4">
@@ -676,10 +867,16 @@ export const StaffPage: React.FC<{
                           </div>
                         </td>
                         <td className="py-3 px-4">
-                          <span className="uppercase font-mono font-semibold text-blue-900 dark:text-blue-400">
-                            {m.role}
+                          <span
+                            className={`inline-flex items-center gap-1 uppercase font-mono font-semibold ${
+                              m.role === 'owner'
+                                ? 'rounded-md bg-blue-900 text-white px-2 py-0.5 text-[10px]'
+                                : 'text-blue-900 dark:text-blue-400'
+                            }`}
+                          >
+                            {m.role === 'owner' ? 'Owner · Full Access' : m.role}
                           </span>
-                          <div className="text-[11px] text-slate-500">{brName}</div>
+                          <div className="text-[11px] text-slate-500 mt-0.5">{brName}</div>
                         </td>
                         <td className="py-3 px-4 text-slate-600 dark:text-slate-400">
                           <div>ID: {hr?.idNumber || '-'}</div>
@@ -694,7 +891,7 @@ export const StaffPage: React.FC<{
                           </span>
                         </td>
                         <td className="py-3 px-4 text-right">
-                          {m.role !== 'owner' && m.uid !== user?.uid && (
+                          {canModifyTarget && (
                             <div className="inline-flex items-center gap-1.5">
                               <button
                                 onClick={() => openEditStaff(m)}
@@ -874,7 +1071,7 @@ export const StaffPage: React.FC<{
                             </td>
                             <td className="py-2.5 px-4 text-right font-mono">{hrs > 0 ? `${hrs}h` : '-'}</td>
                             <td className="py-2.5 px-4 text-right">
-                              {isManagerOrOwner && (
+                              {canManageStaff && (
                                 <button
                                   onClick={() => {
                                     setCorrectTarget(a);
@@ -882,6 +1079,7 @@ export const StaffPage: React.FC<{
                                     setCorrOut(toLocalDatetimeInput(a.clockOut));
                                     setCorrReason(a.editReason || '');
                                     setCorrNotes(a.notes || '');
+                                    setCorrectionError(null);
                                   }}
                                   className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1 font-semibold"
                                 >
@@ -944,7 +1142,7 @@ export const StaffPage: React.FC<{
                 ))}
               </select>
             </div>
-            {isManagerOrOwner && (
+            {canManageStaff && (
               <button
                 onClick={() => void handleSaveSchedule()}
                 disabled={savingSchedule}
@@ -985,7 +1183,7 @@ export const StaffPage: React.FC<{
                           <td key={dayKey} className="py-2 px-1.5">
                             <input
                               type="text"
-                              disabled={!isManagerOrOwner}
+                              disabled={!canManageStaff}
                               value={row[dayKey]}
                               onChange={(e) => {
                                 const val = e.target.value;
@@ -1223,6 +1421,27 @@ export const StaffPage: React.FC<{
                 )}
               </div>
 
+              <div className="space-y-1.5">
+                <label className="block text-xs font-semibold">One-Tap Role Template</label>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {ROLE_TEMPLATES.filter((tpl) => !tpl.ownerOnly || isOwner).map((tpl) => (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      onClick={() => applyRoleTemplate(tpl.id)}
+                      className={`text-left rounded-xl border p-2.5 text-xs transition ${
+                        selectedTemplate === tpl.id
+                          ? 'border-blue-900 bg-blue-50 dark:bg-blue-950/40 dark:border-blue-400'
+                          : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                      }`}
+                    >
+                      <div className="font-bold text-slate-900 dark:text-white">{tpl.label}</div>
+                      <div className="text-[11px] text-slate-500 mt-0.5 leading-snug">{tpl.description}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-semibold mb-1">Role</label>
@@ -1231,7 +1450,8 @@ export const StaffPage: React.FC<{
                     onChange={(e) => {
                       const r = e.target.value as 'manager' | 'attendant';
                       setRole(r);
-                      setPerms(r === 'manager' ? DEFAULT_MANAGER_PERMISSIONS : DEFAULT_ATTENDANT_PERMISSIONS);
+                      setSelectedTemplate(r);
+                      setPerms(serializePermissions(null, r));
                     }}
                     className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
                   >
@@ -1315,21 +1535,35 @@ export const StaffPage: React.FC<{
               <div className="border-t border-slate-100 dark:border-slate-800 pt-3">
                 <div className="text-xs font-bold mb-2">Granular Permissions</div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {PERMISSION_LABELS.map((item) => (
+                  {availablePermissionDefs.map((item) => (
                     <label
                       key={item.key}
-                      className="flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-800 p-2 text-xs cursor-pointer"
+                      className="flex items-start gap-2 rounded-xl border border-slate-200 dark:border-slate-800 p-2 text-xs cursor-pointer"
                     >
                       <input
                         type="checkbox"
+                        className="mt-0.5"
                         checked={Boolean(perms[item.key])}
-                        onChange={(e) => setPerms((prev) => ({ ...prev, [item.key]: e.target.checked }))}
+                        onChange={(e) => {
+                          setSelectedTemplate('custom');
+                          setPerms((prev) => ({ ...prev, [item.key]: e.target.checked }));
+                        }}
                       />
-                      <span>{item.label}</span>
+                      <span>
+                        <span className="font-medium block">{item.label}</span>
+                        <span className="text-[10px] text-slate-500">{item.description}</span>
+                      </span>
                     </label>
                   ))}
                 </div>
               </div>
+
+              <SaveErrorBanner
+                error={modalError}
+                onRetry={() => void submitStaffSave()}
+                onDismiss={() => setModalError(null)}
+                retrying={saving}
+              />
 
               <div className="flex justify-end gap-2 pt-2">
                 <button type="button" onClick={() => setModalOpen(false)} className="px-3 py-2 text-xs">
@@ -1427,6 +1661,11 @@ export const StaffPage: React.FC<{
                   className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs"
                 />
               </div>
+              <SaveErrorBanner
+                error={correctionError}
+                onRetry={() => void submitCorrection()}
+                onDismiss={() => setCorrectionError(null)}
+              />
               <div className="flex justify-end gap-2">
                 <button type="button" onClick={() => setCorrectTarget(null)} className="px-3 py-2 text-xs">
                   Cancel
@@ -1470,6 +1709,11 @@ export const StaffPage: React.FC<{
                 onChange={(e) => setNoteDesc(e.target.value)}
                 placeholder="Reason / notes (optional)"
                 className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs"
+              />
+              <SaveErrorBanner
+                error={noteError}
+                onRetry={() => void submitPayrollNote()}
+                onDismiss={() => setNoteError(null)}
               />
               <div className="flex justify-end gap-2">
                 <button type="button" onClick={() => setNoteTarget(null)} className="px-3 py-2 text-xs">

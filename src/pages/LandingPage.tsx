@@ -6,6 +6,7 @@ import {
   Monitor,
   Moon,
   Printer,
+  Scissors,
   ShieldCheck,
   ShoppingCart,
   Store,
@@ -37,6 +38,9 @@ export const LandingPage: React.FC<{
             </a>
             <a href="#cyber" className="hover:text-blue-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0">
               Cyber Cafe
+            </a>
+            <a href="#kinyozi" className="hover:text-blue-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0">
+              Kinyozi
             </a>
             <a href="#pricing" className="hover:text-blue-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0">
               Pricing
@@ -71,11 +75,11 @@ export const LandingPage: React.FC<{
             </div>
 
             <h1 className="text-4xl sm:text-5xl font-extrabold tracking-tight text-slate-900 dark:text-white leading-[1.1] max-w-2xl text-balance">
-              Run your shop, cyber cafe, or supermarket from one fast counter.
+              Run your shop, cyber cafe, supermarket, or kinyozi from one fast counter.
             </h1>
 
             <p className="text-base sm:text-lg text-slate-600 dark:text-slate-300 max-w-xl leading-relaxed">
-              Sell faster with camera and USB barcode scanning, track M-Pesa and cash totals, time cyber PCs with printing services, and manage multi-branch stock even when the internet drops.
+              Sell faster with camera and USB barcode scanning, track M-Pesa and cash totals, time cyber PCs with printing services, manage kinyozi chairs, barbers, and services, and control multi-branch stock even when the internet drops.
             </p>
 
             <div className="flex flex-wrap items-center gap-3 pt-1">
@@ -130,18 +134,18 @@ export const LandingPage: React.FC<{
         </div>
       </section>
 
-      {/* Modules for Shops, Cyber Cafes & Supermarkets */}
+      {/* Modules for Shops, Cyber Cafes, Supermarkets & Kinyozis */}
       <section id="modules" className="max-w-7xl mx-auto px-4 sm:px-6 py-14 border-t border-slate-200 dark:border-slate-800">
         <div className="max-w-2xl mb-10">
           <h2 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
-            Tailored for retail counters and digital hubs across Kenya
+            Tailored for retail counters, digital hubs, and kinyozis across Kenya
           </h2>
           <p className="text-sm text-slate-600 dark:text-slate-400 mt-2">
             Every business gets isolated cloud data, multi-branch support, and granular staff permissions.
           </p>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
           <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-3">
             <Store className="w-6 h-6 text-blue-900 dark:text-blue-400" />
             <h3 className="text-lg font-bold">01. Shops & Mini-Marts</h3>
@@ -163,6 +167,14 @@ export const LandingPage: React.FC<{
             <h3 className="text-lg font-bold">03. Supermarkets & Multi-Branch</h3>
             <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
               USB/Bluetooth and phone camera barcode scanning, supplier purchase orders, stock takes, expiry tracking, VAT configuration, and 58mm/80mm/A4 PDF receipts.
+            </p>
+          </div>
+
+          <div id="kinyozi" className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-3">
+            <Scissors className="w-6 h-6 text-green-600" />
+            <h3 className="text-lg font-bold">04. Kinyozi &amp; Salons</h3>
+            <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+              Services &amp; add-ons price list, live barber chair board, barber profiles with commission or chair-rent pay models, and fast M-Pesa &amp; cash receipts.
             </p>
           </div>
         </div>
@@ -198,7 +210,7 @@ export const LandingPage: React.FC<{
           <div className="flex items-center justify-between">
             <div>
               <h2 className="text-xl font-bold text-slate-900 dark:text-white">All-Inclusive Business Plan</h2>
-              <p className="text-xs text-slate-500 mt-1">For shops, cyber cafes & supermarkets</p>
+              <p className="text-xs text-slate-500 mt-1">For shops, cyber cafes, supermarkets &amp; kinyozis</p>
             </div>
             <ShieldCheck className="w-7 h-7 text-green-600" />
           </div>
@@ -217,6 +229,7 @@ export const LandingPage: React.FC<{
               'Unlimited products, POS receipts & barcode scanning',
               'Multiple branches & unlimited staff accounts with permissions',
               'Full Cyber Cafe PC timer & digital services billing',
+              'Kinyozi & salon services, chairs, barbers & pay models',
               'Customer debts, supplier purchase orders & expense tracking',
               'Exportable PDF financial reports & offline PWA app',
             ].map((item, idx) => (

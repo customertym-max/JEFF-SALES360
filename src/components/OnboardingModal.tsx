@@ -12,13 +12,16 @@ import {
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from './Toast';
 import {
+  bulkCreateKinyoziChairs,
+  saveKinyoziBarber,
   saveProduct,
   seedDefaultCyberServices,
+  seedDefaultKinyoziServices,
   seedSampleBusinessData,
   updateBusinessSettings,
 } from '../services/firestoreService';
 import { compressImageToDataUrl, mapOperationErrorToMessage, normalizeKenyanPhone } from '../utils/validation';
-import { PaperSize } from '../types';
+import { KinyoziPayModel, PaperSize } from '../types';
 
 export const OnboardingModal: React.FC<{
   open: boolean;
@@ -55,6 +58,20 @@ export const OnboardingModal: React.FC<{
   const [prodSelling, setProdSelling] = useState('');
   const [prodQty, setProdQty] = useState('10');
   const [prodUnit, setProdUnit] = useState('pcs');
+
+  // Kinyozi onboarding fields
+  const [openTime, setOpenTime] = useState(business?.settings.kinyoziOpeningTime || '08:00');
+  const [closeTime, setCloseTime] = useState(business?.settings.kinyoziClosingTime || '21:00');
+  const [kinyoziPayModel, setKinyoziPayModel] = useState<KinyoziPayModel>(
+    business?.settings.kinyoziDefaultPayModel || 'commission'
+  );
+  const [kinyoziCommission, setKinyoziCommission] = useState(
+    String(business?.settings.kinyoziDefaultCommissionRate ?? 40)
+  );
+  const [chairCount, setChairCount] = useState('3');
+  const [firstBarberName, setFirstBarberName] = useState('');
+  const [firstBarberPhone, setFirstBarberPhone] = useState('');
+  const [includeSalonServices, setIncludeSalonServices] = useState(false);
 
   const [saving, setSaving] = useState(false);
 
@@ -99,6 +116,12 @@ export const OnboardingModal: React.FC<{
           settings: {
             ...business.settings,
             receiptFooter: receiptFooter.trim(),
+            ...(business.type === 'kinyozi'
+              ? {
+                  kinyoziOpeningTime: openTime || '08:00',
+                  kinyoziClosingTime: closeTime || '21:00',
+                }
+              : {}),
             onboardingProfileConfirmed: true,
           },
         },
@@ -123,6 +146,12 @@ export const OnboardingModal: React.FC<{
           settings: {
             ...business.settings,
             paperSize,
+            ...(business.type === 'kinyozi'
+              ? {
+                  kinyoziDefaultPayModel: kinyoziPayModel,
+                  kinyoziDefaultCommissionRate: Math.min(100, Math.max(0, Number(kinyoziCommission) || 40)),
+                }
+              : {}),
             onboardingReceiptConfigured: true,
           },
         },
@@ -206,6 +235,71 @@ export const OnboardingModal: React.FC<{
     }
   };
 
+  const handleSetupKinyoziAndFinish = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (saving || !activeBranchId) return;
+    setSaving(true);
+    try {
+      await seedDefaultKinyoziServices({
+        businessId: business.id,
+        includeSalon: includeSalonServices,
+        actorUid: user.uid,
+        actorName,
+      });
+      const count = Math.min(20, Math.max(0, Number(chairCount) || 0));
+      if (count > 0) {
+        await bulkCreateKinyoziChairs({
+          businessId: business.id,
+          branchId: activeBranchId,
+          prefix: 'Chair',
+          startNum: 1,
+          endNum: count,
+          chairType: 'Barber Chair',
+          actorUid: user.uid,
+          actorName,
+        });
+      }
+      if (firstBarberName.trim().length >= 2) {
+        await saveKinyoziBarber({
+          businessId: business.id,
+          barber: {
+            branchId: activeBranchId,
+            staffUid: '',
+            name: firstBarberName.trim(),
+            phone: firstBarberPhone.trim(),
+            chairId: '',
+            chairName: count > 0 ? 'Chair 1' : '',
+            workingHours: {
+              start: openTime || '08:00',
+              end: closeTime || '21:00',
+              breakStart: '13:00',
+              breakEnd: '14:00',
+              daysOff: ['Sun'],
+            },
+            skills: [],
+            photoUrl: '',
+            active: true,
+            payModel: kinyoziPayModel,
+            commissionRate: Math.min(100, Math.max(0, Number(kinyoziCommission) || 40)),
+            serviceCommissionOverrides: {},
+            chairRentAmount: kinyoziPayModel === 'chair_rent' ? 500 : 0,
+            chairRentFrequency: 'daily',
+            baseSalary: kinyoziPayModel === 'salary_plus_commission' ? 15000 : 0,
+            fixedPerServiceAmount: kinyoziPayModel === 'fixed_per_service' ? 100 : 0,
+          },
+          actorUid: user.uid,
+          actorName,
+        });
+      }
+      await markCatalogDoneAndClose();
+      showToast('Kinyozi price list, chairs & barber setup completed!', 'success');
+    } catch (err) {
+      showToast(mapOperationErrorToMessage(err, 'Could not complete Kinyozi setup.'), 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleLoadDemoCatalog = async () => {
     if (saving || !activeBranchId) return;
     setSaving(true);
@@ -270,9 +364,17 @@ export const OnboardingModal: React.FC<{
         {/* Stepper */}
         <div className="grid grid-cols-3 gap-2">
           {[
-            { num: 1 as const, label: 'Business Details' },
-            { num: 2 as const, label: 'Receipt Size' },
-            { num: 3 as const, label: business.type === 'cyber' ? 'Services & Stock' : 'First Products' },
+            { num: 1 as const, label: business.type === 'kinyozi' ? 'Shop & Hours' : 'Business Details' },
+            { num: 2 as const, label: business.type === 'kinyozi' ? 'Receipts & Pay' : 'Receipt Size' },
+            {
+              num: 3 as const,
+              label:
+                business.type === 'cyber'
+                  ? 'Services & Stock'
+                  : business.type === 'kinyozi'
+                  ? 'Chairs, Barbers & List'
+                  : 'First Products',
+            },
           ].map((item) => (
             <button
               key={item.num}
@@ -351,6 +453,29 @@ export const OnboardingModal: React.FC<{
               />
             </div>
 
+            {business.type === 'kinyozi' && (
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Opening Hour</label>
+                  <input
+                    type="time"
+                    value={openTime}
+                    onChange={(e) => setOpenTime(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Closing Hour</label>
+                  <input
+                    type="time"
+                    value={closeTime}
+                    onChange={(e) => setCloseTime(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                  />
+                </div>
+              </div>
+            )}
+
             <div className="flex items-center gap-3">
               {logoUrl && (
                 <img
@@ -418,6 +543,40 @@ export const OnboardingModal: React.FC<{
               ))}
             </div>
 
+            {business.type === 'kinyozi' && (
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-3 bg-slate-50/70 dark:bg-slate-950/40">
+                <div className="text-xs font-bold text-slate-900 dark:text-white">
+                  Default Barber Pay Model
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold mb-1">Pay Model</label>
+                    <select
+                      value={kinyoziPayModel}
+                      onChange={(e) => setKinyoziPayModel(e.target.value as KinyoziPayModel)}
+                      className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs"
+                    >
+                      <option value="commission">Commission (%) per service</option>
+                      <option value="chair_rent">Fixed Chair Rental</option>
+                      <option value="salary_plus_commission">Salary + Commission</option>
+                      <option value="fixed_per_service">Fixed KES per Service</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold mb-1">Default Commission (%)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      value={kinyoziCommission}
+                      onChange={(e) => setKinyoziCommission(e.target.value)}
+                      className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono"
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+
             <div className="flex items-center justify-between pt-2">
               <button
                 type="button"
@@ -445,6 +604,8 @@ export const OnboardingModal: React.FC<{
               <PackagePlus className="w-4 h-4" />
               {business.type === 'cyber'
                 ? 'Set Up Cyber Services & Optional Products'
+                : business.type === 'kinyozi'
+                ? 'Set Up Chairs, First Barber & Price List'
                 : 'Add Your First Products'}
             </div>
 
@@ -459,6 +620,87 @@ export const OnboardingModal: React.FC<{
                   Finish Setup
                 </button>
               </div>
+            ) : business.type === 'kinyozi' ? (
+              <form onSubmit={(e) => void handleSetupKinyoziAndFinish(e)} className="space-y-4">
+                <div className="rounded-xl border border-blue-200 dark:border-blue-900 bg-blue-50/70 dark:bg-blue-950/20 p-4 space-y-2.5 text-xs">
+                  <strong className="block text-blue-900 dark:text-blue-300">
+                    One-Click Kinyozi Default Price List (15 Services)
+                  </strong>
+                  <p className="text-slate-600 dark:text-slate-300">
+                    Loads Haircut (Adult), Kids Cut, Skin Fade, Shave, Beard Trim, Haircut + Beard, Dreadlocks (Retwist &amp; Starter), Cornrows, Hair Wash, Hair Dye, Facial, Head Massage, Eyebrow Shaping, and Ironing.
+                  </p>
+                  <label className="flex items-center gap-2 font-medium text-slate-700 dark:text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={includeSalonServices}
+                      onChange={(e) => setIncludeSalonServices(e.target.checked)}
+                    />
+                    Also include Hair &amp; Beauty Salon services (Weave, Relaxer, Manicure, Pedicure)
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold mb-1">Number of Chairs</label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={20}
+                      value={chairCount}
+                      onChange={(e) => setChairCount(e.target.value)}
+                      className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold mb-1">First Barber Name (Optional)</label>
+                    <input
+                      type="text"
+                      value={firstBarberName}
+                      onChange={(e) => setFirstBarberName(e.target.value)}
+                      placeholder="e.g. Juma Mwangi"
+                      className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold mb-1">Barber Phone (Optional)</label>
+                    <input
+                      type="tel"
+                      value={firstBarberPhone}
+                      onChange={(e) => setFirstBarberPhone(e.target.value)}
+                      placeholder="07XX XXX XXX"
+                      className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs"
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="w-full rounded-xl bg-green-600 hover:bg-green-700 text-white py-2.5 text-xs font-semibold min-h-[44px] flex items-center justify-center gap-2 disabled:opacity-60"
+                >
+                  {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+                  Load Price List, Chairs &amp; Finish Setup
+                </button>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => void handleLoadDemoCatalog()}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3.5 py-2 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800"
+                  >
+                    <Sparkles className="w-4 h-4 text-green-600" />
+                    Load Full Kinyozi Demo Data
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleSkip()}
+                    className="text-xs font-semibold text-slate-500 px-3 py-2 ml-auto"
+                  >
+                    Skip for now
+                  </button>
+                </div>
+              </form>
             ) : (
               <>
                 {business.type === 'cyber' && (

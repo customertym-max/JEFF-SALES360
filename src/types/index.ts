@@ -1,6 +1,6 @@
 import { Timestamp } from 'firebase/firestore';
 
-export type BusinessType = 'shop' | 'cyber' | 'supermarket';
+export type BusinessType = 'shop' | 'cyber' | 'supermarket' | 'kinyozi';
 export type UserRole = 'super_admin' | 'owner' | 'manager' | 'attendant';
 export type SubscriptionStatus = 'trial' | 'active' | 'expired' | 'locked';
 export type PaymentSubmissionStatus = 'pending' | 'approved' | 'rejected';
@@ -16,8 +16,17 @@ export interface StaffPermissions {
   viewReports: boolean;
   manageExpenses: boolean;
   manageCustomersSuppliers: boolean;
+  manageCustomers?: boolean;
+  manageSuppliers?: boolean;
+  manageStaff?: boolean;
   manageCyber?: boolean;
   runSessions?: boolean;
+  manageServices?: boolean;
+  runQueue?: boolean;
+  manageAppointments?: boolean;
+  manageBarbers?: boolean;
+  viewOwnEarnings?: boolean;
+  makeSalesForOthers?: boolean;
 }
 
 export const DEFAULT_OWNER_PERMISSIONS: StaffPermissions = {
@@ -29,8 +38,17 @@ export const DEFAULT_OWNER_PERMISSIONS: StaffPermissions = {
   viewReports: true,
   manageExpenses: true,
   manageCustomersSuppliers: true,
+  manageCustomers: true,
+  manageSuppliers: true,
+  manageStaff: true,
   manageCyber: true,
   runSessions: true,
+  manageServices: true,
+  runQueue: true,
+  manageAppointments: true,
+  manageBarbers: true,
+  viewOwnEarnings: true,
+  makeSalesForOthers: true,
 };
 
 export const DEFAULT_MANAGER_PERMISSIONS: StaffPermissions = {
@@ -42,8 +60,17 @@ export const DEFAULT_MANAGER_PERMISSIONS: StaffPermissions = {
   viewReports: true,
   manageExpenses: true,
   manageCustomersSuppliers: true,
+  manageCustomers: true,
+  manageSuppliers: true,
+  manageStaff: true,
   manageCyber: true,
   runSessions: true,
+  manageServices: true,
+  runQueue: true,
+  manageAppointments: true,
+  manageBarbers: true,
+  viewOwnEarnings: true,
+  makeSalesForOthers: true,
 };
 
 export const DEFAULT_ATTENDANT_PERMISSIONS: StaffPermissions = {
@@ -55,8 +82,17 @@ export const DEFAULT_ATTENDANT_PERMISSIONS: StaffPermissions = {
   viewReports: false,
   manageExpenses: false,
   manageCustomersSuppliers: false,
+  manageCustomers: false,
+  manageSuppliers: false,
+  manageStaff: false,
   manageCyber: false,
   runSessions: true,
+  manageServices: false,
+  runQueue: true,
+  manageAppointments: false,
+  manageBarbers: false,
+  viewOwnEarnings: true,
+  makeSalesForOthers: false,
 };
 
 export interface BusinessSettings {
@@ -96,6 +132,12 @@ export interface BusinessSettings {
   archivedExpenseCategories?: string[];
   businessTimezone?: string;
   lastExportedAt?: string;
+  kinyoziChairsEnabled?: boolean;
+  kinyoziDefaultPayModel?: KinyoziPayModel;
+  kinyoziDefaultCommissionRate?: number;
+  kinyoziOpeningTime?: string;
+  kinyoziClosingTime?: string;
+  kinyoziWorkingDays?: string[];
 }
 
 export interface Business {
@@ -443,6 +485,7 @@ export interface Expense {
   receiptUrl: string;
   recordedBy: string;
   recordedByName: string;
+  summaryPending?: boolean;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }
@@ -725,6 +768,93 @@ export interface PrintJob {
   updatedAt: Timestamp | null;
 }
 
+export type KinyoziPayModel =
+  | 'commission'
+  | 'chair_rent'
+  | 'salary_plus_commission'
+  | 'fixed_per_service';
+
+export type KinyoziChairStatus = 'free' | 'busy' | 'reserved' | 'out_of_service';
+export type KinyoziChairType =
+  | 'Barber Chair'
+  | 'Wash Basin'
+  | 'Styling Station'
+  | 'VIP Booth'
+  | 'Other';
+
+export interface KinyoziServiceAddon {
+  id: string;
+  name: string;
+  price: number;
+  durationMinutes: number;
+}
+
+export interface KinyoziService {
+  id: string;
+  businessId: string;
+  name: string;
+  category: string;
+  price: number;
+  durationMinutes: number;
+  defaultCommissionRate: number | null;
+  priceVaries: boolean;
+  addons: KinyoziServiceAddon[];
+  active: boolean;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface KinyoziChair {
+  id: string;
+  businessId: string;
+  branchId: string;
+  name: string;
+  chairType: KinyoziChairType;
+  status: KinyoziChairStatus;
+  assignedBarberId: string;
+  assignedBarberName: string;
+  currentCustomerName: string;
+  currentServiceName: string;
+  serviceStartedAt: string;
+  notes: string;
+  sortOrder: number;
+  active: boolean;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface KinyoziWorkingHours {
+  start: string;
+  end: string;
+  breakStart: string;
+  breakEnd: string;
+  daysOff: string[];
+}
+
+export interface KinyoziBarber {
+  id: string;
+  businessId: string;
+  branchId: string;
+  staffUid: string;
+  name: string;
+  phone: string;
+  chairId: string;
+  chairName: string;
+  workingHours: KinyoziWorkingHours;
+  skills: string[];
+  photoUrl: string;
+  active: boolean;
+  payModel: KinyoziPayModel;
+  commissionRate: number;
+  serviceCommissionOverrides: Record<string, number>;
+  chairRentAmount: number;
+  chairRentFrequency: 'daily' | 'weekly' | 'monthly';
+  baseSalary: number;
+  fixedPerServiceAmount: number;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
 export interface AuditLog {
   id: string;
   businessId: string;
@@ -913,6 +1043,7 @@ export interface AdminAuditLog {
 export interface ErrorLogEntry {
   id: string;
   uid: string;
+  role?: string;
   businessId: string;
   businessName?: string;
   errorCode?: string;
@@ -1031,11 +1162,23 @@ export function defaultSettingsForType(type: BusinessType): BusinessSettings {
     ],
     archivedExpenseCategories: [],
     businessTimezone: 'Africa/Nairobi',
+    ...(type === 'kinyozi'
+      ? {
+          kinyoziChairsEnabled: true,
+          kinyoziDefaultPayModel: 'commission' as KinyoziPayModel,
+          kinyoziDefaultCommissionRate: 50,
+          kinyoziOpeningTime: '08:00',
+          kinyoziClosingTime: '21:00',
+          kinyoziWorkingDays: ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'],
+        }
+      : {}),
     categories:
       type === 'supermarket'
         ? ['Groceries', 'Fresh Produce', 'Dairy & Bakery', 'Beverages', 'Household', 'Personal Care']
         : type === 'cyber'
         ? ['Stationery', 'Accessories', 'Airtime & Bundles']
+        : type === 'kinyozi'
+        ? ['Hair Products', 'Beard & Grooming', 'Salon Supplies', 'Accessories', 'Consumables']
         : ['General', 'Groceries', 'Beverages', 'Toiletries', 'Stationery'],
   };
 }

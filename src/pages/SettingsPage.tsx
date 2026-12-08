@@ -49,6 +49,7 @@ import {
   Customer,
   Expense,
   ExportHistoryEntry,
+  KinyoziPayModel,
   PaperSize,
   Product,
   Sale,
@@ -160,6 +161,24 @@ export const SettingsPage: React.FC<{
   const [businessTimezone, setBusinessTimezone] = useState(
     business?.settings.businessTimezone || DEFAULT_BUSINESS_TIMEZONE
   );
+  const [kinyoziChairsEnabled, setKinyoziChairsEnabled] = useState(
+    business?.settings.kinyoziChairsEnabled ?? true
+  );
+  const [kinyoziDefaultPayModel, setKinyoziDefaultPayModel] = useState<KinyoziPayModel>(
+    business?.settings.kinyoziDefaultPayModel || 'commission'
+  );
+  const [kinyoziDefaultCommissionRate, setKinyoziDefaultCommissionRate] = useState(
+    String(business?.settings.kinyoziDefaultCommissionRate ?? 40)
+  );
+  const [kinyoziOpeningTime, setKinyoziOpeningTime] = useState(
+    business?.settings.kinyoziOpeningTime || '08:00'
+  );
+  const [kinyoziClosingTime, setKinyoziClosingTime] = useState(
+    business?.settings.kinyoziClosingTime || '21:00'
+  );
+  const [kinyoziWorkingDays, setKinyoziWorkingDays] = useState<string[]>(
+    business?.settings.kinyoziWorkingDays || ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+  );
 
   const [newBranchName, setNewBranchName] = useState('');
   const [newBranchLoc, setNewBranchLoc] = useState('');
@@ -264,6 +283,15 @@ export const SettingsPage: React.FC<{
             defaultCreditLimit: Math.max(0, Number(defaultCreditLimit) || 0),
             creditDueDays: Math.max(1, Number(creditDueDays) || 30),
             businessTimezone: businessTimezone || DEFAULT_BUSINESS_TIMEZONE,
+            kinyoziChairsEnabled,
+            kinyoziDefaultPayModel,
+            kinyoziDefaultCommissionRate: Math.min(
+              100,
+              Math.max(0, Number(kinyoziDefaultCommissionRate) || 0)
+            ),
+            kinyoziOpeningTime: kinyoziOpeningTime.slice(0, 10) || '08:00',
+            kinyoziClosingTime: kinyoziClosingTime.slice(0, 10) || '21:00',
+            kinyoziWorkingDays: kinyoziWorkingDays.slice(0, 7),
           },
         },
         user.uid,
@@ -434,7 +462,16 @@ export const SettingsPage: React.FC<{
         actorUid: user.uid,
         actorName,
       });
-      showToast(`Loaded sample ${type} demo products${type === 'cyber' ? ' & services' : ''}!`, 'success');
+      showToast(
+        `Loaded sample ${type} demo products${
+          type === 'cyber'
+            ? ' & services'
+            : type === 'kinyozi'
+            ? ', services, chairs & barbers'
+            : ''
+        }!`,
+        'success'
+      );
     } catch (err) {
       showToast(mapOperationErrorToMessage(err, 'Could not load demo data.'), 'error');
     } finally {
@@ -498,6 +535,7 @@ export const SettingsPage: React.FC<{
               <option value="shop">Shop / Duka</option>
               <option value="cyber">Cyber Cafe</option>
               <option value="supermarket">Supermarket</option>
+              <option value="kinyozi">Kinyozi / Barbershop</option>
             </select>
           </div>
           <div>
@@ -776,6 +814,94 @@ export const SettingsPage: React.FC<{
             </div>
           )}
         </div>
+
+        {type === 'kinyozi' && (
+          <div className="border-t border-slate-100 dark:border-slate-800 pt-4 space-y-3">
+            <div className="text-xs font-bold text-slate-900 dark:text-white">
+              Kinyozi / Barbershop Configuration
+            </div>
+            <label className="flex items-center gap-2 text-xs font-semibold">
+              <input
+                type="checkbox"
+                checked={kinyoziChairsEnabled}
+                onChange={(e) => setKinyoziChairsEnabled(e.target.checked)}
+              />
+              Enable Chairs / Stations Live Board (switch off if you don&apos;t track individual chairs)
+            </label>
+            <div className="space-y-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Default Pay Model</label>
+                  <select
+                    value={kinyoziDefaultPayModel}
+                    onChange={(e) => setKinyoziDefaultPayModel(e.target.value as KinyoziPayModel)}
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs"
+                  >
+                    <option value="commission">Commission (%)</option>
+                    <option value="chair_rent">Fixed Chair Rental</option>
+                    <option value="salary_plus_commission">Salary + Commission</option>
+                    <option value="fixed_per_service">Fixed KES per Service</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Default Commission (%)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    value={kinyoziDefaultCommissionRate}
+                    onChange={(e) => setKinyoziDefaultCommissionRate(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Opening Time</label>
+                  <input
+                    type="time"
+                    value={kinyoziOpeningTime}
+                    onChange={(e) => setKinyoziOpeningTime(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Closing Time</label>
+                  <input
+                    type="time"
+                    value={kinyoziClosingTime}
+                    onChange={(e) => setKinyoziClosingTime(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs"
+                  />
+                </div>
+              </div>
+              <div>
+                <div className="text-xs font-semibold mb-1.5">Working Days</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((d) => {
+                    const activeDay = kinyoziWorkingDays.includes(d);
+                    return (
+                      <button
+                        key={d}
+                        type="button"
+                        onClick={() =>
+                          setKinyoziWorkingDays((prev) =>
+                            prev.includes(d) ? prev.filter((x) => x !== d) : [...prev, d]
+                          )
+                        }
+                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold border ${
+                          activeDay
+                            ? 'bg-blue-900 text-white border-blue-900'
+                            : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        {d}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
 
         <div className="border-t border-slate-100 dark:border-slate-800 pt-4 space-y-3">
           <div className="text-xs font-bold text-slate-900 dark:text-white">
