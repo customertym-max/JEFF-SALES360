@@ -1281,9 +1281,9 @@ export const SuperAdminPage: React.FC<{
 
             <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
               <div className="px-5 py-4 border-b border-slate-100 dark:border-slate-800">
-                <h3 className="text-sm font-bold">Sanitized Client Error Log (No PII)</h3>
+                <h3 className="text-sm font-bold">Recent Errors &amp; Sanitized Client Log (No PII)</h3>
                 <p className="text-xs text-slate-500">
-                  Captures unhandled UI exceptions cleanly without exposing emails, UIDs, or customer records.
+                  Captures failed writes and unhandled UI exceptions without exposing customer names, emails, or phone numbers.
                 </p>
               </div>
               <div className="overflow-x-auto">
@@ -1291,16 +1291,18 @@ export const SuperAdminPage: React.FC<{
                   <thead className="bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-slate-500 uppercase">
                     <tr>
                       <th className="py-3 px-4">Time</th>
+                      <th className="py-3 px-4">Business</th>
+                      <th className="py-3 px-4">Code / Ref</th>
+                      <th className="py-3 px-4">Failing Path</th>
                       <th className="py-3 px-4">Route</th>
-                      <th className="py-3 px-4">Version</th>
                       <th className="py-3 px-4">Message</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                     {errorLogs.length === 0 ? (
                       <tr>
-                        <td colSpan={4} className="py-10 text-center text-slate-500">
-                          No unhandled client errors logged.
+                        <td colSpan={6} className="py-10 text-center text-slate-500">
+                          No recent client errors logged.
                         </td>
                       </tr>
                     ) : (
@@ -1309,8 +1311,18 @@ export const SuperAdminPage: React.FC<{
                           <td className="py-2.5 px-4 font-mono whitespace-nowrap">
                             {e.createdAt?.toDate?.().toLocaleString('en-KE') || '-'}
                           </td>
+                          <td className="py-2.5 px-4 font-semibold">
+                            {e.businessName || e.businessId || 'Platform'}
+                          </td>
+                          <td className="py-2.5 px-4 font-mono whitespace-nowrap">
+                            <span className="text-red-600 font-bold">{e.errorCode || 'error'}</span>
+                            {e.shortRefCode ? ` · #${e.shortRefCode}` : ''}
+                          </td>
+                          <td className="py-2.5 px-4 font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                            {e.operationType ? `${e.operationType.toUpperCase()} ` : ''}
+                            {e.path || '-'}
+                          </td>
                           <td className="py-2.5 px-4 font-mono">{e.route}</td>
-                          <td className="py-2.5 px-4 font-mono">{e.appVersion}</td>
                           <td className="py-2.5 px-4 text-red-700 dark:text-red-300">{e.message}</td>
                         </tr>
                       ))

@@ -81,8 +81,50 @@ export enum OperationType {
 
 export interface FirestoreErrorInfo {
   error: string;
+  code?: string;
+  refCode?: string;
   operationType: OperationType;
   path: string | null;
+}
+
+export function generateShortErrorCode(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let out = '';
+  for (let i = 0; i < 4; i++) {
+    out += chars.charAt(Math.floor(Math.random() * chars.length));
+  }
+  return out;
+}
+
+export function extractFirestoreErrorCode(error: unknown): string {
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    const c = String((error as { code?: unknown }).code || '').trim();
+    if (c) return c.slice(0, 64);
+  }
+  const msg = error instanceof Error ? error.message : String(error || '');
+  const lower = msg.toLowerCase();
+  if (lower.includes('permission-denied') || lower.includes('missing or insufficient permissions')) {
+    return 'permission-denied';
+  }
+  if (lower.includes('unavailable') || lower.includes('offline') || lower.includes('network')) {
+    return 'unavailable';
+  }
+  if (lower.includes('not-found') || lower.includes('no document to update')) {
+    return 'not-found';
+  }
+  if (lower.includes('aborted')) return 'aborted';
+  if (lower.includes('failed-precondition')) return 'failed-precondition';
+  return 'unknown';
+}
+
+export function parseFirestoreErrorInfo(error: unknown): Partial<FirestoreErrorInfo> | null {
+  const raw = error instanceof Error ? error.message : String(error || '');
+  if (!raw.startsWith('{') || !raw.includes('"operationType"')) return null;
+  try {
+    return JSON.parse(raw) as Partial<FirestoreErrorInfo>;
+  } catch {
+    return null;
+  }
 }
 
 export function sanitizeErrorMessage(raw: string): string {
@@ -99,11 +141,23 @@ export function handleFirestoreError(
   path: string | null
 ): never {
   const rawMessage = error instanceof Error ? error.message : String(error || 'Database error');
+  const code = extractFirestoreErrorCode(error);
+  const refCode = generateShortErrorCode();
+  const safeMsg = sanitizeErrorMessage(rawMessage);
   const errInfo: FirestoreErrorInfo = {
-    error: sanitizeErrorMessage(rawMessage),
+    error: safeMsg,
+    code,
+    refCode,
     operationType,
     path,
   };
+  console.error('[JEFF SALES360 Firestore Error]', {
+    refCode,
+    code,
+    operationType,
+    path,
+    message: safeMsg,
+  });
   throw new Error(JSON.stringify(errInfo));
 }
 

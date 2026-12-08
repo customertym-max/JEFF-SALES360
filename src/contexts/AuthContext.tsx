@@ -580,6 +580,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const permissions: StaffPermissions = useMemo(() => {
     if (member?.role === 'owner' || adminViewBusinessId) return DEFAULT_OWNER_PERMISSIONS;
     const raw = member?.permissions;
+    const isManager = member?.role === 'manager';
     return {
       makeSales: raw?.makeSales ?? false,
       editPrices: raw?.editPrices ?? false,
@@ -589,8 +590,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       viewReports: raw?.viewReports ?? false,
       manageExpenses: raw?.manageExpenses ?? false,
       manageCustomersSuppliers: raw?.manageCustomersSuppliers ?? false,
-      manageCyber: raw?.manageCyber ?? false,
-      runSessions: raw?.runSessions ?? raw?.makeSales ?? false,
+      manageCyber: raw?.manageCyber ?? isManager,
+      runSessions: raw?.runSessions ?? (isManager || Boolean(raw?.makeSales)),
     };
   }, [member, adminViewBusinessId]);
 

@@ -65,7 +65,7 @@ service cloud.firestore {
     function isBusinessMember(businessId) {
       return isSignedIn() &&
         exists(memberPath(businessId, request.auth.uid)) &&
-        get(memberPath(businessId, request.auth.uid)).data.active == true;
+        (!('active' in memberData(businessId)) || memberData(businessId).active == true);
     }
 
     function memberData(businessId) {
@@ -83,7 +83,10 @@ service cloud.firestore {
     function hasPermission(businessId, perm) {
       return isBusinessMember(businessId) && (
         memberData(businessId).role == 'owner' ||
-        (perm in memberData(businessId).permissions && memberData(businessId).permissions[perm] == true)
+        ('permissions' in memberData(businessId) &&
+         memberData(businessId).permissions is map &&
+         perm in memberData(businessId).permissions &&
+         memberData(businessId).permissions[perm] == true)
       );
     }
 
@@ -93,12 +96,16 @@ service cloud.firestore {
         hasPermission(businessId, 'makeSales');
     }
 
-    function hasActiveSubscription(businessId) {
-      let sub = get(subscriptionPath(businessId)).data;
-      return !sub.manualLocked && (
-        (sub.status == 'trial' && request.time < sub.trialEndsAt) ||
-        (sub.status == 'active' && request.time < sub.currentPeriodEnd)
+    function hasValidUnexpiredSubscription(sub) {
+      return (!('manualLocked' in sub) || sub.manualLocked == false) && (
+        (sub.status == 'trial' && 'trialEndsAt' in sub && sub.trialEndsAt is timestamp && request.time < sub.trialEndsAt) ||
+        (sub.status == 'active' && 'currentPeriodEnd' in sub && sub.currentPeriodEnd is timestamp && request.time < sub.currentPeriodEnd)
       );
+    }
+
+    function hasActiveSubscription(businessId) {
+      return exists(subscriptionPath(businessId)) &&
+        hasValidUnexpiredSubscription(get(subscriptionPath(businessId)).data);
     }
 
     function canOperate(businessId) {
@@ -203,8 +210,7 @@ service cloud.firestore {
       return s is map &&
         s.keys().hasAll([
           'vatRate', 'vatEnabled', 'currency', 'receiptFooter', 'paperSize',
-          'cyberEnabled', 'cyberRatePerHour', 'cyberMinCharge', 'cyberRoundingMinutes',
-          'paymentMethods', 'units'
+          'cyberEnabled', 'paymentMethods', 'units'
         ]) &&
         s.keys().hasOnly([
           'vatRate', 'vatEnabled', 'currency', 'receiptFooter', 'paperSize',
@@ -225,9 +231,9 @@ service cloud.firestore {
         s.receiptFooter is string && s.receiptFooter.size() <= 300 &&
         s.paperSize in ['58mm', '80mm', 'A4'] &&
         s.cyberEnabled is bool &&
-        s.cyberRatePerHour is number && s.cyberRatePerHour >= 0 &&
-        s.cyberMinCharge is number && s.cyberMinCharge >= 0 &&
-        s.cyberRoundingMinutes is number && s.cyberRoundingMinutes >= 0 && s.cyberRoundingMinutes <= 60 &&
+        (!('cyberRatePerHour' in s) || (s.cyberRatePerHour is number && s.cyberRatePerHour >= 0)) &&
+        (!('cyberMinCharge' in s) || (s.cyberMinCharge is number && s.cyberMinCharge >= 0)) &&
+        (!('cyberRoundingMinutes' in s) || (s.cyberRoundingMinutes is number && s.cyberRoundingMinutes >= 0 && s.cyberRoundingMinutes <= 60)) &&
         (!('cyberPerMinuteRate' in s) || (s.cyberPerMinuteRate is number && s.cyberPerMinuteRate >= 0)) &&
         (!('cyberGraceMinutes' in s) || (s.cyberGraceMinutes is number && s.cyberGraceMinutes >= 0 && s.cyberGraceMinutes <= 60)) &&
         (!('cyberDailyPassRate' in s) || (s.cyberDailyPassRate is number && s.cyberDailyPassRate >= 0)) &&
@@ -263,7 +269,7 @@ service cloud.firestore {
         isValidId(d.id) &&
         d.name is string && d.name.size() >= 2 && d.name.size() <= 150 &&
         d.type in ['shop', 'cyber', 'supermarket'] &&
-        d.location is string && d.location.size() >= 2 && d.location.size() <= 200 &&
+        d.location is string && d.location.size() >= 1 && d.location.size() <= 200 &&
         isValidPhone(d.phone) &&
         d.email is string && d.email.size() >= 3 && d.email.size() <= 200 &&
         d.kraPin is string && d.kraPin.size() <= 30 &&
@@ -390,7 +396,7 @@ service cloud.firestore {
           'voidedBy', 'clientTimestamp',
           'loyaltyPointsEarned', 'loyaltyPointsRedeemed', 'loyaltyDiscount',
           'creditDueDate', 'creditOverrideReason', 'walletPaid', 'promotionName',
-          'createdAt', 'updatedAt'
+          'summaryPending', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(d.id) &&
         isValidId(d.businessId) &&
@@ -422,6 +428,7 @@ service cloud.firestore {
         (!('creditOverrideReason' in d) || (d.creditOverrideReason is string && d.creditOverrideReason.size() <= 240)) &&
         (!('walletPaid' in d) || (d.walletPaid is number && d.walletPaid >= 0)) &&
         (!('promotionName' in d) || (d.promotionName is string && d.promotionName.size() <= 80)) &&
+        (!('summaryPending' in d) || d.summaryPending is bool) &&
         d.createdAt is timestamp &&
         d.updatedAt is timestamp;
     }
@@ -442,7 +449,7 @@ service cloud.firestore {
         isValidId(d.branchId) &&
         isValidId(d.saleId) &&
         d.receiptNumber is string && d.receiptNumber.size() >= 1 && d.receiptNumber.size() <= 64 &&
-        isValidId(d.productId) &&
+        d.productId is string && d.productId.size() >= 1 && d.productId.size() <= 128 &&
         d.name is string && d.name.size() >= 1 && d.name.size() <= 150 &&
         d.qty is number && d.qty > 0 &&
         d.unitPrice is number && d.unitPrice >= 0 &&
@@ -1000,6 +1007,30 @@ service cloud.firestore {
         d.updatedAt is timestamp;
     }
 
+    function areNonNegativeDailyStatValues(d) {
+      return (!('salesTotal' in d) || d.salesTotal >= 0) &&
+        (!('transactionCount' in d) || d.transactionCount >= 0) &&
+        (!('costOfGoods' in d) || d.costOfGoods >= 0) &&
+        (!('discountsTotal' in d) || d.discountsTotal >= 0) &&
+        (!('vatTotal' in d) || d.vatTotal >= 0) &&
+        (!('voidsCount' in d) || d.voidsCount >= 0) &&
+        (!('voidsTotal' in d) || d.voidsTotal >= 0) &&
+        (!('cashTotal' in d) || d.cashTotal >= 0) &&
+        (!('mpesaTotal' in d) || d.mpesaTotal >= 0) &&
+        (!('cardTotal' in d) || d.cardTotal >= 0) &&
+        (!('creditTotal' in d) || d.creditTotal >= 0) &&
+        (!('walletTotal' in d) || d.walletTotal >= 0) &&
+        (!('expensesTotal' in d) || d.expensesTotal >= 0) &&
+        (!('cyberTimeRevenue' in d) || d.cyberTimeRevenue >= 0) &&
+        (!('servicesRevenue' in d) || d.servicesRevenue >= 0) &&
+        (!('itemsRevenue' in d) || d.itemsRevenue >= 0) &&
+        (!('pagesPrinted' in d) || d.pagesPrinted >= 0) &&
+        (!('cyberSessionsCount' in d) || d.cyberSessionsCount >= 0) &&
+        (!('debtPaymentsTotal' in d) || d.debtPaymentsTotal >= 0) &&
+        (!('supplierPaymentsTotal' in d) || d.supplierPaymentsTotal >= 0) &&
+        (!('stockMovementsCount' in d) || d.stockMovementsCount >= 0);
+    }
+
     function isValidDailyProductStat(d) {
       return d.keys().hasAll(['id', 'businessId', 'branchId', 'date', 'productId', 'productName', 'category', 'isCyber', 'updatedAt']) &&
         d.keys().hasOnly([
@@ -1020,6 +1051,13 @@ service cloud.firestore {
         (!('costOfGoods' in d) || d.costOfGoods is number) &&
         (!('discountTotal' in d) || d.discountTotal is number) &&
         d.updatedAt is timestamp;
+    }
+
+    function areNonNegativeDailyProductStatValues(d) {
+      return (!('qtySold' in d) || d.qtySold >= 0) &&
+        (!('revenue' in d) || d.revenue >= 0) &&
+        (!('costOfGoods' in d) || d.costOfGoods >= 0) &&
+        (!('discountTotal' in d) || d.discountTotal >= 0);
     }
 
     function isValidDailyStaffStat(d) {
@@ -1043,6 +1081,16 @@ service cloud.firestore {
         (!('pagesPrinted' in d) || d.pagesPrinted is number) &&
         (!('cyberSessionsCount' in d) || d.cyberSessionsCount is number) &&
         d.updatedAt is timestamp;
+    }
+
+    function areNonNegativeDailyStaffStatValues(d) {
+      return (!('salesCount' in d) || d.salesCount >= 0) &&
+        (!('salesTotal' in d) || d.salesTotal >= 0) &&
+        (!('voidsCount' in d) || d.voidsCount >= 0) &&
+        (!('voidsTotal' in d) || d.voidsTotal >= 0) &&
+        (!('discountsTotal' in d) || d.discountsTotal >= 0) &&
+        (!('pagesPrinted' in d) || d.pagesPrinted >= 0) &&
+        (!('cyberSessionsCount' in d) || d.cyberSessionsCount >= 0);
     }
 
     function isValidDailyClosingReport(d) {
@@ -1148,12 +1196,21 @@ service cloud.firestore {
 
     function isValidErrorLog(d) {
       return d.keys().hasAll(['id', 'uid', 'businessId', 'route', 'message', 'appVersion', 'platform', 'createdAt']) &&
-        d.keys().hasOnly(['id', 'uid', 'businessId', 'route', 'message', 'appVersion', 'platform', 'createdAt']) &&
+        d.keys().hasOnly([
+          'id', 'uid', 'businessId', 'businessName', 'route', 'message',
+          'errorCode', 'operationType', 'path', 'shortRefCode',
+          'appVersion', 'platform', 'createdAt'
+        ]) &&
         isValidId(d.id) &&
         isValidId(d.uid) &&
         d.businessId is string && d.businessId.size() <= 128 &&
+        (!('businessName' in d) || (d.businessName is string && d.businessName.size() <= 150)) &&
         d.route is string && d.route.size() <= 120 &&
         d.message is string && d.message.size() >= 1 && d.message.size() <= 300 &&
+        (!('errorCode' in d) || (d.errorCode is string && d.errorCode.size() <= 80)) &&
+        (!('operationType' in d) || (d.operationType is string && d.operationType.size() <= 32)) &&
+        (!('path' in d) || (d.path is string && d.path.size() <= 200)) &&
+        (!('shortRefCode' in d) || (d.shortRefCode is string && d.shortRefCode.size() <= 16)) &&
         d.appVersion is string && d.appVersion.size() <= 40 &&
         d.platform is string && d.platform.size() <= 40 &&
         d.createdAt is timestamp;
@@ -1359,24 +1416,29 @@ service cloud.firestore {
         existsAfter(/databases/$(database)/documents/businesses/$(businessId)/subscription/current) &&
         existsAfter(/databases/$(database)/documents/businesses/$(businessId)/members/$(request.auth.uid)) &&
         existsAfter(/databases/$(database)/documents/phoneIndex/$(incoming().phone));
-      allow update: if isSignedIn() && isValidId(businessId) && isValidBusiness(incoming()) &&
+      allow update: if isSignedIn() && isValidId(businessId) &&
         incoming().id == existing().id &&
         incoming().ownerUid == existing().ownerUid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
-          isSuperAdmin() || (
-            isBusinessOwner(businessId) &&
-            hasActiveSubscription(businessId) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'type', 'location', 'phone', 'email', 'kraPin', 'logoUrl', 'settings', 'closureRequested', 'updatedAt'])
-          ) || (
+          (isValidBusiness(incoming()) && (
+            isSuperAdmin() || (
+              isBusinessOwner(businessId) &&
+              hasActiveSubscription(businessId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['name', 'type', 'location', 'phone', 'email', 'kraPin', 'logoUrl', 'settings', 'closureRequested', 'updatedAt'])
+            )
+          )) || (
             isBusinessMember(businessId) &&
-            hasActiveSubscription(businessId) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['lastLoginAt', 'updatedAt'])
-          ) || (
-            isBusinessMember(businessId) &&
-            hasActiveSubscription(businessId) &&
-            hasPermission(businessId, 'makeSales') &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['lastSaleAt', 'updatedAt'])
+            hasActiveSubscription(businessId) && (
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly(['lastLoginAt', 'updatedAt']) &&
+                incoming().lastLoginAt is string && incoming().lastLoginAt.size() <= 40
+              ) || (
+                hasPermission(businessId, 'makeSales') &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['lastSaleAt', 'updatedAt']) &&
+                incoming().lastSaleAt is string && incoming().lastSaleAt.size() <= 40
+              )
+            )
           )
         );
       allow delete: if isSuperAdmin();
@@ -1516,18 +1578,21 @@ service cloud.firestore {
             (getAfter(/databases/$(database)/documents/businesses/$(businessId)).data.ownerUid == request.auth.uid && incoming().isMain == true) ||
             (isBusinessOwner(businessId) && hasActiveSubscription(businessId))
           );
-        allow update: if isSignedIn() && isValidId(branchId) && isValidBranch(incoming()) &&
+        allow update: if isSignedIn() && isValidId(branchId) &&
           incoming().id == existing().id &&
           incoming().businessId == existing().businessId &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time && (
-            isSuperAdmin() || (
-              isBusinessOwner(businessId) &&
-              hasActiveSubscription(businessId) &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['name', 'location', 'phone', 'isMain', 'active', 'receiptSeq', 'branchCode', 'updatedAt'])
-            ) || (
+            (isValidBranch(incoming()) && (
+              isSuperAdmin() || (
+                isBusinessOwner(businessId) &&
+                hasActiveSubscription(businessId) &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['name', 'location', 'phone', 'isMain', 'active', 'receiptSeq', 'branchCode', 'updatedAt'])
+              )
+            )) || (
               hasActiveSubscription(businessId) &&
               hasPermission(businessId, 'makeSales') &&
+              incoming().receiptSeq is number && incoming().receiptSeq >= 0 &&
               incoming().diff(existing()).affectedKeys().hasOnly(['receiptSeq', 'updatedAt'])
             )
           );
@@ -1578,7 +1643,11 @@ service cloud.firestore {
           incoming().id == movementId &&
           incoming().businessId == businessId &&
           incoming().createdAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && (hasPermission(businessId, 'manageStock') || hasPermission(businessId, 'makeSales'))));
+          (isSuperAdmin() || (hasActiveSubscription(businessId) && (
+            hasPermission(businessId, 'manageStock') ||
+            hasPermission(businessId, 'makeSales') ||
+            hasPermission(businessId, 'voidSales')
+          )));
         allow update, delete: if false;
       }
 
@@ -1608,12 +1677,19 @@ service cloud.firestore {
                     'paymentMethod', 'paymentSplit', 'mpesaRef', 'amountPaid', 'changeGiven',
                     'customerId', 'customerName', 'status', 'voidReason', 'voidedBy',
                     'loyaltyPointsEarned', 'loyaltyPointsRedeemed', 'loyaltyDiscount',
-                    'creditDueDate', 'creditOverrideReason', 'promotionName', 'updatedAt'
+                    'creditDueDate', 'creditOverrideReason', 'walletPaid', 'promotionName',
+                    'summaryPending', 'updatedAt'
                   ])
                 ) ||
                 (existing().status == 'completed' && incoming().status in ['voided', 'refunded'] && hasPermission(businessId, 'voidSales') &&
                   incoming().voidedBy == request.auth.uid &&
                   incoming().diff(existing()).affectedKeys().hasOnly(['status', 'voidReason', 'voidedBy', 'updatedAt'])
+                ) ||
+                (existing().status in ['completed', 'voided'] &&
+                  incoming().status == existing().status &&
+                  incoming().summaryPending == false &&
+                  (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'makeSales') || hasPermission(businessId, 'voidSales') || hasPermission(businessId, 'viewReports')) &&
+                  incoming().diff(existing()).affectedKeys().hasOnly(['summaryPending', 'updatedAt'])
                 )
               )
             )
@@ -2071,11 +2147,14 @@ service cloud.firestore {
                 ((isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'giveDiscounts')) &&
                   existing().status in ['active', 'paused', 'completed', 'pending_payment'] &&
                   incoming().status != 'voided' &&
-                  ((incoming().adjustedReason is string && incoming().adjustedReason.size() >= 3) ||
-                   (incoming().waiveReason is string && incoming().waiveReason.size() >= 3)) &&
+                  ((!('adjustedReason' in incoming()) || incoming().adjustedReason == '') || (incoming().adjustedReason is string && incoming().adjustedReason.size() >= 3)) &&
+                  ((!('waiveReason' in incoming()) || incoming().waiveReason == '') || (incoming().waiveReason is string && incoming().waiveReason.size() >= 3)) &&
                   incoming().diff(existing()).affectedKeys().hasOnly([
-                    'startedAt', 'endedAt', 'durationMinutes', 'timeCost', 'discount',
-                    'totalCost', 'waiveReason', 'adjustedBy', 'adjustedReason', 'notes', 'updatedAt'
+                    'stationId', 'stationName', 'customerId', 'customerName',
+                    'startedAt', 'pausedAt', 'totalPausedMs', 'lastResumedAt',
+                    'endedAt', 'durationMinutes', 'timeCost', 'services', 'servicesTotal',
+                    'items', 'itemsTotal', 'discount', 'totalCost', 'walletPaid', 'paymentMethod',
+                    'waiveReason', 'adjustedBy', 'adjustedReason', 'notes', 'status', 'saleId', 'updatedAt'
                   ])
                 ) ||
                 ((isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'voidSales')) &&
@@ -2233,56 +2312,94 @@ service cloud.firestore {
         allow update, delete: if false;
       }
 
-      // Pre-aggregated Daily Branch Summaries (viewReports / Manager / Owner read; atomic operational writes)
+      // Pre-aggregated Daily Branch Summaries (viewReports / Manager / Owner read; atomic operational writes; NO deletes)
       match /dailyStats/{statId} {
         allow get: if isValidId(statId) && (isSuperAdmin() || (canOperate(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'viewReports'))));
         allow list: if isSuperAdmin() || (canOperate(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'viewReports')));
-        allow create: if isSignedIn() && isValidId(statId) && isValidDailyStat(incoming()) &&
+        allow create: if isSignedIn() && isValidId(statId) &&
+          isValidDailyStat(incoming()) &&
+          areNonNegativeDailyStatValues(incoming()) &&
           incoming().id == statId &&
           incoming().businessId == businessId &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && isBusinessMember(businessId)));
-        allow update: if isSignedIn() && isValidId(statId) && isValidDailyStat(incoming()) &&
+          (isSuperAdmin() || (hasActiveSubscription(businessId) && (
+            isBusinessManagerOrOwner(businessId) ||
+            hasPermission(businessId, 'makeSales') ||
+            hasPermission(businessId, 'voidSales') ||
+            hasPermission(businessId, 'manageStock') ||
+            hasPermission(businessId, 'manageExpenses') ||
+            hasPermission(businessId, 'manageCustomersSuppliers') ||
+            hasPermission(businessId, 'runSessions') ||
+            hasPermission(businessId, 'viewReports')
+          )));
+        allow update: if isSignedIn() && isValidId(statId) &&
+          isValidDailyStat(incoming()) &&
           incoming().id == existing().id &&
           incoming().businessId == existing().businessId &&
           incoming().branchId == existing().branchId &&
           incoming().date == existing().date &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && isBusinessMember(businessId)));
-        allow delete: if isSuperAdmin() || (isValidId(statId) && hasActiveSubscription(businessId) && isBusinessOwner(businessId));
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'salesTotal', 'transactionCount', 'costOfGoods', 'grossProfit',
+            'discountsTotal', 'vatTotal', 'voidsCount', 'voidsTotal',
+            'cashTotal', 'mpesaTotal', 'cardTotal', 'creditTotal', 'walletTotal',
+            'expensesTotal', 'cyberTimeRevenue', 'servicesRevenue', 'itemsRevenue',
+            'pagesPrinted', 'cyberSessionsCount', 'debtPaymentsTotal',
+            'supplierPaymentsTotal', 'stockMovementsCount', 'updatedAt'
+          ]) &&
+          (isSuperAdmin() || (hasActiveSubscription(businessId) && (
+            isBusinessManagerOrOwner(businessId) ||
+            hasPermission(businessId, 'makeSales') ||
+            hasPermission(businessId, 'voidSales') ||
+            hasPermission(businessId, 'manageStock') ||
+            hasPermission(businessId, 'manageExpenses') ||
+            hasPermission(businessId, 'manageCustomersSuppliers') ||
+            hasPermission(businessId, 'runSessions') ||
+            hasPermission(businessId, 'viewReports')
+          )));
+        allow delete: if false;
       }
 
-      // Pre-aggregated Daily Product & Service Summaries
+      // Pre-aggregated Daily Product & Service Summaries (NO deletes)
       match /dailyProductStats/{statId} {
         allow get: if isValidId(statId) && (isSuperAdmin() || (canOperate(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'viewReports'))));
         allow list: if isSuperAdmin() || (canOperate(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'viewReports')));
-        allow create: if isSignedIn() && isValidId(statId) && isValidDailyProductStat(incoming()) &&
+        allow create: if isSignedIn() && isValidId(statId) &&
+          isValidDailyProductStat(incoming()) &&
+          areNonNegativeDailyProductStatValues(incoming()) &&
           incoming().id == statId &&
           incoming().businessId == businessId &&
           incoming().updatedAt == request.time &&
           (isSuperAdmin() || (hasActiveSubscription(businessId) && (
-            isBusinessOwner(businessId) ||
+            isBusinessManagerOrOwner(businessId) ||
             hasPermission(businessId, 'makeSales') ||
             hasPermission(businessId, 'voidSales') ||
-            hasPermission(businessId, 'runSessions')
+            hasPermission(businessId, 'runSessions') ||
+            hasPermission(businessId, 'viewReports')
           )));
-        allow update: if isSignedIn() && isValidId(statId) && isValidDailyProductStat(incoming()) &&
+        allow update: if isSignedIn() && isValidId(statId) &&
+          isValidDailyProductStat(incoming()) &&
           incoming().id == existing().id &&
           incoming().businessId == existing().businessId &&
           incoming().branchId == existing().branchId &&
           incoming().date == existing().date &&
           incoming().productId == existing().productId &&
           incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'productName', 'category', 'isCyber',
+            'qtySold', 'revenue', 'costOfGoods', 'discountTotal', 'updatedAt'
+          ]) &&
           (isSuperAdmin() || (hasActiveSubscription(businessId) && (
-            isBusinessOwner(businessId) ||
+            isBusinessManagerOrOwner(businessId) ||
             hasPermission(businessId, 'makeSales') ||
             hasPermission(businessId, 'voidSales') ||
-            hasPermission(businessId, 'runSessions')
+            hasPermission(businessId, 'runSessions') ||
+            hasPermission(businessId, 'viewReports')
           )));
-        allow delete: if isSuperAdmin() || (isValidId(statId) && hasActiveSubscription(businessId) && isBusinessOwner(businessId));
+        allow delete: if false;
       }
 
-      // Pre-aggregated Daily Staff Performance Summaries (attendants can only read their own doc)
+      // Pre-aggregated Daily Staff Performance Summaries (attendants can only read their own doc; NO deletes)
       match /dailyStaffStats/{statId} {
         allow get: if isValidId(statId) && (isSuperAdmin() || (canOperate(businessId) && (
           isBusinessManagerOrOwner(businessId) ||
@@ -2294,20 +2411,39 @@ service cloud.firestore {
           hasPermission(businessId, 'viewReports') ||
           existing().uid == request.auth.uid
         ));
-        allow create: if isSignedIn() && isValidId(statId) && isValidDailyStaffStat(incoming()) &&
+        allow create: if isSignedIn() && isValidId(statId) &&
+          isValidDailyStaffStat(incoming()) &&
+          areNonNegativeDailyStaffStatValues(incoming()) &&
           incoming().id == statId &&
           incoming().businessId == businessId &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && isBusinessMember(businessId)));
-        allow update: if isSignedIn() && isValidId(statId) && isValidDailyStaffStat(incoming()) &&
+          (isSuperAdmin() || (hasActiveSubscription(businessId) && (
+            isBusinessManagerOrOwner(businessId) ||
+            hasPermission(businessId, 'makeSales') ||
+            hasPermission(businessId, 'voidSales') ||
+            hasPermission(businessId, 'runSessions') ||
+            hasPermission(businessId, 'viewReports')
+          )));
+        allow update: if isSignedIn() && isValidId(statId) &&
+          isValidDailyStaffStat(incoming()) &&
           incoming().id == existing().id &&
           incoming().businessId == existing().businessId &&
           incoming().branchId == existing().branchId &&
           incoming().date == existing().date &&
           incoming().uid == existing().uid &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && isBusinessMember(businessId)));
-        allow delete: if isSuperAdmin() || (isValidId(statId) && hasActiveSubscription(businessId) && isBusinessOwner(businessId));
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'staffName', 'salesCount', 'salesTotal', 'voidsCount', 'voidsTotal',
+            'discountsTotal', 'pagesPrinted', 'cyberSessionsCount', 'updatedAt'
+          ]) &&
+          (isSuperAdmin() || (hasActiveSubscription(businessId) && (
+            isBusinessManagerOrOwner(businessId) ||
+            hasPermission(businessId, 'makeSales') ||
+            hasPermission(businessId, 'voidSales') ||
+            hasPermission(businessId, 'runSessions') ||
+            hasPermission(businessId, 'viewReports')
+          )));
+        allow delete: if false;
       }
 
       // Saved One-Page Daily Closing Reports

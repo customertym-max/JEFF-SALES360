@@ -315,6 +315,7 @@ export interface Sale {
   creditOverrideReason?: string;
   walletPaid?: number;
   promotionName?: string;
+  summaryPending?: boolean;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }
@@ -913,6 +914,11 @@ export interface ErrorLogEntry {
   id: string;
   uid: string;
   businessId: string;
+  businessName?: string;
+  errorCode?: string;
+  operationType?: string;
+  path?: string;
+  shortRefCode?: string;
   route: string;
   message: string;
   appVersion: string;

@@ -35,9 +35,11 @@ const LazyBarcodeScannerModal = lazy(() =>
 );
 import {
   createSaleTransaction,
+  recordClientErrorLog,
   saveCustomer,
   voidSaleTransaction,
 } from '../services/firestoreService';
+import { parseFirestoreErrorInfo } from '../lib/firebase';
 import { customerSchema, mapOperationErrorToMessage } from '../utils/validation';
 import {
   CashierShift,
@@ -91,6 +93,10 @@ export const POSPage: React.FC<{
   const [historyModalOpen, setHistoryModalOpen] = useState(false);
   const [receiptSale, setReceiptSale] = useState<Sale | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [checkoutError, setCheckoutError] = useState<{
+    refCode: string;
+    status: 'completed' | 'held';
+  } | null>(null);
 
   // Weighed item modal
   const [weightProduct, setWeightProduct] = useState<Product | null>(null);
@@ -454,6 +460,10 @@ export const POSPage: React.FC<{
     [sales, activeBranchId]
   );
 
+  useEffect(() => {
+    setCheckoutError(null);
+  }, [cart, paymentMethod, selectedCustomerId, cartDiscount, amountTendered, mpesaRef, splitAmounts]);
+
   const resetCart = () => {
     setCart([]);
     setCartDiscount(0);
@@ -470,10 +480,12 @@ export const POSPage: React.FC<{
     setOverrideModalOpen(false);
     setCreditOverrideReason('');
     setCreditOverrideInfo(null);
+    setCheckoutError(null);
   };
 
   const handleCheckout = async (status: 'completed' | 'held', overrideReasonArg?: string) => {
     if (!business || !user || !activeBranchId || submitting) return;
+    setCheckoutError(null);
     if (!permissions.makeSales) {
       showToast('You do not have permission to process sales.', 'error');
       return;
@@ -603,7 +615,7 @@ export const POSPage: React.FC<{
 
     setSubmitting(true);
     try {
-      const { receiptNumber } = await createSaleTransaction({
+      const { receiptNumber, summaryPending } = await createSaleTransaction({
         businessId: business.id,
         sale: salePayload,
         productsMap,
@@ -620,11 +632,44 @@ export const POSPage: React.FC<{
         showToast('Sale placed on hold', 'info');
       } else {
         showToast(`Sale ${receiptNumber} completed (${formatKES(totalAmount)})`, 'success');
-        setReceiptSale({ ...salePayload, receiptNumber, createdAt: null, updatedAt: null });
+        setReceiptSale({
+          ...salePayload,
+          receiptNumber,
+          summaryPending,
+          createdAt: null,
+          updatedAt: null,
+        });
       }
       resetCart();
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Checkout failed. Please try again.'), 'error');
+      const parsed = parseFirestoreErrorInfo(err);
+      const rawMsg = (parsed?.error || (err instanceof Error ? err.message : String(err))).toLowerCase();
+      const isUserFixable =
+        rawMsg.includes('not enough stock') ||
+        rawMsg.includes('credit limit exceeded') ||
+        rawMsg.includes('registered customer') ||
+        rawMsg.includes('prepaid wallet');
+
+      if (isUserFixable) {
+        showToast(mapOperationErrorToMessage(err, 'Checkout failed. Please check your items.'), 'error');
+      } else {
+        const refCode = await recordClientErrorLog({
+          uid: user.uid,
+          businessId: business.id,
+          businessName: business.name,
+          route: 'pos-checkout',
+          message: parsed?.error || (err instanceof Error ? err.message : String(err)),
+          errorCode: parsed?.code,
+          operationType: parsed?.operationType || 'write',
+          path: parsed?.path || `businesses/${business.id}/sales/${saleId}`,
+          shortRefCode: parsed?.refCode,
+        });
+        setCheckoutError({ refCode, status });
+        showToast(
+          `We could not save this sale. Tap Retry. Reference code: ${refCode}`,
+          'error'
+        );
+      }
     } finally {
       setSubmitting(false);
     }
@@ -1366,6 +1411,33 @@ export const POSPage: React.FC<{
               </div>
             )}
           </div>
+
+          {/* Persistent Save Error & Retry Card (Never Lose a Sale) */}
+          {checkoutError && (
+            <div
+              role="alert"
+              className="rounded-xl border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/50 p-3 space-y-2"
+            >
+              <div className="flex items-start gap-2 text-xs text-red-900 dark:text-red-200">
+                <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                <p className="leading-relaxed">
+                  We could not save this sale. Your items are still here. Tap Retry. If it keeps failing, contact support and quote code{' '}
+                  <strong className="font-mono font-bold select-all">{checkoutError.refCode}</strong>.
+                </p>
+              </div>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => void handleCheckout(checkoutError.status)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white px-3 py-1.5 text-xs font-bold disabled:opacity-50"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  {submitting ? 'Retrying...' : 'Retry'}
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Action Buttons */}
           <div className="grid grid-cols-3 gap-2 pt-1">

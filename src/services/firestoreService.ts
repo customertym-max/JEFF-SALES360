@@ -19,7 +19,14 @@ import {
   QueryDocumentSnapshot,
   DocumentData,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import {
+  db,
+  extractFirestoreErrorCode,
+  generateShortErrorCode,
+  handleFirestoreError,
+  OperationType,
+  sanitizeErrorMessage,
+} from '../lib/firebase';
 import { notifyPendingWrite } from '../hooks/useOnlineStatus';
 import {
   AdminAuditLog,
@@ -114,6 +121,42 @@ export async function logAudit(
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, path);
   }
+}
+
+export async function recordClientErrorLog(params: {
+  uid: string;
+  businessId?: string;
+  businessName?: string;
+  route: string;
+  message: string;
+  errorCode?: string;
+  operationType?: string;
+  path?: string;
+  shortRefCode?: string;
+}): Promise<string> {
+  const id = generateId('err');
+  const shortRefCode = (params.shortRefCode || generateShortErrorCode()).slice(0, 12).toUpperCase();
+  try {
+    await setDoc(doc(db, 'errorLogs', id), {
+      id,
+      uid: params.uid,
+      businessId: (params.businessId || '').slice(0, 128),
+      businessName: (params.businessName || '').slice(0, 150),
+      route: (params.route || 'unknown').slice(0, 120),
+      message: sanitizeErrorMessage(params.message || 'Unknown error'),
+      errorCode: (params.errorCode || 'unknown').slice(0, 80),
+      operationType: (params.operationType || '').slice(0, 32),
+      path: (params.path || '').slice(0, 200),
+      shortRefCode,
+      appVersion: '1.0.0',
+      platform:
+        typeof navigator !== 'undefined' ? (navigator.platform || 'web').slice(0, 40) : 'web',
+      createdAt: serverTimestamp(),
+    });
+  } catch {
+    // Diagnostic logging must never break primary checkout or mask original errors
+  }
+  return shortRefCode;
 }
 
 type MergeSetFn = (ref: ReturnType<typeof doc>, data: Record<string, unknown>) => void;
@@ -869,7 +912,7 @@ export async function createSaleTransaction(params: {
   resumeHeldSaleId?: string;
   cyberSessionId?: string;
   timezone?: string;
-}): Promise<{ receiptNumber: string }> {
+}): Promise<{ receiptNumber: string; summaryPending?: boolean }> {
   const isCompleted = params.sale.status === 'completed';
   const branchRef = doc(db, 'businesses', params.businessId, 'branches', params.sale.branchId);
   const saleRef = doc(db, 'businesses', params.businessId, 'sales', params.sale.id);
@@ -895,8 +938,18 @@ export async function createSaleTransaction(params: {
   const dueDays = Math.max(1, Number(params.creditDueDays || 30));
   const newDueDate = new Date(Date.now() + dueDays * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
 
+  const isBusinessValidationError = (err: unknown): boolean => {
+    const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+    return (
+      msg.includes('not enough stock') ||
+      msg.includes('credit limit exceeded') ||
+      msg.includes('registered customer') ||
+      msg.includes('prepaid wallet')
+    );
+  };
+
   // Use a full Firestore transaction when online so sequential receipt number + stock + credit + loyalty commit atomically.
-  const runOnlineTx = async (): Promise<string> => {
+  const runOnlineTx = async (includeSummaries: boolean): Promise<string> => {
     return runTransaction(db, async (tx) => {
       const branchSnap = await tx.get(branchRef);
       const currentSeq = branchSnap.exists()
@@ -972,10 +1025,11 @@ export async function createSaleTransaction(params: {
         }
       }
 
-      const salePayload = {
+      const salePayload: Omit<Sale, 'createdAt' | 'updatedAt'> = {
         ...params.sale,
         receiptNumber: finalReceiptNumber,
         creditDueDate: creditAdded > 0 ? params.sale.creditDueDate || newDueDate : params.sale.creditDueDate || '',
+        summaryPending: isCompleted && !includeSummaries,
       };
 
       if (params.resumeHeldSaleId) {
@@ -1002,7 +1056,9 @@ export async function createSaleTransaction(params: {
           loyaltyDiscount: Number(salePayload.loyaltyDiscount || 0),
           creditDueDate: salePayload.creditDueDate || '',
           creditOverrideReason: salePayload.creditOverrideReason || '',
+          walletPaid: Number(salePayload.walletPaid || 0),
           promotionName: (salePayload.promotionName || '').slice(0, 80),
+          summaryPending: Boolean(salePayload.summaryPending),
           updatedAt: serverTimestamp(),
         });
       } else {
@@ -1126,20 +1182,18 @@ export async function createSaleTransaction(params: {
           tx.update(custRef, custUpdates);
         }
 
-        const mergedProdMap = new Map(params.productsMap);
-        for (const [k, v] of productSnapshots.entries()) mergedProdMap.set(k, v);
-        writeSaleSummaryMutations({
-          mergeSet: (r, d) => tx.set(r, d, { merge: true }),
-          businessId: params.businessId,
-          sale: salePayload,
-          productsMap: mergedProdMap,
-          direction: 1,
-          timezone: params.timezone,
-        });
-        tx.update(doc(db, 'businesses', params.businessId), {
-          lastSaleAt: new Date().toISOString(),
-          updatedAt: serverTimestamp(),
-        });
+        if (includeSummaries) {
+          const mergedProdMap = new Map(params.productsMap);
+          for (const [k, v] of productSnapshots.entries()) mergedProdMap.set(k, v);
+          writeSaleSummaryMutations({
+            mergeSet: (r, d) => tx.set(r, d, { merge: true }),
+            businessId: params.businessId,
+            sale: salePayload,
+            productsMap: mergedProdMap,
+            direction: 1,
+            timezone: params.timezone,
+          });
+        }
       }
 
       return finalReceiptNumber;
@@ -1147,7 +1201,7 @@ export async function createSaleTransaction(params: {
   };
 
   // Offline-safe atomic writeBatch fallback using Firestore persistent local cache
-  const runOfflineBatch = async (): Promise<string> => {
+  const runOfflineBatch = async (includeSummaries = true): Promise<string> => {
     if (isCompleted && creditAdded > 0 && params.customer) {
       const limitAmt = Number(params.customer.creditLimit || 0);
       const curBal = Number(params.customer.creditBalance || 0);
@@ -1185,10 +1239,11 @@ export async function createSaleTransaction(params: {
       : params.sale.receiptNumber;
 
     const batch = writeBatch(db);
-    const salePayload = {
+    const salePayload: Omit<Sale, 'createdAt' | 'updatedAt'> = {
       ...params.sale,
       receiptNumber: finalReceiptNumber,
       creditDueDate: creditAdded > 0 ? params.sale.creditDueDate || newDueDate : params.sale.creditDueDate || '',
+      summaryPending: isCompleted && !includeSummaries,
     };
 
     if (params.resumeHeldSaleId) {
@@ -1215,7 +1270,9 @@ export async function createSaleTransaction(params: {
         loyaltyDiscount: Number(salePayload.loyaltyDiscount || 0),
         creditDueDate: salePayload.creditDueDate || '',
         creditOverrideReason: salePayload.creditOverrideReason || '',
+        walletPaid: Number(salePayload.walletPaid || 0),
         promotionName: (salePayload.promotionName || '').slice(0, 80),
+        summaryPending: Boolean(salePayload.summaryPending),
         updatedAt: serverTimestamp(),
       });
     } else {
@@ -1328,18 +1385,16 @@ export async function createSaleTransaction(params: {
         batch.update(doc(db, 'businesses', params.businessId, 'customers', params.customer.id), custUpdates);
       }
 
-      writeSaleSummaryMutations({
-        mergeSet: (r, d) => batch.set(r, d, { merge: true }),
-        businessId: params.businessId,
-        sale: salePayload,
-        productsMap: params.productsMap,
-        direction: 1,
-        timezone: params.timezone,
-      });
-      batch.update(doc(db, 'businesses', params.businessId), {
-        lastSaleAt: new Date().toISOString(),
-        updatedAt: serverTimestamp(),
-      });
+      if (includeSummaries) {
+        writeSaleSummaryMutations({
+          mergeSet: (r, d) => batch.set(r, d, { merge: true }),
+          businessId: params.businessId,
+          sale: salePayload,
+          productsMap: params.productsMap,
+          direction: 1,
+          timezone: params.timezone,
+        });
+      }
     }
 
     notifyPendingWrite(1);
@@ -1347,41 +1402,88 @@ export async function createSaleTransaction(params: {
     return finalReceiptNumber;
   };
 
+  let summaryPending = false;
   try {
     let receiptNumber = '';
     if (typeof navigator !== 'undefined' && navigator.onLine) {
       try {
-        receiptNumber = await runOnlineTx();
-        try {
-          const numPart = Number(receiptNumber.split('-')[1] || 0);
-          if (numPart > 0) {
-            localStorage.setItem(`sales360_seq_${params.businessId}_${params.sale.branchId}`, String(numPart));
-          }
-        } catch {
-          // ignore
-        }
+        receiptNumber = await runOnlineTx(true);
       } catch (txErr) {
-        const msg = txErr instanceof Error ? txErr.message.toLowerCase() : '';
-        if (
-          msg.includes('not enough stock') ||
-          msg.includes('credit limit exceeded') ||
-          msg.includes('registered customer') ||
-          msg.includes('prepaid wallet')
-        ) {
+        if (isBusinessValidationError(txErr)) {
           throw txErr;
         }
+        const msg = txErr instanceof Error ? txErr.message.toLowerCase() : '';
         if (msg.includes('offline') || msg.includes('unavailable') || msg.includes('network')) {
-          receiptNumber = await runOfflineBatch();
+          receiptNumber = await runOfflineBatch(true);
         } else {
-          throw txErr;
+          // Isolate summary writes if the full transaction failed so a customer's real sale never blocks on dailyStats/dailyProductStats/dailyStaffStats.
+          const errCode = extractFirestoreErrorCode(txErr);
+          const refCode = generateShortErrorCode();
+          console.error('[SaleTX primary attempt failed — retrying core sale without summaries]', {
+            refCode,
+            errCode,
+            businessId: params.businessId,
+            saleId: params.sale.id,
+          });
+          void recordClientErrorLog({
+            uid: params.sale.cashierUid,
+            businessId: params.businessId,
+            route: 'pos-checkout-primary',
+            message: txErr instanceof Error ? txErr.message : String(txErr),
+            errorCode: errCode,
+            operationType: OperationType.WRITE,
+            path: `businesses/${params.businessId}/sales/${params.sale.id}`,
+            shortRefCode: refCode,
+          });
+
+          receiptNumber = await runOnlineTx(false);
+          summaryPending = isCompleted;
         }
       }
+      try {
+        const numPart = Number(receiptNumber.split('-')[1] || 0);
+        if (numPart > 0) {
+          localStorage.setItem(`sales360_seq_${params.businessId}_${params.sale.branchId}`, String(numPart));
+        }
+      } catch {
+        // ignore
+      }
     } else {
-      receiptNumber = await runOfflineBatch();
+      receiptNumber = await runOfflineBatch(true);
+    }
+
+    // Non-critical metadata update isolated from the atomic sale commit so legacy business doc validation never aborts a sale.
+    if (isCompleted) {
+      void updateDoc(doc(db, 'businesses', params.businessId), {
+        lastSaleAt: new Date().toISOString(),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+
+      // If summary writes were deferred, attempt an immediate non-blocking background sync.
+      if (summaryPending) {
+        void retryPendingSaleSummaries({
+          businessId: params.businessId,
+          sales: [
+            {
+              ...params.sale,
+              receiptNumber,
+              summaryPending: true,
+              createdAt: null,
+              updatedAt: null,
+            },
+          ],
+          productsMap: params.productsMap,
+          timezone: params.timezone,
+        })
+          .then((fixedCount) => {
+            if (fixedCount > 0) summaryPending = false;
+          })
+          .catch(() => {});
+      }
     }
 
     if (isCompleted && params.sale.creditOverrideReason?.trim()) {
-      await logAudit(
+      void logAudit(
         params.businessId,
         params.sale.cashierUid,
         params.sale.cashierName,
@@ -1389,18 +1491,12 @@ export async function createSaleTransaction(params: {
         'sale',
         params.sale.id,
         `Override for ${params.sale.customerName} (${receiptNumber}, +${formatKES(creditAdded)}): ${params.sale.creditOverrideReason}`
-      );
+      ).catch(() => {});
     }
 
-    return { receiptNumber };
+    return { receiptNumber, summaryPending };
   } catch (err) {
-    if (
-      err instanceof Error &&
-      (err.message.includes('Not enough stock') ||
-        err.message.includes('Credit limit exceeded') ||
-        err.message.includes('registered customer') ||
-        err.message.includes('prepaid wallet'))
-    ) {
+    if (isBusinessValidationError(err)) {
       throw err;
     }
     handleFirestoreError(err, OperationType.WRITE, `businesses/${params.businessId}/sales/${params.sale.id}`);
@@ -1475,15 +1571,57 @@ export async function voidSaleTransaction(params: {
       });
     }
 
-    writeSaleSummaryMutations({
-      mergeSet: (r, d) => batch.set(r, d, { merge: true }),
-      businessId: params.businessId,
-      sale: params.sale,
-      productsMap: params.productsMap,
-      direction: -1,
-      timezone: params.timezone,
-      countAsVoid: true,
-    });
+    const tz = params.timezone || DEFAULT_BUSINESS_TIMEZONE;
+    const dateIso = getBusinessDateISO(params.sale.clientTimestamp, tz);
+    const compactDate = toCompactDateKey(dateIso);
+    const branchKey = sanitizeStatDocKeyPart(params.sale.branchId);
+    const dailyStatId = `${branchKey}_${compactDate}`.slice(0, 128);
+    const staffStatId = `${branchKey}_${compactDate}_${sanitizeStatDocKeyPart(params.sale.cashierUid)}`.slice(0, 128);
+
+    let dailyExists = true;
+    let staffExists = true;
+    if (typeof navigator === 'undefined' || navigator.onLine) {
+      try {
+        const [dSnap, sSnap] = await Promise.all([
+          getDoc(doc(db, 'businesses', params.businessId, 'dailyStats', dailyStatId)),
+          getDoc(doc(db, 'businesses', params.businessId, 'dailyStaffStats', staffStatId)),
+        ]);
+        dailyExists = dSnap.exists();
+        staffExists = sSnap.exists();
+      } catch {
+        // fallback gracefully if offline cache miss
+      }
+    }
+
+    if (dailyExists && staffExists) {
+      writeSaleSummaryMutations({
+        mergeSet: (r, d) => batch.set(r, d, { merge: true }),
+        businessId: params.businessId,
+        sale: params.sale,
+        productsMap: params.productsMap,
+        direction: -1,
+        timezone: params.timezone,
+        countAsVoid: true,
+      });
+    } else {
+      const totalAmt = Number(params.sale.totalAmount || 0);
+      writeDailyStatDelta({
+        mergeSet: (r, d) => batch.set(r, d, { merge: true }),
+        businessId: params.businessId,
+        branchId: params.sale.branchId,
+        dateIso,
+        deltas: { voidsCount: 1, voidsTotal: totalAmt },
+      });
+      writeDailyStaffDelta({
+        mergeSet: (r, d) => batch.set(r, d, { merge: true }),
+        businessId: params.businessId,
+        branchId: params.sale.branchId,
+        dateIso,
+        uid: params.sale.cashierUid,
+        staffName: params.sale.cashierName,
+        deltas: { voidsCount: 1, voidsTotal: totalAmt },
+      });
+    }
   }
 
   try {
@@ -5393,27 +5531,105 @@ export async function rebuildBusinessSummaries(params: {
       }
     }
 
-    notify(55, 'Clearing stale summary documents...');
+    notify(55, 'Reconciling stale summary documents...');
     const [oldDailySnap, oldProdSnap, oldStaffSnap] = await Promise.all([
       getDocs(collection(db, 'businesses', params.businessId, 'dailyStats')),
       getDocs(collection(db, 'businesses', params.businessId, 'dailyProductStats')),
       getDocs(collection(db, 'businesses', params.businessId, 'dailyStaffStats')),
     ]);
 
-    const deleteRefs = [
-      ...oldDailySnap.docs.map((d) => d.ref),
-      ...oldProdSnap.docs.map((d) => d.ref),
-      ...oldStaffSnap.docs.map((d) => d.ref),
-    ];
-    for (let i = 0; i < deleteRefs.length; i += 350) {
-      const chunk = deleteRefs.slice(i, i + 350);
-      const batch = writeBatch(db);
-      for (const ref of chunk) batch.delete(ref);
-      await batch.commit();
+    // Summaries are append/update-only (deletes disallowed in Security Rules).
+    // Zero out any orphaned historical summary docs instead of deleting them.
+    const writeOps: Array<{ ref: ReturnType<typeof doc>; data: Record<string, unknown>; isUpdate?: boolean }> = [];
+
+    for (const d of oldDailySnap.docs) {
+      if (!dailyMap.has(d.id)) {
+        const cur = d.data() as DailyStat;
+        writeOps.push({
+          ref: d.ref,
+          data: {
+            id: cur.id || d.id,
+            businessId: cur.businessId || params.businessId,
+            branchId: cur.branchId || 'main',
+            date: cur.date || '1970-01-01',
+            salesTotal: 0,
+            transactionCount: 0,
+            costOfGoods: 0,
+            grossProfit: 0,
+            discountsTotal: 0,
+            vatTotal: 0,
+            voidsCount: 0,
+            voidsTotal: 0,
+            cashTotal: 0,
+            mpesaTotal: 0,
+            cardTotal: 0,
+            creditTotal: 0,
+            walletTotal: 0,
+            expensesTotal: 0,
+            cyberTimeRevenue: 0,
+            servicesRevenue: 0,
+            itemsRevenue: 0,
+            pagesPrinted: 0,
+            cyberSessionsCount: 0,
+            debtPaymentsTotal: 0,
+            supplierPaymentsTotal: 0,
+            stockMovementsCount: 0,
+            updatedAt: serverTimestamp(),
+          },
+        });
+      }
+    }
+
+    for (const d of oldProdSnap.docs) {
+      if (!prodMap.has(d.id)) {
+        const cur = d.data() as DailyProductStat;
+        writeOps.push({
+          ref: d.ref,
+          data: {
+            id: cur.id || d.id,
+            businessId: cur.businessId || params.businessId,
+            branchId: cur.branchId || 'main',
+            date: cur.date || '1970-01-01',
+            productId: cur.productId || 'misc',
+            productName: cur.productName || 'Item',
+            category: cur.category || 'General',
+            isCyber: Boolean(cur.isCyber),
+            qtySold: 0,
+            revenue: 0,
+            costOfGoods: 0,
+            discountTotal: 0,
+            updatedAt: serverTimestamp(),
+          },
+        });
+      }
+    }
+
+    for (const d of oldStaffSnap.docs) {
+      if (!staffMap.has(d.id)) {
+        const cur = d.data() as DailyStaffStat;
+        writeOps.push({
+          ref: d.ref,
+          data: {
+            id: cur.id || d.id,
+            businessId: cur.businessId || params.businessId,
+            branchId: cur.branchId || 'main',
+            date: cur.date || '1970-01-01',
+            uid: cur.uid || 'unknown',
+            staffName: cur.staffName || 'Staff',
+            salesCount: 0,
+            salesTotal: 0,
+            voidsCount: 0,
+            voidsTotal: 0,
+            discountsTotal: 0,
+            pagesPrinted: 0,
+            cyberSessionsCount: 0,
+            updatedAt: serverTimestamp(),
+          },
+        });
+      }
     }
 
     notify(75, 'Writing recalculated summary documents...');
-    const writeOps: Array<{ ref: ReturnType<typeof doc>; data: Record<string, unknown> }> = [];
     for (const row of dailyMap.values()) {
       writeOps.push({
         ref: doc(db, 'businesses', params.businessId, 'dailyStats', row.id),
@@ -5433,10 +5649,24 @@ export async function rebuildBusinessSummaries(params: {
       });
     }
 
+    for (const d of salesSnap.docs) {
+      const s = d.data() as Sale;
+      if (s.summaryPending) {
+        writeOps.push({
+          ref: d.ref,
+          data: { summaryPending: false, updatedAt: serverTimestamp() },
+          isUpdate: true,
+        });
+      }
+    }
+
     for (let i = 0; i < writeOps.length; i += 350) {
       const chunk = writeOps.slice(i, i + 350);
       const batch = writeBatch(db);
-      for (const op of chunk) batch.set(op.ref, op.data);
+      for (const op of chunk) {
+        if (op.isUpdate) batch.update(op.ref, op.data);
+        else batch.set(op.ref, op.data);
+      }
       await batch.commit();
       const pct = 75 + Math.round(((i + chunk.length) / Math.max(1, writeOps.length)) * 20);
       notify(Math.min(96, pct), `Saved ${Math.min(i + chunk.length, writeOps.length)} / ${writeOps.length} summary records...`);
@@ -5462,6 +5692,36 @@ export async function rebuildBusinessSummaries(params: {
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `businesses/${params.businessId}/dailyStats`);
   }
+}
+
+export async function retryPendingSaleSummaries(params: {
+  businessId: string;
+  sales: Sale[];
+  productsMap: Map<string, Product>;
+  timezone?: string;
+}): Promise<number> {
+  const pending = params.sales.filter((s) => s.summaryPending && s.status === 'completed');
+  if (pending.length === 0) return 0;
+
+  let fixed = 0;
+  for (const sale of pending.slice(0, 15)) {
+    const batch = writeBatch(db);
+    writeSaleSummaryMutations({
+      mergeSet: (r, d) => batch.set(r, d, { merge: true }),
+      businessId: params.businessId,
+      sale,
+      productsMap: params.productsMap,
+      direction: 1,
+      timezone: params.timezone,
+    });
+    batch.update(doc(db, 'businesses', params.businessId, 'sales', sale.id), {
+      summaryPending: false,
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+    fixed += 1;
+  }
+  return fixed;
 }
 
 export async function exportBusinessSnapshot(businessId: string): Promise<Record<string, unknown[]>> {

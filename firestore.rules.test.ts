@@ -417,4 +417,246 @@ describe.runIf(Boolean(EMULATOR_HOST))('Firestore Rules Emulator Suite (@firebas
       })
     );
   });
+
+  it('allows Cyber Owner (including legacy business/branch docs) to complete a KES 70 Cash printing sale end-to-end', async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const adminDb = ctx.firestore();
+      const now = Timestamp.now();
+      const future = Timestamp.fromMillis(Date.now() + 7 * 86400_000);
+
+      // Legacy cyber business doc (e.g., BLEXY CYBER missing newer settings fields & manualLocked)
+      await setDoc(doc(adminDb, 'businesses', 'biz_cyber'), {
+        id: 'biz_cyber',
+        name: 'BLEXY CYBER',
+        type: 'cyber',
+        location: 'Nairobi',
+        phone: '+254700111222',
+        email: 'blexy@cyber.ke',
+        kraPin: '',
+        logoUrl: '',
+        ownerUid: 'owner_cyber',
+        settings: {
+          vatRate: 16,
+          vatEnabled: false,
+          currency: 'KES',
+          receiptFooter: 'Asante',
+          paperSize: '80mm',
+          cyberEnabled: true,
+          paymentMethods: ['Cash', 'M-Pesa'],
+          units: ['pcs'],
+        },
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      await setDoc(doc(adminDb, 'businesses', 'biz_cyber', 'subscription', 'current'), {
+        businessId: 'biz_cyber',
+        status: 'trial',
+        trialEndsAt: future,
+        currentPeriodStart: now,
+        currentPeriodEnd: future,
+        createdAt: now,
+        updatedAt: now,
+        updatedBy: 'owner_cyber',
+      });
+
+      await setDoc(doc(adminDb, 'businesses', 'biz_cyber', 'members', 'owner_cyber'), {
+        uid: 'owner_cyber',
+        businessId: 'biz_cyber',
+        name: 'Blexy Owner',
+        email: 'blexy@cyber.ke',
+        phone: '+254700111222',
+        role: 'owner',
+        branchId: 'br_main',
+        permissions: makeDefaultPermissions({ makeSales: true }),
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      await setDoc(doc(adminDb, 'businesses', 'biz_cyber', 'branches', 'br_main'), {
+        id: 'br_main',
+        businessId: 'biz_cyber',
+        name: 'Main',
+        isMain: true,
+        receiptSeq: 0,
+        createdAt: now,
+        updatedAt: now,
+      });
+    });
+
+    const ownerDb = testEnv.authenticatedContext('owner_cyber', {
+      email: 'blexy@cyber.ke',
+      email_verified: true,
+    }).firestore();
+
+    // 1. Sale document ("printing", qty 7, KES 10, total KES 70, Cash)
+    await assertSucceeds(
+      setDoc(doc(ownerDb, 'businesses', 'biz_cyber', 'sales', 'sale_print_70'), {
+        id: 'sale_print_70',
+        businessId: 'biz_cyber',
+        branchId: 'br_main',
+        receiptNumber: 'BR1-00001',
+        items: [
+          {
+            productId: 'srv_printing',
+            name: 'printing',
+            qty: 7,
+            unitPrice: 10,
+            buyingPrice: 0,
+            discount: 0,
+            total: 70,
+            unit: 'page',
+            isCyber: true,
+          },
+        ],
+        subtotal: 70,
+        discountTotal: 0,
+        vatAmount: 0,
+        totalAmount: 70,
+        profitTotal: 70,
+        paymentMethod: 'cash',
+        paymentSplit: { cash: 70, mpesa: 0, card: 0, credit: 0 },
+        mpesaRef: '',
+        amountPaid: 70,
+        changeGiven: 0,
+        customerId: '',
+        customerName: 'Walk-in Customer',
+        cashierUid: 'owner_cyber',
+        cashierName: 'Blexy Owner',
+        status: 'completed',
+        voidReason: '',
+        voidedBy: '',
+        clientTimestamp: new Date().toISOString(),
+        loyaltyPointsEarned: 0,
+        loyaltyPointsRedeemed: 0,
+        loyaltyDiscount: 0,
+        creditOverrideReason: '',
+        promotionName: '',
+        summaryPending: false,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    // 2. Normalized saleItem doc
+    await assertSucceeds(
+      setDoc(doc(ownerDb, 'businesses', 'biz_cyber', 'saleItems', 'sale_print_70_i1'), {
+        id: 'sale_print_70_i1',
+        businessId: 'biz_cyber',
+        branchId: 'br_main',
+        saleId: 'sale_print_70',
+        receiptNumber: 'BR1-00001',
+        productId: 'srv_printing',
+        name: 'printing',
+        qty: 7,
+        unitPrice: 10,
+        buyingPrice: 0,
+        discount: 0,
+        total: 70,
+        unit: 'page',
+        isCyber: true,
+        cashierUid: 'owner_cyber',
+        createdAt: serverTimestamp(),
+      })
+    );
+
+    // 3. Branch receiptSeq increment even on legacy branch doc
+    await assertSucceeds(
+      updateDoc(doc(ownerDb, 'businesses', 'biz_cyber', 'branches', 'br_main'), {
+        receiptSeq: 1,
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    // 4. Summary docs: create succeeds, update succeeds, delete ALWAYS fails
+    await assertSucceeds(
+      setDoc(doc(ownerDb, 'businesses', 'biz_cyber', 'dailyStats', 'br_main_20261208'), {
+        id: 'br_main_20261208',
+        businessId: 'biz_cyber',
+        branchId: 'br_main',
+        date: '2026-12-08',
+        salesTotal: 70,
+        transactionCount: 1,
+        servicesRevenue: 70,
+        cashTotal: 70,
+        updatedAt: serverTimestamp(),
+      })
+    );
+    await assertSucceeds(
+      updateDoc(doc(ownerDb, 'businesses', 'biz_cyber', 'dailyStats', 'br_main_20261208'), {
+        salesTotal: 140,
+        transactionCount: 2,
+        updatedAt: serverTimestamp(),
+      })
+    );
+    await assertFails(
+      deleteDoc(doc(ownerDb, 'businesses', 'biz_cyber', 'dailyStats', 'br_main_20261208'))
+    );
+
+    await assertSucceeds(
+      setDoc(doc(ownerDb, 'businesses', 'biz_cyber', 'dailyProductStats', 'br_main_20261208_srv_printing'), {
+        id: 'br_main_20261208_srv_printing',
+        businessId: 'biz_cyber',
+        branchId: 'br_main',
+        date: '2026-12-08',
+        productId: 'srv_printing',
+        productName: 'printing',
+        category: 'Cyber Services',
+        isCyber: true,
+        qtySold: 7,
+        revenue: 70,
+        costOfGoods: 0,
+        discountTotal: 0,
+        updatedAt: serverTimestamp(),
+      })
+    );
+    await assertFails(
+      deleteDoc(doc(ownerDb, 'businesses', 'biz_cyber', 'dailyProductStats', 'br_main_20261208_srv_printing'))
+    );
+
+    await assertSucceeds(
+      setDoc(doc(ownerDb, 'businesses', 'biz_cyber', 'dailyStaffStats', 'br_main_20261208_owner_cyber'), {
+        id: 'br_main_20261208_owner_cyber',
+        businessId: 'biz_cyber',
+        branchId: 'br_main',
+        date: '2026-12-08',
+        uid: 'owner_cyber',
+        staffName: 'Blexy Owner',
+        salesCount: 1,
+        salesTotal: 70,
+        updatedAt: serverTimestamp(),
+      })
+    );
+    await assertFails(
+      deleteDoc(doc(ownerDb, 'businesses', 'biz_cyber', 'dailyStaffStats', 'br_main_20261208_owner_cyber'))
+    );
+
+    // 5. Business lastSaleAt update & summaryPending clear both succeed
+    await assertSucceeds(
+      updateDoc(doc(ownerDb, 'businesses', 'biz_cyber'), {
+        lastSaleAt: '2026-12-08T10:00:00.000Z',
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    // 6. Diagnostic error log create succeeds cleanly
+    await assertSucceeds(
+      setDoc(doc(ownerDb, 'errorLogs', 'err_sample_1'), {
+        id: 'err_sample_1',
+        uid: 'owner_cyber',
+        businessId: 'biz_cyber',
+        businessName: 'BLEXY CYBER',
+        route: 'pos-checkout',
+        message: 'Sample error',
+        errorCode: 'permission-denied',
+        operationType: 'write',
+        path: 'businesses/biz_cyber/sales/s1',
+        shortRefCode: '7F3A',
+        appVersion: '1.0.0',
+        platform: 'web',
+        createdAt: serverTimestamp(),
+      })
+    );
+  });
 });
+

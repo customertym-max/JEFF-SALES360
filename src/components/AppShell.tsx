@@ -1,4 +1,4 @@
-import React, { lazy, Suspense, useEffect, useMemo, useState } from 'react';
+import React, { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -37,6 +37,7 @@ import {
 } from 'lucide-react';
 import { collection, limit, onSnapshot, orderBy, query, where } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { retryPendingSaleSummaries } from '../services/firestoreService';
 import { useAuth } from '../contexts/AuthContext';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -159,6 +160,8 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
   const [cyberVouchers, setCyberVouchers] = useState<CyberVoucher[]>([]);
   const [walletTransactions, setWalletTransactions] = useState<WalletTransaction[]>([]);
   const [printJobs, setPrintJobs] = useState<PrintJob[]>([]);
+  const [fixingTotals, setFixingTotals] = useState(false);
+  const lastSummaryRetryKeyRef = useRef<string>('');
 
   const isManagerOrOwner =
     member?.role === 'owner' || member?.role === 'manager' || !!adminViewBusinessId;
@@ -288,6 +291,61 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
     permissions.makeSales,
     permissions.voidSales,
     permissions.manageExpenses,
+  ]);
+
+  const pendingSummarySales = useMemo(
+    () => sales.filter((s) => s.summaryPending && s.status === 'completed'),
+    [sales]
+  );
+
+  useEffect(() => {
+    if (
+      !user ||
+      !business?.id ||
+      isLocked ||
+      !isOnline ||
+      pendingSummarySales.length === 0 ||
+      fixingTotals
+    ) {
+      return;
+    }
+    const batchKey = pendingSummarySales
+      .slice(0, 15)
+      .map((s) => s.id)
+      .join(',');
+    if (lastSummaryRetryKeyRef.current === batchKey) return;
+    lastSummaryRetryKeyRef.current = batchKey;
+
+    const pMap = new Map<string, Product>();
+    for (const p of products) pMap.set(p.id, p);
+
+    let cancelled = false;
+    setFixingTotals(true);
+    void retryPendingSaleSummaries({
+      businessId: business.id,
+      sales: pendingSummarySales,
+      productsMap: pMap,
+      timezone: business.settings.businessTimezone,
+    })
+      .catch(() => {
+        // Keep indicator visible on failure; reports page Rebuild summaries remains available
+      })
+      .finally(() => {
+        if (!cancelled) setFixingTotals(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    user,
+    business?.id,
+    business?.settings.businessTimezone,
+    isLocked,
+    isOnline,
+    pendingSummarySales,
+    products,
+    fixingTotals,
   ]);
 
   const hasCatalogItems = useMemo(
@@ -839,6 +897,16 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
               </span>
               {pendingOpsCount > 0 && <span className="sm:hidden font-mono">{pendingOpsCount}</span>}
             </button>
+
+            {(fixingTotals || pendingSummarySales.length > 0) && isOnline && (
+              <span
+                title="Syncing report totals in background"
+                className="inline-flex items-center gap-1 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300 px-2.5 py-1.5 text-[11px] font-semibold"
+              >
+                <RefreshCw className={`w-3 h-3 ${fixingTotals ? 'animate-spin' : ''}`} />
+                <span className="hidden md:inline">Fixing totals...</span>
+              </span>
+            )}
 
             <div className="hidden sm:block">
               <PWAInstallButton compact />

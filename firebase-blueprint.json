@@ -236,6 +236,8 @@
         "creditDueDate": { "type": "string", "maxLength": 30 },
         "creditOverrideReason": { "type": "string", "maxLength": 240 },
         "walletPaid": { "type": "number" },
+        "promotionName": { "type": "string", "maxLength": 80 },
+        "summaryPending": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -932,8 +934,13 @@
         "id": { "type": "string", "maxLength": 128 },
         "uid": { "type": "string", "maxLength": 128 },
         "businessId": { "type": "string", "maxLength": 128 },
+        "businessName": { "type": "string", "maxLength": 150 },
         "route": { "type": "string", "maxLength": 120 },
         "message": { "type": "string", "maxLength": 300 },
+        "errorCode": { "type": "string", "maxLength": 80 },
+        "operationType": { "type": "string", "maxLength": 32 },
+        "path": { "type": "string", "maxLength": 200 },
+        "shortRefCode": { "type": "string", "maxLength": 16 },
         "appVersion": { "type": "string", "maxLength": 40 },
         "platform": { "type": "string", "maxLength": 40 },
         "createdAt": { "type": "string", "format": "date-time" }
