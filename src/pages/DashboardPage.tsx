@@ -34,7 +34,8 @@ import {
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../components/Toast';
 import { clockInStaff, clockOutStaff, updateBusinessSettings } from '../services/firestoreService';
-import { mapOperationErrorToMessage } from '../utils/validation';
+import { SaveErrorBanner } from '../components/SaveErrorBanner';
+import { handleSaveFailure, SaveErrorState } from '../utils/safeSave';
 import { DEFAULT_BUSINESS_TIMEZONE, getBusinessDateISO } from '../utils/reporting';
 import {
   AttendanceRecord,
@@ -61,7 +62,9 @@ const PERMISSION_SUMMARY: Array<{ key: keyof StaffPermissions; label: string }> 
   { key: 'manageStock', label: 'Manage Stock & Inventory' },
   { key: 'viewReports', label: 'View Financial Reports' },
   { key: 'manageExpenses', label: 'Manage Expenses' },
-  { key: 'manageCustomersSuppliers', label: 'Manage Customers & Suppliers' },
+  { key: 'manageCustomers', label: 'Manage Customers & Debts' },
+  { key: 'manageSuppliers', label: 'Manage Suppliers' },
+  { key: 'manageStaff', label: 'Manage Staff & Attendance' },
 ];
 
 export const DashboardPage: React.FC<{
@@ -115,6 +118,8 @@ export const DashboardPage: React.FC<{
   const [clocking, setClocking] = useState(false);
   const [chartDays, setChartDays] = useState<7 | 30>(7);
   const [dismissingChecklist, setDismissingChecklist] = useState(false);
+  const [saveError, setSaveError] = useState<SaveErrorState | null>(null);
+  const [lastRetryAction, setLastRetryAction] = useState<'dismiss' | 'clock' | null>(null);
 
   const isManagerOrOwner =
     member?.role === 'owner' || member?.role === 'manager' || !!adminViewBusinessId;
@@ -365,6 +370,8 @@ export const DashboardPage: React.FC<{
   const handleDismissChecklist = async () => {
     if (!business || !user || dismissingChecklist) return;
     setDismissingChecklist(true);
+    setSaveError(null);
+    setLastRetryAction('dismiss');
     try {
       await updateBusinessSettings(
         business.id,
@@ -378,7 +385,19 @@ export const DashboardPage: React.FC<{
         member?.name || user.email || 'Owner'
       );
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not dismiss checklist.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: member?.role === 'owner' || !!adminViewBusinessId,
+        actionLabel: 'dismiss setup checklist',
+        route: 'dashboard-checklist',
+        operationType: 'update',
+        path: `businesses/${business.id}`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not dismiss checklist.',
+      });
+      setSaveError(errState);
     } finally {
       setDismissingChecklist(false);
     }
@@ -387,6 +406,8 @@ export const DashboardPage: React.FC<{
   const handleClockToggle = async () => {
     if (!business || !user || !activeBranchId || clocking) return;
     setClocking(true);
+    setSaveError(null);
+    setLastRetryAction('clock');
     try {
       if (myOpenAttendance) {
         await clockOutStaff(business.id, myOpenAttendance.id);
@@ -401,10 +422,27 @@ export const DashboardPage: React.FC<{
         showToast('Shift clocked in!', 'success');
       }
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Attendance update failed.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: Boolean(member && member.active !== false),
+        actionLabel: 'clock attendance',
+        route: 'dashboard-attendance',
+        operationType: myOpenAttendance ? 'update' : 'create',
+        path: `businesses/${business.id}/attendance`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Attendance update failed.',
+      });
+      setSaveError(errState);
     } finally {
       setClocking(false);
     }
+  };
+
+  const handleRetrySave = () => {
+    if (lastRetryAction === 'dismiss') void handleDismissChecklist();
+    else if (lastRetryAction === 'clock') void handleClockToggle();
   };
 
   // =========================================================================
@@ -413,6 +451,12 @@ export const DashboardPage: React.FC<{
   if (!canViewManagementDashboard) {
     return (
       <div className="space-y-6">
+        <SaveErrorBanner
+          error={saveError}
+          onRetry={lastRetryAction ? handleRetrySave : undefined}
+          onDismiss={() => setSaveError(null)}
+          retrying={clocking || dismissingChecklist}
+        />
         <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
             <div className="text-xs font-semibold text-slate-500 uppercase font-mono">
@@ -547,6 +591,12 @@ export const DashboardPage: React.FC<{
   // =========================================================================
   return (
     <div className="space-y-6">
+      <SaveErrorBanner
+        error={saveError}
+        onRetry={lastRetryAction ? handleRetrySave : undefined}
+        onDismiss={() => setSaveError(null)}
+        retrying={clocking || dismissingChecklist}
+      />
       {/* Subscription Warning Banners */}
       {(isTrial || daysLeft <= 7) && (
         <div

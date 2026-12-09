@@ -19,6 +19,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { useToast } from '../components/Toast';
 import { PWAInstallButton } from '../components/PWAInstallButton';
+import { SaveErrorBanner } from '../components/SaveErrorBanner';
 import {
   clearSampleBusinessData,
   createBranch,
@@ -35,9 +36,9 @@ import {
   queueOfflinePhoto,
   recordExportHistory,
 } from '../utils/offlineQueue';
+import { handleSaveFailure, SaveErrorState } from '../utils/safeSave';
 import {
   compressImageToDataUrl,
-  mapOperationErrorToMessage,
   normalizeKenyanPhone,
 } from '../utils/validation';
 import { AVAILABLE_TIMEZONES, DEFAULT_BUSINESS_TIMEZONE } from '../utils/reporting';
@@ -75,7 +76,7 @@ export const SettingsPage: React.FC<{
   members = [],
   attendance = [],
 }) => {
-  const { business, branches, activeBranchId, user, member } = useAuth();
+  const { business, branches, activeBranchId, user, member, adminViewBusinessId } = useAuth();
   const {
     isOnline,
     pendingOpsCount,
@@ -84,6 +85,9 @@ export const SettingsPage: React.FC<{
     clearLocalCacheAfterSync,
   } = useOnlineStatus();
   const { showToast } = useToast();
+  const [settingsError, setSettingsError] = useState<SaveErrorState | null>(null);
+  const canManageSettings =
+    member?.role === 'owner' || member?.role === 'manager' || Boolean(adminViewBusinessId);
 
   const [name, setName] = useState(business?.name || '');
   const [type, setType] = useState<BusinessType>(business?.type || 'shop');
@@ -298,9 +302,21 @@ export const SettingsPage: React.FC<{
         actorName
       );
       setPhone(normalizedPhone);
+      setSettingsError(null);
       showToast('Business settings saved', 'success');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Failed to update settings.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageSettings,
+        actionLabel: 'update business settings',
+        route: 'settings-save',
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Failed to update settings.',
+      });
+      setSettingsError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSaving(false);
     }
@@ -309,6 +325,7 @@ export const SettingsPage: React.FC<{
   const handleAddBranch = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newBranchName.trim() || addingBranch) return;
+    setSettingsError(null);
     setAddingBranch(true);
     try {
       await createBranch(business.id, {
@@ -320,7 +337,18 @@ export const SettingsPage: React.FC<{
       setNewBranchLoc('');
       showToast('Branch created', 'success');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Failed to create branch.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: member?.role === 'owner' || member?.role === 'manager' || Boolean(adminViewBusinessId),
+        actionLabel: 'create branch',
+        route: 'settings-create-branch',
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Failed to create branch.',
+      });
+      setSettingsError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setAddingBranch(false);
     }
@@ -384,7 +412,18 @@ export const SettingsPage: React.FC<{
       setExportHistory(getExportHistory(business.id));
       showToast('Full JSON backup exported & recorded', 'success');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Export failed.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageSettings,
+        actionLabel: 'export business backup',
+        route: 'settings-export-json',
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Export failed.',
+      });
+      setSettingsError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setExporting(false);
     }
@@ -444,7 +483,18 @@ export const SettingsPage: React.FC<{
       setClosureReason('');
       showToast('Account closure request sent to Super Admin for confirmation.', 'info');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not submit closure request.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: member?.role === 'owner',
+        actionLabel: 'request account closure',
+        route: 'settings-closure-request',
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not submit closure request.',
+      });
+      setSettingsError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSubmittingClosure(false);
     }
@@ -473,7 +523,18 @@ export const SettingsPage: React.FC<{
         'success'
       );
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not load demo data.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageSettings,
+        actionLabel: 'load demo data',
+        route: 'settings-load-demo',
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not load demo data.',
+      });
+      setSettingsError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSeedingDemo(false);
     }
@@ -487,7 +548,18 @@ export const SettingsPage: React.FC<{
       setConfirmClearDemo(false);
       showToast('Sample demo items removed.', 'info');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not clear demo items.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageSettings,
+        actionLabel: 'clear demo items',
+        route: 'settings-clear-demo',
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not clear demo items.',
+      });
+      setSettingsError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setClearingDemo(false);
     }
@@ -495,6 +567,7 @@ export const SettingsPage: React.FC<{
 
   return (
     <div className="space-y-6 max-w-4xl">
+      <SaveErrorBanner error={settingsError} onDismiss={() => setSettingsError(null)} />
       <form
         onSubmit={handleSaveSettings}
         className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-5"

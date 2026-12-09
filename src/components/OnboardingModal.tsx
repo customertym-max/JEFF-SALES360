@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from './Toast';
+import { SaveErrorBanner } from './SaveErrorBanner';
 import {
   bulkCreateKinyoziChairs,
   saveKinyoziBarber,
@@ -20,7 +21,8 @@ import {
   seedSampleBusinessData,
   updateBusinessSettings,
 } from '../services/firestoreService';
-import { compressImageToDataUrl, mapOperationErrorToMessage, normalizeKenyanPhone } from '../utils/validation';
+import { handleSaveFailure, SaveErrorState } from '../utils/safeSave';
+import { compressImageToDataUrl, normalizeKenyanPhone } from '../utils/validation';
 import { KinyoziPayModel, PaperSize } from '../types';
 
 export const OnboardingModal: React.FC<{
@@ -74,6 +76,7 @@ export const OnboardingModal: React.FC<{
   const [includeSalonServices, setIncludeSalonServices] = useState(false);
 
   const [saving, setSaving] = useState(false);
+  const [modalError, setModalError] = useState<SaveErrorState | null>(null);
 
   if (!open || !business || !user) return null;
 
@@ -128,9 +131,21 @@ export const OnboardingModal: React.FC<{
         user.uid,
         actorName
       );
+      setModalError(null);
       setStep(2);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not save business details.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: true,
+        actionLabel: 'save business details',
+        route: 'onboarding-step1',
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not save business details.',
+      });
+      setModalError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSaving(false);
     }
@@ -138,6 +153,7 @@ export const OnboardingModal: React.FC<{
 
   const handleSaveStep2 = async () => {
     if (saving) return;
+    setModalError(null);
     setSaving(true);
     try {
       await updateBusinessSettings(
@@ -160,7 +176,18 @@ export const OnboardingModal: React.FC<{
       );
       setStep(3);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not save receipt format.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: true,
+        actionLabel: 'save receipt format',
+        route: 'onboarding-step2',
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not save receipt format.',
+      });
+      setModalError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSaving(false);
     }
@@ -215,7 +242,18 @@ export const OnboardingModal: React.FC<{
       await markCatalogDoneAndClose();
       showToast('First product added! Your workspace is ready.', 'success');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not add product.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: true,
+        actionLabel: 'add first product',
+        route: 'onboarding-step3-product',
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not add product.',
+      });
+      setModalError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSaving(false);
     }
@@ -223,13 +261,25 @@ export const OnboardingModal: React.FC<{
 
   const handleLoadCyberServices = async () => {
     if (saving) return;
+    setModalError(null);
     setSaving(true);
     try {
       await seedDefaultCyberServices(business.id);
       await markCatalogDoneAndClose();
       showToast('Kenyan Cyber & Gov services price list loaded!', 'success');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not load services.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: true,
+        actionLabel: 'load cyber services',
+        route: 'onboarding-step3-cyber',
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not load services.',
+      });
+      setModalError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSaving(false);
     }
@@ -287,6 +337,7 @@ export const OnboardingModal: React.FC<{
             baseSalary: kinyoziPayModel === 'salary_plus_commission' ? 15000 : 0,
             fixedPerServiceAmount: kinyoziPayModel === 'fixed_per_service' ? 100 : 0,
           },
+          isUpdate: false,
           actorUid: user.uid,
           actorName,
         });
@@ -294,7 +345,18 @@ export const OnboardingModal: React.FC<{
       await markCatalogDoneAndClose();
       showToast('Kinyozi price list, chairs & barber setup completed!', 'success');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not complete Kinyozi setup.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: true,
+        actionLabel: 'complete kinyozi setup',
+        route: 'onboarding-step3-kinyozi',
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not complete Kinyozi setup.',
+      });
+      setModalError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSaving(false);
     }
@@ -302,6 +364,7 @@ export const OnboardingModal: React.FC<{
 
   const handleLoadDemoCatalog = async () => {
     if (saving || !activeBranchId) return;
+    setModalError(null);
     setSaving(true);
     try {
       await seedSampleBusinessData({
@@ -314,7 +377,18 @@ export const OnboardingModal: React.FC<{
       await markCatalogDoneAndClose();
       showToast('Sample catalog loaded! You can clear demo items anytime in Settings.', 'success');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not load demo catalog.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: true,
+        actionLabel: 'load demo catalog',
+        route: 'onboarding-step3-demo',
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not load demo catalog.',
+      });
+      setModalError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSaving(false);
     }
@@ -360,6 +434,8 @@ export const OnboardingModal: React.FC<{
             <X className="w-4 h-4" />
           </button>
         </div>
+
+        <SaveErrorBanner error={modalError} onDismiss={() => setModalError(null)} />
 
         {/* Stepper */}
         <div className="grid grid-cols-3 gap-2">

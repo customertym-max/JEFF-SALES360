@@ -51,7 +51,7 @@ export async function handleSaveFailure(params: {
   business?: Pick<Business, 'id' | 'name'> | null;
   fallbackMessage?: string;
 }): Promise<SaveErrorState> {
-  if (!params.uiAllowed) {
+  if (!params.uiAllowed && params.member?.role !== 'owner') {
     return {
       kind: 'permission',
       message: formatPermissionDeniedMessage(params.actionLabel, params.requiredPermission),

@@ -40,8 +40,12 @@ import {
 } from 'lucide-react';
 import { collection, limit, onSnapshot, orderBy, query, where } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
-import { retryPendingSaleSummaries } from '../services/firestoreService';
+import {
+  retryPendingExpenseSummaries,
+  retryPendingSaleSummaries,
+} from '../services/firestoreService';
 import { useAuth } from '../contexts/AuthContext';
+import { useToast } from './Toast';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { PWAInstallButton } from './PWAInstallButton';
 import { SubscriptionPayScreen } from './SubscriptionPayScreen';
@@ -132,6 +136,7 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
     storageQuota,
     retrySync,
   } = useOnlineStatus();
+  const { showToast } = useToast();
 
   const [activeTab, setActiveTab] = useState<string>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -177,6 +182,7 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
 
   const isManagerOrOwner =
     member?.role === 'owner' || member?.role === 'manager' || !!adminViewBusinessId;
+  const canManageStaff = isManagerOrOwner || Boolean(permissions.manageStaff);
   const bizType = business?.type || 'shop';
   const isCyberEnabled = bizType === 'cyber' || Boolean(business?.settings.cyberEnabled);
   const isKinyoziChairsEnabled =
@@ -223,8 +229,8 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
     subscribeCol<CashierShift>('cashierShifts', setCashierShifts, 60);
     subscribeCol<BranchSchedule>('staffSchedules', setBranchSchedules, 40, 'updatedAt');
 
-    // Attendants can only read their own attendance records per firestore.rules
-    if (isManagerOrOwner) {
+    // Attendants can only read their own attendance records unless granted manageStaff
+    if (canManageStaff) {
       subscribeCol<AttendanceRecord>('attendance', setAttendance, 120);
     } else {
       const attQ = query(
@@ -252,7 +258,7 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
 
     if (
       isManagerOrOwner ||
-      permissions.manageCustomersSuppliers ||
+      permissions.manageCustomers ||
       permissions.makeSales ||
       permissions.voidSales
     ) {
@@ -260,7 +266,7 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
       subscribeCol<DebtPayment>('debtPayments', setDebtPayments, 80);
     }
 
-    if (isManagerOrOwner || permissions.manageCustomersSuppliers || permissions.manageStock) {
+    if (isManagerOrOwner || permissions.manageSuppliers || permissions.manageStock) {
       subscribeCol<Supplier>('suppliers', setSuppliers, 150);
       subscribeCol<Purchase>('purchases', setPurchases, 80);
       subscribeCol<SupplierPayment>('supplierPayments', setSupplierPayments, 80);
@@ -274,9 +280,12 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
       subscribeCol<RecurringExpense>('recurringExpenses', setRecurringExpenses, 60);
     }
 
-    if (isManagerOrOwner) {
+    if (canManageStaff) {
       subscribeCol<BusinessMember>('members', setMembers, 80);
       subscribeCol<StaffInvite>('invites', setInvites, 60);
+    }
+
+    if (isManagerOrOwner) {
       subscribeCol<AuditLog>('auditLogs', setAuditLogs, 80);
       subscribeCol<StaffHRProfile>('staffHR', setStaffHR, 80);
       subscribeCol<PayrollNote>('payrollNotes', setPayrollNotes, 80);
@@ -290,7 +299,7 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
         subscribeCol<CyberVoucher>('cyberVouchers', setCyberVouchers, 150);
         subscribeCol<PrintJob>('printJobs', setPrintJobs, 100);
       }
-      if (canRunCyberSessions || permissions.manageCustomersSuppliers) {
+      if (canRunCyberSessions || permissions.manageCustomers) {
         subscribeCol<WalletTransaction>('walletTransactions', setWalletTransactions, 80);
       }
     }
@@ -312,13 +321,15 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
     bizType,
     isLocked,
     isManagerOrOwner,
+    canManageStaff,
     isCyberEnabled,
     canReadKinyoziBarbers,
     canRunCyberSessions,
     canManageCyber,
     permissions.manageStock,
     permissions.viewReports,
-    permissions.manageCustomersSuppliers,
+    permissions.manageCustomers,
+    permissions.manageSuppliers,
     permissions.makeSales,
     permissions.voidSales,
     permissions.manageExpenses,
@@ -329,21 +340,26 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
     [sales]
   );
 
+  const pendingSummaryExpenses = useMemo(
+    () => expenses.filter((e) => e.summaryPending),
+    [expenses]
+  );
+
   useEffect(() => {
-    if (
-      !user ||
-      !business?.id ||
-      isLocked ||
-      !isOnline ||
-      pendingSummarySales.length === 0 ||
-      fixingTotals
-    ) {
+    const canRetrySales =
+      pendingSummarySales.length > 0 &&
+      (isManagerOrOwner || permissions.makeSales || permissions.viewReports);
+    const canRetryExpenses =
+      pendingSummaryExpenses.length > 0 &&
+      (isManagerOrOwner || permissions.manageExpenses || permissions.viewReports);
+
+    if (!user || !business?.id || isLocked || !isOnline || (!canRetrySales && !canRetryExpenses) || fixingTotals) {
       return;
     }
-    const batchKey = pendingSummarySales
-      .slice(0, 15)
-      .map((s) => s.id)
-      .join(',');
+    const batchKey = [
+      ...pendingSummarySales.slice(0, 15).map((s) => `s:${s.id}`),
+      ...pendingSummaryExpenses.slice(0, 15).map((e) => `e:${e.id}`),
+    ].join(',');
     if (lastSummaryRetryKeyRef.current === batchKey) return;
     lastSummaryRetryKeyRef.current = batchKey;
 
@@ -352,12 +368,23 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
 
     let cancelled = false;
     setFixingTotals(true);
-    void retryPendingSaleSummaries({
-      businessId: business.id,
-      sales: pendingSummarySales,
-      productsMap: pMap,
-      timezone: business.settings.businessTimezone,
-    })
+    void (async () => {
+      if (canRetrySales) {
+        await retryPendingSaleSummaries({
+          businessId: business.id,
+          sales: pendingSummarySales,
+          productsMap: pMap,
+          timezone: business.settings.businessTimezone,
+        });
+      }
+      if (canRetryExpenses) {
+        await retryPendingExpenseSummaries({
+          businessId: business.id,
+          expenses: pendingSummaryExpenses,
+          timezone: business.settings.businessTimezone,
+        });
+      }
+    })()
       .catch(() => {
         // Keep indicator visible on failure; reports page Rebuild summaries remains available
       })
@@ -374,7 +401,12 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
     business?.settings.businessTimezone,
     isLocked,
     isOnline,
+    isManagerOrOwner,
+    permissions.makeSales,
+    permissions.manageExpenses,
+    permissions.viewReports,
     pendingSummarySales,
+    pendingSummaryExpenses,
     products,
     fixingTotals,
   ]);
@@ -412,9 +444,9 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
   const canManageSettings = member?.role === 'owner' || !!adminViewBusinessId;
 
   const canViewCustomers =
-    isManagerOrOwner || permissions.manageCustomersSuppliers || permissions.makeSales;
+    isManagerOrOwner || permissions.manageCustomers || permissions.makeSales;
   const canViewSuppliers =
-    isManagerOrOwner || permissions.manageCustomersSuppliers || permissions.manageStock;
+    isManagerOrOwner || permissions.manageSuppliers || permissions.manageStock;
   const canViewExpenses =
     isManagerOrOwner || permissions.manageExpenses || permissions.viewReports;
 
@@ -620,12 +652,12 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
 
   const accountNavItems = useMemo(() => {
     const items = [
-      { id: 'staff', label: 'Staff & Attendance', icon: UserCheck, show: isManagerOrOwner },
+      { id: 'staff', label: 'Staff & Attendance', icon: UserCheck, show: canManageStaff },
       { id: 'billing', label: 'Subscription', icon: CreditCard, show: isManagerOrOwner },
       { id: 'audit', label: 'Audit Log', icon: FileClock, show: isManagerOrOwner },
     ];
     return items.filter((i) => i.show);
-  }, [isManagerOrOwner]);
+  }, [isManagerOrOwner, canManageStaff]);
 
   const comingSoonItems = useMemo(() => {
     if (bizType !== 'kinyozi') {
@@ -658,8 +690,20 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
     setActiveTab('reports');
   };
 
-  const allActiveNav = [...navItems, ...accountNavItems];
+  const allActiveNav = useMemo(
+    () => [...navItems, ...accountNavItems],
+    [navItems, accountNavItems]
+  );
   const activeNav = allActiveNav.find((i) => i.id === activeTab) || allActiveNav[0];
+
+  // Immediately redirect staff out of a section if the owner revokes their permission live
+  useEffect(() => {
+    if (!business?.id || (!member && !adminViewBusinessId) || isLocked) return;
+    if (activeTab !== 'dashboard' && !allActiveNav.some((n) => n.id === activeTab)) {
+      setActiveTab('dashboard');
+      showToast('Your access to that section was changed by the business owner.', 'info');
+    }
+  }, [activeTab, allActiveNav, business?.id, member, adminViewBusinessId, isLocked, showToast]);
 
   const mobileTabs = useMemo(() => {
     const preferredOrder =
@@ -987,7 +1031,7 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
               {pendingOpsCount > 0 && <span className="sm:hidden font-mono">{pendingOpsCount}</span>}
             </button>
 
-            {(fixingTotals || pendingSummarySales.length > 0) && isOnline && (
+            {(fixingTotals || pendingSummarySales.length > 0 || pendingSummaryExpenses.length > 0) && isOnline && (
               <span
                 title="Syncing report totals in background"
                 className="inline-flex items-center gap-1 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300 px-2.5 py-1.5 text-[11px] font-semibold"
@@ -1265,7 +1309,7 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
             />
           )}
 
-          {activeTab === 'staff' && isManagerOrOwner && (
+          {activeTab === 'staff' && canManageStaff && (
             <StaffPage
               members={members}
               invites={invites}

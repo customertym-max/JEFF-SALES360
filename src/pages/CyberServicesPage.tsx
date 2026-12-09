@@ -12,7 +12,9 @@ import {
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../components/Toast';
 import { saveCyberService, seedDefaultCyberServices } from '../services/firestoreService';
-import { cyberServiceSchema, mapOperationErrorToMessage } from '../utils/validation';
+import { SaveErrorBanner } from '../components/SaveErrorBanner';
+import { handleSaveFailure, SaveErrorState } from '../utils/safeSave';
+import { cyberServiceSchema } from '../utils/validation';
 import { CyberService, formatKES } from '../types';
 
 const SERVICE_CATEGORIES = [
@@ -31,7 +33,7 @@ export const CyberServicesPage: React.FC<{
   services: CyberService[];
   onQuickBill?: () => void;
 }> = ({ services, onQuickBill }) => {
-  const { business, member, permissions, adminViewBusinessId } = useAuth();
+  const { user, business, member, permissions, adminViewBusinessId } = useAuth();
   const { showToast } = useToast();
 
   const [search, setSearch] = useState('');
@@ -46,6 +48,8 @@ export const CyberServicesPage: React.FC<{
   const [active, setActive] = useState(true);
   const [saving, setSaving] = useState(false);
   const [seeding, setSeeding] = useState(false);
+  const [pageError, setPageError] = useState<SaveErrorState | null>(null);
+  const [modalError, setModalError] = useState<SaveErrorState | null>(null);
 
   const canManage =
     member?.role === 'owner' ||
@@ -105,19 +109,37 @@ export const CyberServicesPage: React.FC<{
     }
 
     setSaving(true);
+    setModalError(null);
     try {
-      await saveCyberService(business.id, {
-        id: editing?.id,
-        name: parsed.data.name,
-        category: parsed.data.category,
-        price: parsed.data.price,
-        unit: parsed.data.unit,
-        active,
-      });
+      await saveCyberService(
+        business.id,
+        {
+          id: editing?.id,
+          name: parsed.data.name,
+          category: parsed.data.category,
+          price: parsed.data.price,
+          unit: parsed.data.unit,
+          active,
+        },
+        { isUpdate: Boolean(editing) }
+      );
       showToast(editing ? 'Service updated' : 'Service added to price list', 'success');
       setModalOpen(false);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not save service.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManage,
+        actionLabel: 'save cyber services',
+        requiredPermission: 'manageCyber',
+        route: 'cyber-services-save',
+        path: `businesses/${business.id}/services`,
+        uid: user?.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not save service.',
+      });
+      setModalError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSaving(false);
     }
@@ -125,29 +147,61 @@ export const CyberServicesPage: React.FC<{
 
   const handleToggleActive = async (srv: CyberService) => {
     if (!business || !canManage) return;
+    setPageError(null);
     try {
-      await saveCyberService(business.id, {
-        id: srv.id,
-        name: srv.name,
-        category: srv.category,
-        price: srv.price,
-        unit: srv.unit,
-        active: !srv.active,
-      });
+      await saveCyberService(
+        business.id,
+        {
+          id: srv.id,
+          name: srv.name,
+          category: srv.category,
+          price: srv.price,
+          unit: srv.unit,
+          active: !srv.active,
+        },
+        { isUpdate: true }
+      );
       showToast(srv.active ? `${srv.name} paused` : `${srv.name} activated`, 'info');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not update service status.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManage,
+        actionLabel: 'update cyber services',
+        requiredPermission: 'manageCyber',
+        route: 'cyber-services-toggle',
+        path: `businesses/${business.id}/services/${srv.id}`,
+        uid: user?.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not update service status.',
+      });
+      setPageError(errState);
+      showToast(errState.message, 'error');
     }
   };
 
   const handleLoadKenyanDefaults = async () => {
     if (!business || seeding) return;
     setSeeding(true);
+    setPageError(null);
     try {
       await seedDefaultCyberServices(business.id);
       showToast('Loaded Kenyan Cyber & Gov services price list!', 'success');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not load default services.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManage,
+        actionLabel: 'load default cyber services',
+        requiredPermission: 'manageCyber',
+        route: 'cyber-services-seed',
+        path: `businesses/${business.id}/services`,
+        uid: user?.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not load default services.',
+      });
+      setPageError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSeeding(false);
     }
@@ -155,6 +209,7 @@ export const CyberServicesPage: React.FC<{
 
   return (
     <div className="space-y-5">
+      <SaveErrorBanner error={pageError} onDismiss={() => setPageError(null)} />
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-base font-bold text-slate-900 dark:text-white">
@@ -416,6 +471,7 @@ export const CyberServicesPage: React.FC<{
                 Show this service in Quick Bill POS
               </label>
 
+              <SaveErrorBanner error={modalError} onDismiss={() => setModalError(null)} />
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"

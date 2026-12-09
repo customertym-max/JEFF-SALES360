@@ -4,7 +4,6 @@ import {
   onAuthStateChanged,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
-  deleteUser,
   sendPasswordResetEmail,
   sendEmailVerification,
   signOut as firebaseSignOut,
@@ -27,6 +26,7 @@ import {
   Business,
   BusinessMember,
   BusinessType,
+  DEFAULT_OWNER_PERMISSIONS,
   PlatformConfig,
   StaffPermissions,
   SubscriptionDoc,
@@ -54,6 +54,7 @@ interface CachedSubState {
 const SUB_CACHE_KEY = 'jeff_sales360_sub_cache';
 const GRACE_HOURS_CACHE_KEY = 'jeff_sales360_grace_hours';
 const THEME_KEY = 'jeff_sales360_theme';
+export const ONBOARDING_DRAFT_KEY = 'sales360_onboarding_draft';
 const DEFAULT_GRACE_HOURS = 48;
 
 interface AuthContextValue {
@@ -255,19 +256,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setUser(activeUser);
       setEmailVerified(Boolean(activeUser?.emailVerified));
 
-      if (activeUser) {
-        await loadUserAndAdminState(activeUser);
-      } else {
-        setUserProfile(null);
-        setBusiness(null);
-        setSubscription(null);
-        setMember(null);
-        setBranches([]);
-        setIsSuperAdminDoc(false);
-        setAdminViewBusinessId(null);
-        lastLoginLoggedBizRef.current = '';
+      try {
+        if (activeUser) {
+          await loadUserAndAdminState(activeUser);
+        } else {
+          setUserProfile(null);
+          setBusiness(null);
+          setSubscription(null);
+          setMember(null);
+          setBranches([]);
+          setIsSuperAdminDoc(false);
+          setAdminViewBusinessId(null);
+          lastLoginLoggedBizRef.current = '';
+        }
+      } catch {
+        // Ensure authReady still unlocks UI (BusinessOnboardingWizard or offline retry)
+      } finally {
+        setAuthReady(true);
       }
-      setAuthReady(true);
     });
     return unsub;
   }, []);
@@ -617,6 +623,23 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     const runSignup = async () => {
+      if (typeof window !== 'undefined') {
+        try {
+          localStorage.setItem(
+            ONBOARDING_DRAFT_KEY,
+            JSON.stringify({
+              fullName: params.fullName.trim(),
+              businessName: params.businessName.trim(),
+              businessType: params.businessType,
+              phone: normalizedPhone,
+              recoveryReason: '',
+            })
+          );
+        } catch {
+          // ignore storage quota errors
+        }
+      }
+
       const cred = await createUserWithEmailAndPassword(auth, params.email.trim(), params.password);
       try {
         await updateProfile(cred.user, { displayName: params.fullName.trim() });
@@ -632,13 +655,41 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           logoUrl: '',
           branchName: 'Main',
         });
-      } catch (err) {
-        try {
-          await deleteUser(cred.user);
-        } catch {
-          await firebaseSignOut(auth);
+        if (typeof window !== 'undefined') {
+          localStorage.removeItem(ONBOARDING_DRAFT_KEY);
         }
-        throw err;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err || '');
+        if (typeof window !== 'undefined') {
+          try {
+            localStorage.setItem(
+              ONBOARDING_DRAFT_KEY,
+              JSON.stringify({
+                fullName: params.fullName.trim(),
+                businessName: params.businessName.trim(),
+                businessType: params.businessType,
+                phone: normalizedPhone,
+                recoveryReason: msg.includes('already registered')
+                  ? 'This phone number is already registered. Enter a different phone number below to launch your business.'
+                  : 'Your login was created! Tap Launch Business below to finish setting up your workspace.',
+              })
+            );
+          } catch {
+            // ignore
+          }
+        }
+        // Keep the user signed in and ensure userProfile exists so AppRouter opens BusinessOnboardingWizard
+        try {
+          await upsertUserProfile({
+            uid: cred.user.uid,
+            email: params.email.trim(),
+            name: params.fullName.trim(),
+            phone: normalizedPhone,
+          });
+        } catch {
+          // loadUserAndAdminState will also retry
+        }
+        return;
       }
     };
 

@@ -45,10 +45,11 @@ import {
   voidCyberSession,
 } from '../services/firestoreService';
 import { computeSessionMetrics, formatDurationHMS } from '../utils/cyberBilling';
+import { SaveErrorBanner } from '../components/SaveErrorBanner';
+import { handleSaveFailure, SaveErrorState } from '../utils/safeSave';
 import {
   bulkCyberStationsSchema,
   cyberStationSchema,
-  mapOperationErrorToMessage,
   sessionAdjustmentSchema,
 } from '../utils/validation';
 import {
@@ -147,6 +148,16 @@ export const CyberStationsPage: React.FC<{
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [tab, setTab] = useState<StationTab>('board');
   const [showInactiveStations, setShowInactiveStations] = useState(false);
+
+  const [pageError, setPageError] = useState<SaveErrorState | null>(null);
+  const [startError, setStartError] = useState<SaveErrorState | null>(null);
+  const [extrasError, setExtrasError] = useState<SaveErrorState | null>(null);
+  const [transferError, setTransferError] = useState<SaveErrorState | null>(null);
+  const [adjustError, setAdjustError] = useState<SaveErrorState | null>(null);
+  const [stopError, setStopError] = useState<SaveErrorState | null>(null);
+  const [voidError, setVoidError] = useState<SaveErrorState | null>(null);
+  const [stationError, setStationError] = useState<SaveErrorState | null>(null);
+  const [bulkError, setBulkError] = useState<SaveErrorState | null>(null);
 
   // Start Session modal
   const [startStation, setStartStation] = useState<CyberStation | null>(null);
@@ -459,6 +470,7 @@ export const CyberStationsPage: React.FC<{
     }
 
     setStarting(true);
+    setStartError(null);
     try {
       const custName =
         startCustomerObj?.name || startWalkIn.trim() || matchedVoucher?.customerName || 'Walk-in Customer';
@@ -509,7 +521,20 @@ export const CyberStationsPage: React.FC<{
       showToast(`Started session on ${startStation.name}`, 'success');
       setStartStation(null);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not start session.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canRunSessions,
+        actionLabel: 'start cyber sessions',
+        requiredPermission: 'runSessions',
+        route: 'cyber-session-start',
+        path: `businesses/${business.id}/cyberSessions`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not start session.',
+      });
+      setStartError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setStarting(false);
     }
@@ -517,21 +542,49 @@ export const CyberStationsPage: React.FC<{
 
   const handlePause = async (session: CyberSession) => {
     if (!business) return;
+    setPageError(null);
     try {
       await pauseCyberSession({ businessId: business.id, session });
       showToast(`${session.stationName} paused`, 'info');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not pause session.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canRunSessions,
+        actionLabel: 'pause cyber sessions',
+        requiredPermission: 'runSessions',
+        route: 'cyber-session-pause',
+        path: `businesses/${business.id}/cyberSessions/${session.id}`,
+        uid: user?.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not pause session.',
+      });
+      setPageError(errState);
+      showToast(errState.message, 'error');
     }
   };
 
   const handleResume = async (session: CyberSession) => {
     if (!business) return;
+    setPageError(null);
     try {
       await resumeCyberSession({ businessId: business.id, session });
       showToast(`${session.stationName} resumed`, 'success');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not resume session.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canRunSessions,
+        actionLabel: 'resume cyber sessions',
+        requiredPermission: 'runSessions',
+        route: 'cyber-session-resume',
+        path: `businesses/${business.id}/cyberSessions/${session.id}`,
+        uid: user?.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not resume session.',
+      });
+      setPageError(errState);
+      showToast(errState.message, 'error');
     }
   };
 
@@ -540,6 +593,7 @@ export const CyberStationsPage: React.FC<{
     nextStatus: CyberStationStatus
   ) => {
     if (!business) return;
+    setPageError(null);
     try {
       await setCyberStationStatus({
         businessId: business.id,
@@ -548,7 +602,20 @@ export const CyberStationsPage: React.FC<{
       });
       showToast(`${station.name} marked ${nextStatus.replace('_', ' ')}`, 'info');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not update station status.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canRunSessions || canManageCyber,
+        actionLabel: 'update station status',
+        requiredPermission: 'runSessions',
+        route: 'cyber-station-status',
+        path: `businesses/${business.id}/cyberStations/${station.id}`,
+        uid: user?.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not update station status.',
+      });
+      setPageError(errState);
+      showToast(errState.message, 'error');
     }
   };
 
@@ -582,6 +649,7 @@ export const CyberStationsPage: React.FC<{
     const itemsTotal = Number(extrasSession.itemsTotal || 0);
     const timeCost = extrasMetrics?.timeCost ?? extrasSession.timeCost;
     setExtrasSaving(true);
+    setExtrasError(null);
     try {
       await updateCyberSessionExtras({
         businessId: business.id,
@@ -599,7 +667,20 @@ export const CyberStationsPage: React.FC<{
       });
       showToast(`Added ${srv.name} to ${extrasSession.stationName}`, 'success');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not add service.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canRunSessions,
+        actionLabel: 'add services to session',
+        requiredPermission: 'runSessions',
+        route: 'cyber-session-add-service',
+        path: `businesses/${business.id}/cyberSessions/${extrasSession.id}`,
+        uid: user?.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not add service.',
+      });
+      setExtrasError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setExtrasSaving(false);
     }
@@ -638,6 +719,7 @@ export const CyberStationsPage: React.FC<{
     const servicesTotal = Number(extrasSession.servicesTotal || 0);
     const timeCost = extrasMetrics?.timeCost ?? extrasSession.timeCost;
     setExtrasSaving(true);
+    setExtrasError(null);
     try {
       await updateCyberSessionExtras({
         businessId: business.id,
@@ -655,7 +737,20 @@ export const CyberStationsPage: React.FC<{
       });
       showToast(`Added ${prod.name} to ${extrasSession.stationName}`, 'success');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not add product.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canRunSessions,
+        actionLabel: 'add products to session',
+        requiredPermission: 'runSessions',
+        route: 'cyber-session-add-product',
+        path: `businesses/${business.id}/cyberSessions/${extrasSession.id}`,
+        uid: user?.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not add product.',
+      });
+      setExtrasError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setExtrasSaving(false);
     }
@@ -676,6 +771,7 @@ export const CyberStationsPage: React.FC<{
     const timeCost = extrasMetrics?.timeCost ?? extrasSession.timeCost;
 
     setExtrasSaving(true);
+    setExtrasError(null);
     try {
       await updateCyberSessionExtras({
         businessId: business.id,
@@ -694,7 +790,20 @@ export const CyberStationsPage: React.FC<{
         itemsTotal,
       });
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not remove item.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canRunSessions,
+        actionLabel: 'remove session items',
+        requiredPermission: 'runSessions',
+        route: 'cyber-session-remove-extra',
+        path: `businesses/${business.id}/cyberSessions/${extrasSession.id}`,
+        uid: user?.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not remove item.',
+      });
+      setExtrasError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setExtrasSaving(false);
     }
@@ -709,6 +818,7 @@ export const CyberStationsPage: React.FC<{
       return;
     }
     setTransferring(true);
+    setTransferError(null);
     try {
       await transferCyberSession({
         businessId: business.id,
@@ -720,7 +830,20 @@ export const CyberStationsPage: React.FC<{
       setTransferSession(null);
       setTransferTargetId('');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Transfer failed.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canRunSessions,
+        actionLabel: 'transfer cyber session',
+        requiredPermission: 'runSessions',
+        route: 'cyber-session-transfer',
+        path: `businesses/${business.id}/cyberSessions/${transferSession.id}`,
+        uid: user?.uid,
+        member,
+        business,
+        fallbackMessage: 'Transfer failed.',
+      });
+      setTransferError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setTransferring(false);
     }
@@ -732,6 +855,7 @@ export const CyberStationsPage: React.FC<{
     setAdjTimeCost(String(m.timeCost));
     setAdjDiscount(String(session.discount || 0));
     setAdjReason('');
+    setAdjustError(null);
   };
 
   const handleSaveAdjust = async (e: React.FormEvent) => {
@@ -743,6 +867,7 @@ export const CyberStationsPage: React.FC<{
       return;
     }
     setAdjusting(true);
+    setAdjustError(null);
     try {
       await adjustCyberSession({
         businessId: business.id,
@@ -757,7 +882,20 @@ export const CyberStationsPage: React.FC<{
       showToast('Session adjustment saved & audited.', 'success');
       setAdjustTarget(null);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not adjust session.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canGiveDiscounts || canRunSessions,
+        actionLabel: 'adjust cyber session',
+        requiredPermission: 'giveDiscounts',
+        route: 'cyber-session-adjust',
+        path: `businesses/${business.id}/cyberSessions/${adjustTarget.id}`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not adjust session.',
+      });
+      setAdjustError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setAdjusting(false);
     }
@@ -901,6 +1039,7 @@ export const CyberStationsPage: React.FC<{
       payMethod === 'cash' ? Math.max(0, Number((tendered - stopMetrics.totalCost).toFixed(2))) : 0;
 
     setSettling(true);
+    setStopError(null);
     try {
       const commonParams = {
         businessId: business.id,
@@ -965,7 +1104,20 @@ export const CyberStationsPage: React.FC<{
         if (res.sale) setReceiptSale(res.sale);
       }
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not settle session.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: mode === 'pending_payment' ? canRunSessions : canCollectMoney,
+        actionLabel: mode === 'pending_payment' ? 'save pending cyber session' : 'settle cyber session',
+        requiredPermission: mode === 'pending_payment' ? 'runSessions' : 'makeSales',
+        route: 'cyber-session-finalize',
+        path: `businesses/${business.id}/cyberSessions/${session.id}`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not settle session.',
+      });
+      setStopError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSettling(false);
     }
@@ -979,6 +1131,7 @@ export const CyberStationsPage: React.FC<{
       return;
     }
     setVoiding(true);
+    setVoidError(null);
     try {
       const station = stations.find((st) => st.id === voidTarget.stationId) || null;
       await voidCyberSession({
@@ -993,7 +1146,20 @@ export const CyberStationsPage: React.FC<{
       setVoidTarget(null);
       setVoidReason('');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not void session.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canVoid,
+        actionLabel: 'void cyber sessions',
+        requiredPermission: 'voidSales',
+        route: 'cyber-session-void',
+        path: `businesses/${business.id}/cyberSessions/${voidTarget.id}`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not void session.',
+      });
+      setVoidError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setVoiding(false);
     }
@@ -1008,6 +1174,7 @@ export const CyberStationsPage: React.FC<{
     setStMinCharge(String(business?.settings.cyberMinCharge ?? 20));
     setStNotes('');
     setStStatusEdit('free');
+    setStationError(null);
     setStationModalOpen(true);
   };
 
@@ -1019,6 +1186,7 @@ export const CyberStationsPage: React.FC<{
     setStMinCharge(String(st.minCharge));
     setStNotes(st.notes || '');
     setStStatusEdit(st.status);
+    setStationError(null);
     setStationModalOpen(true);
   };
 
@@ -1037,25 +1205,43 @@ export const CyberStationsPage: React.FC<{
       return;
     }
     setStSaving(true);
+    setStationError(null);
     try {
-      await saveCyberStation(business.id, {
-        id: editingStation?.id,
-        branchId: editingStation?.branchId || activeBranchId,
-        name: parsed.data.name,
-        type: parsed.data.type,
-        status: editingStation ? stStatusEdit : 'free',
-        ratePerHour: parsed.data.ratePerHour,
-        minCharge: parsed.data.minCharge,
-        sortOrder: editingStation?.sortOrder ?? branchStations.length + 1,
-        notes: parsed.data.notes,
-        offlineSince: editingStation?.offlineSince,
-        active: editingStation?.active ?? true,
-        currentSessionId: editingStation?.currentSessionId || '',
-      });
+      await saveCyberStation(
+        business.id,
+        {
+          id: editingStation?.id,
+          branchId: editingStation?.branchId || activeBranchId,
+          name: parsed.data.name,
+          type: parsed.data.type,
+          status: editingStation ? stStatusEdit : 'free',
+          ratePerHour: parsed.data.ratePerHour,
+          minCharge: parsed.data.minCharge,
+          sortOrder: editingStation?.sortOrder ?? branchStations.length + 1,
+          notes: parsed.data.notes,
+          offlineSince: editingStation?.offlineSince,
+          active: editingStation?.active ?? true,
+          currentSessionId: editingStation?.currentSessionId || '',
+        },
+        { isUpdate: Boolean(editingStation) }
+      );
       showToast(editingStation ? 'Station updated' : 'Station added', 'success');
       setStationModalOpen(false);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not save station.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageCyber,
+        actionLabel: 'save cyber stations',
+        requiredPermission: 'manageCyber',
+        route: 'cyber-station-save',
+        path: `businesses/${business.id}/cyberStations`,
+        uid: user?.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not save station.',
+      });
+      setStationError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setStSaving(false);
     }
@@ -1067,14 +1253,32 @@ export const CyberStationsPage: React.FC<{
       showToast('Stop or transfer the active session before deactivating.', 'error');
       return;
     }
+    setPageError(null);
     try {
-      await saveCyberStation(business.id, {
-        ...st,
-        active: st.active === false,
-      });
+      await saveCyberStation(
+        business.id,
+        {
+          ...st,
+          active: st.active === false,
+        },
+        { isUpdate: true }
+      );
       showToast(st.active === false ? `${st.name} reactivated` : `${st.name} deactivated`, 'info');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not update station.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageCyber,
+        actionLabel: 'update cyber stations',
+        requiredPermission: 'manageCyber',
+        route: 'cyber-station-toggle',
+        path: `businesses/${business.id}/cyberStations/${st.id}`,
+        uid: user?.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not update station.',
+      });
+      setPageError(errState);
+      showToast(errState.message, 'error');
     }
   };
 
@@ -1085,13 +1289,27 @@ export const CyberStationsPage: React.FC<{
     const copy = [...branchStations];
     const [item] = copy.splice(index, 1);
     copy.splice(targetIdx, 0, item);
+    setPageError(null);
     try {
       await reorderCyberStations(
         business.id,
         copy.map((s, idx) => ({ id: s.id, sortOrder: idx + 1 }))
       );
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not reorder stations.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageCyber,
+        actionLabel: 'reorder cyber stations',
+        requiredPermission: 'manageCyber',
+        route: 'cyber-station-reorder',
+        path: `businesses/${business.id}/cyberStations`,
+        uid: user?.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not reorder stations.',
+      });
+      setPageError(errState);
+      showToast(errState.message, 'error');
     }
   };
 
@@ -1115,6 +1333,7 @@ export const CyberStationsPage: React.FC<{
       return;
     }
     setBulkSaving(true);
+    setBulkError(null);
     try {
       const count = await bulkCreateCyberStations({
         businessId: business.id,
@@ -1130,7 +1349,20 @@ export const CyberStationsPage: React.FC<{
       showToast(`Created ${count} stations (${parsed.data.prefix} ${parsed.data.startNum}–${parsed.data.endNum})`, 'success');
       setBulkOpen(false);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not bulk add stations.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageCyber,
+        actionLabel: 'bulk add cyber stations',
+        requiredPermission: 'manageCyber',
+        route: 'cyber-station-bulk-add',
+        path: `businesses/${business.id}/cyberStations`,
+        uid: user?.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not bulk add stations.',
+      });
+      setBulkError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setBulkSaving(false);
     }
@@ -1143,6 +1375,7 @@ export const CyberStationsPage: React.FC<{
 
   return (
     <div className="space-y-5">
+      <SaveErrorBanner error={pageError} onDismiss={() => setPageError(null)} />
       {/* Header & Tabs */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl">
@@ -1934,6 +2167,7 @@ export const CyberStationsPage: React.FC<{
                 />
               </div>
 
+              <SaveErrorBanner error={startError} onDismiss={() => setStartError(null)} />
               <button
                 type="submit"
                 disabled={starting}
@@ -1966,6 +2200,8 @@ export const CyberStationsPage: React.FC<{
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            <SaveErrorBanner error={extrasError} onDismiss={() => setExtrasError(null)} />
 
             <input
               type="text"
@@ -2112,6 +2348,7 @@ export const CyberStationsPage: React.FC<{
                   ))}
                 </select>
               )}
+              <SaveErrorBanner error={transferError} onDismiss={() => setTransferError(null)} />
               <button
                 type="submit"
                 disabled={transferring || freeTransferStations.length === 0}
@@ -2166,6 +2403,7 @@ export const CyberStationsPage: React.FC<{
                   className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs"
                 />
               </div>
+              <SaveErrorBanner error={adjustError} onDismiss={() => setAdjustError(null)} />
               <button
                 type="submit"
                 disabled={adjusting}
@@ -2372,6 +2610,7 @@ export const CyberStationsPage: React.FC<{
               </>
             )}
 
+            <SaveErrorBanner error={stopError} onDismiss={() => setStopError(null)} />
             <div className="flex flex-wrap gap-2 pt-2">
               {!stopTarget.isPendingSettle && (
                 <button
@@ -2418,6 +2657,7 @@ export const CyberStationsPage: React.FC<{
                 placeholder="Reason for voiding (min 3 chars)"
                 className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs"
               />
+              <SaveErrorBanner error={voidError} onDismiss={() => setVoidError(null)} />
               <div className="flex justify-end gap-2">
                 <button
                   type="button"
@@ -2531,6 +2771,7 @@ export const CyberStationsPage: React.FC<{
                 />
               </div>
 
+              <SaveErrorBanner error={stationError} onDismiss={() => setStationError(null)} />
               <button
                 type="submit"
                 disabled={stSaving}
@@ -2626,6 +2867,7 @@ export const CyberStationsPage: React.FC<{
                   />
                 </div>
               </div>
+              <SaveErrorBanner error={bulkError} onDismiss={() => setBulkError(null)} />
               <button
                 type="submit"
                 disabled={bulkSaving}

@@ -10,10 +10,11 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../components/Toast';
+import { SaveErrorBanner } from '../components/SaveErrorBanner';
 import { ReceiptModal } from '../components/ReceiptModal';
 import { voidSaleTransaction } from '../services/firestoreService';
 import { exportReceiptPDF } from '../utils/pdfExport';
-import { mapOperationErrorToMessage } from '../utils/validation';
+import { handleSaveFailure, SaveErrorState } from '../utils/safeSave';
 import { Customer, formatKES, Product, Sale } from '../types';
 
 export const SalesHistoryPage: React.FC<{
@@ -36,6 +37,7 @@ export const SalesHistoryPage: React.FC<{
   const [voidModalSale, setVoidModalSale] = useState<Sale | null>(null);
   const [voidReason, setVoidReason] = useState('');
   const [voiding, setVoiding] = useState(false);
+  const [voidError, setVoidError] = useState<SaveErrorState | null>(null);
 
   const isManagerOrOwner =
     member?.role === 'owner' || member?.role === 'manager' || !!adminViewBusinessId;
@@ -96,9 +98,10 @@ export const SalesHistoryPage: React.FC<{
     return { total, count };
   }, [filteredSales]);
 
-  const handleConfirmVoid = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleConfirmVoid = async (e?: React.FormEvent) => {
+    e?.preventDefault();
     if (!business || !user || !voidModalSale || voiding) return;
+    setVoidError(null);
     if (!voidReason.trim()) {
       showToast('Enter a reason for voiding this receipt.', 'error');
       return;
@@ -120,7 +123,19 @@ export const SalesHistoryPage: React.FC<{
       setVoidReason('');
       if (detailSale?.id === voidModalSale.id) setDetailSale(null);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not void sale.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: isManagerOrOwner || permissions.voidSales,
+        actionLabel: 'void sale',
+        requiredPermission: 'voidSales',
+        route: 'sales-history-void',
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not void sale.',
+      });
+      setVoidError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setVoiding(false);
     }
@@ -472,10 +487,19 @@ export const SalesHistoryPage: React.FC<{
                   className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
                 />
               </div>
+              <SaveErrorBanner
+                error={voidError}
+                retrying={voiding}
+                onRetry={() => void handleConfirmVoid()}
+                onDismiss={() => setVoidError(null)}
+              />
               <div className="flex justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => setVoidModalSale(null)}
+                  onClick={() => {
+                    setVoidError(null);
+                    setVoidModalSale(null);
+                  }}
                   className="rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold"
                 >
                   Cancel

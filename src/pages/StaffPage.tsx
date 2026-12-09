@@ -255,16 +255,20 @@ export const StaffPage: React.FC<{
       return;
     }
 
-    const parsedHr = staffHRSchema.safeParse({
-      idNumber,
-      payType,
-      payRate: Number(payRate || 0),
-      startDate,
-      notes: hrNotes,
-    });
-    if (!parsedHr.success) {
-      showToast(parsedHr.error.issues[0]?.message || 'Check HR pay fields', 'error');
-      return;
+    let parsedHrData: ReturnType<typeof staffHRSchema.parse> | null = null;
+    if (isManagerOrOwner) {
+      const parsedHr = staffHRSchema.safeParse({
+        idNumber,
+        payType,
+        payRate: Number(payRate || 0),
+        startDate,
+        notes: hrNotes,
+      });
+      if (!parsedHr.success) {
+        showToast(parsedHr.error.issues[0]?.message || 'Check HR pay fields', 'error');
+        return;
+      }
+      parsedHrData = parsedHr.data;
     }
 
     const normalizedPerms = serializePermissions(perms, parsed.data.role);
@@ -286,21 +290,23 @@ export const StaffPage: React.FC<{
           actorUid: user.uid,
           actorName: member?.name || user.email || 'Owner',
         });
-        await saveStaffHRProfile({
-          businessId: business.id,
-          hasExisting: hrMap.has(editing.uid),
-          profile: {
-            uid: editing.uid,
-            branchId: parsed.data.branchId,
-            idNumber: parsedHr.data.idNumber,
-            payType: parsedHr.data.payType,
-            payRate: parsedHr.data.payRate,
-            startDate: parsedHr.data.startDate,
-            notes: parsedHr.data.notes,
-            updatedBy: user.uid,
-          },
-        });
-        showToast('Staff profile & HR details saved', 'success');
+        if (isManagerOrOwner && parsedHrData) {
+          await saveStaffHRProfile({
+            businessId: business.id,
+            hasExisting: hrMap.has(editing.uid),
+            profile: {
+              uid: editing.uid,
+              branchId: parsed.data.branchId,
+              idNumber: parsedHrData.idNumber,
+              payType: parsedHrData.payType,
+              payRate: parsedHrData.payRate,
+              startDate: parsedHrData.startDate,
+              notes: parsedHrData.notes,
+              updatedBy: user.uid,
+            },
+          });
+        }
+        showToast(isManagerOrOwner ? 'Staff profile & HR details saved' : 'Staff permissions updated', 'success');
       } else {
         await createStaffInvite({
           businessId: business.id,
@@ -781,11 +787,11 @@ export const StaffPage: React.FC<{
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl">
           {[
-            { id: 'staff', label: `Staff & HR (${members.length})` },
+            { id: 'staff', label: `${isManagerOrOwner ? 'Staff & HR' : 'Staff'} (${members.length})` },
             { id: 'invites', label: `Invites (${pendingInvitesCount})` },
             { id: 'attendance', label: 'Attendance' },
             { id: 'schedule', label: 'Schedule' },
-            { id: 'payroll', label: 'Payroll' },
+            ...(isManagerOrOwner ? [{ id: 'payroll', label: 'Payroll' }] : []),
             { id: 'performance', label: 'Performance' },
           ].map((t) => (
             <button
@@ -897,7 +903,7 @@ export const StaffPage: React.FC<{
                                 onClick={() => openEditStaff(m)}
                                 className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 font-semibold"
                               >
-                                <Shield className="w-3.5 h-3.5" /> Edit / HR
+                                <Shield className="w-3.5 h-3.5" /> {isManagerOrOwner ? 'Edit / HR' : 'Permissions'}
                               </button>
                               <button
                                 onClick={() => setDeactivateTarget(m)}
@@ -1206,7 +1212,7 @@ export const StaffPage: React.FC<{
       )}
 
       {/* PAYROLL TAB */}
-      {tab === 'payroll' && (
+      {tab === 'payroll' && isManagerOrOwner && (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2 text-xs">
@@ -1257,9 +1263,26 @@ export const StaffPage: React.FC<{
                               .map((n) => (
                                 <div key={n.id} className="inline-flex items-center gap-1.5 mr-2 text-[10px] text-slate-500">
                                   <span className="uppercase font-semibold">{n.type}:</span> {formatKES(n.amount)}
-                                  {!row.paidNote && business && (
+                                  {!row.paidNote && business && user && (
                                     <button
-                                      onClick={() => void deletePayrollNote(business.id, n.id)}
+                                      onClick={() => {
+                                        void deletePayrollNote(business.id, n.id).catch(async (err) => {
+                                          const errState = await handleSaveFailure({
+                                            err,
+                                            uiAllowed: isManagerOrOwner,
+                                            actionLabel: 'delete payroll note',
+                                            requiredPermission: 'manageStaff',
+                                            route: 'staff-payroll-delete',
+                                            path: `businesses/${business.id}/payrollNotes/${n.id}`,
+                                            uid: user.uid,
+                                            member,
+                                            business,
+                                            fallbackMessage: 'Could not delete payroll note',
+                                          });
+                                          setPageError(errState);
+                                          showToast(errState.message, 'error');
+                                        });
+                                      }}
                                       className="text-red-500"
                                       title="Delete note"
                                     >
@@ -1475,7 +1498,7 @@ export const StaffPage: React.FC<{
                 </div>
               </div>
 
-              {editing && (
+              {editing && isManagerOrOwner && (
                 <div className="border-t border-slate-100 dark:border-slate-800 pt-3 space-y-3">
                   <div className="text-xs font-bold">HR & Pay Details (Owner/Manager Only)</div>
                   <div className="grid grid-cols-2 gap-3">

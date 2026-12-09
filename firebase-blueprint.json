@@ -427,6 +427,7 @@
         "receiptUrl": { "type": "string", "maxLength": 100000 },
         "recordedBy": { "type": "string", "maxLength": 128 },
         "recordedByName": { "type": "string", "maxLength": 120 },
+        "summaryPending": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -933,6 +934,7 @@
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
         "uid": { "type": "string", "maxLength": 128 },
+        "role": { "type": "string", "maxLength": 40 },
         "businessId": { "type": "string", "maxLength": 128 },
         "businessName": { "type": "string", "maxLength": 150 },
         "route": { "type": "string", "maxLength": 120 },

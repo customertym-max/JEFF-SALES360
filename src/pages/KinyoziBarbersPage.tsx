@@ -25,10 +25,11 @@ import {
   saveKinyoziBarber,
   softDeleteKinyoziBarber,
 } from '../services/firestoreService';
+import { SaveErrorBanner } from '../components/SaveErrorBanner';
+import { handleSaveFailure, SaveErrorState } from '../utils/safeSave';
 import {
   compressImageToDataUrl,
   kinyoziBarberSchema,
-  mapOperationErrorToMessage,
 } from '../utils/validation';
 import {
   BusinessMember,
@@ -100,6 +101,10 @@ export const KinyoziBarbersPage: React.FC<{
   // Deactivate confirm
   const [deactivateTarget, setDeactivateTarget] = useState<KinyoziBarber | null>(null);
   const [deactivating, setDeactivating] = useState(false);
+
+  const [pageError, setPageError] = useState<SaveErrorState | null>(null);
+  const [modalError, setModalError] = useState<SaveErrorState | null>(null);
+  const [deactivateError, setDeactivateError] = useState<SaveErrorState | null>(null);
 
   const canManage =
     member?.role === 'owner' ||
@@ -250,6 +255,7 @@ export const KinyoziBarbersPage: React.FC<{
     }
 
     setSaving(true);
+    setModalError(null);
     try {
       await saveKinyoziBarber({
         businessId: business.id,
@@ -280,13 +286,27 @@ export const KinyoziBarbersPage: React.FC<{
           fixedPerServiceAmount: parsed.data.fixedPerServiceAmount,
         },
         previous: editing,
+        isUpdate: Boolean(editing),
         actorUid: user.uid,
         actorName: member?.name || user.email || 'Owner',
       });
       showToast(editing ? 'Barber profile updated' : 'Barber added', 'success');
       setModalOpen(false);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not save barber profile.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManage,
+        actionLabel: 'save barber profiles',
+        requiredPermission: 'manageBarbers',
+        route: 'kinyozi-barbers-save',
+        path: `businesses/${business.id}/kinyoziBarbers`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not save barber profile.',
+      });
+      setModalError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSaving(false);
     }
@@ -295,6 +315,7 @@ export const KinyoziBarbersPage: React.FC<{
   const handleConfirmDeactivate = async () => {
     if (!business || !user || !deactivateTarget || deactivating) return;
     setDeactivating(true);
+    setDeactivateError(null);
     try {
       await softDeleteKinyoziBarber({
         businessId: business.id,
@@ -306,7 +327,20 @@ export const KinyoziBarbersPage: React.FC<{
       showToast(`${deactivateTarget.name} deactivated`, 'info');
       setDeactivateTarget(null);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not deactivate barber.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManage,
+        actionLabel: 'deactivate barbers',
+        requiredPermission: 'manageBarbers',
+        route: 'kinyozi-barbers-deactivate',
+        path: `businesses/${business.id}/kinyoziBarbers/${deactivateTarget.id}`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not deactivate barber.',
+      });
+      setDeactivateError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setDeactivating(false);
     }
@@ -314,6 +348,7 @@ export const KinyoziBarbersPage: React.FC<{
 
   const handleRestore = async (b: KinyoziBarber) => {
     if (!business || !user || !canManage) return;
+    setPageError(null);
     try {
       await saveKinyoziBarber({
         businessId: business.id,
@@ -322,12 +357,26 @@ export const KinyoziBarbersPage: React.FC<{
           active: true,
         },
         previous: b,
+        isUpdate: true,
         actorUid: user.uid,
         actorName: member?.name || user.email || 'Owner',
       });
       showToast(`${b.name} reactivated`, 'success');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not reactivate barber.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManage,
+        actionLabel: 'reactivate barbers',
+        requiredPermission: 'manageBarbers',
+        route: 'kinyozi-barbers-restore',
+        path: `businesses/${business.id}/kinyoziBarbers/${b.id}`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not reactivate barber.',
+      });
+      setPageError(errState);
+      showToast(errState.message, 'error');
     }
   };
 
@@ -347,6 +396,7 @@ export const KinyoziBarbersPage: React.FC<{
 
   return (
     <div className="space-y-5">
+      <SaveErrorBanner error={pageError} onDismiss={() => setPageError(null)} />
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
@@ -919,6 +969,7 @@ export const KinyoziBarbersPage: React.FC<{
                 </div>
               )}
 
+              <SaveErrorBanner error={modalError} onDismiss={() => setModalError(null)} />
               <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
@@ -951,6 +1002,7 @@ export const KinyoziBarbersPage: React.FC<{
             <p className="text-xs text-slate-500 dark:text-slate-400">
               All historical service and commission records stay intact. You can reactivate this barber anytime under Inactive.
             </p>
+            <SaveErrorBanner error={deactivateError} onDismiss={() => setDeactivateError(null)} />
             <div className="flex justify-end gap-2">
               <button
                 type="button"

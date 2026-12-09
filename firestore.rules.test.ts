@@ -21,7 +21,10 @@ function makeDefaultPermissions(overrides: Record<string, boolean> = {}) {
     manageStock: false,
     viewReports: false,
     manageExpenses: false,
+    manageCustomers: false,
+    manageSuppliers: false,
     manageCustomersSuppliers: false,
+    manageStaff: false,
     manageCyber: false,
     runSessions: false,
     manageServices: false,
@@ -47,6 +50,10 @@ describe('Firestore Security Rules Invariants (Static & Emulator)', () => {
     expect(rules).toContain('match /kinyoziBarbers/{barberId}');
     expect(rules).toContain("'kinyozi'");
     expect(rules).toContain('hasActiveSubscription(businessId)');
+    expect(rules).toContain("'manageCustomers', 'manageSuppliers', 'manageCustomersSuppliers', 'manageStaff'");
+    expect(rules).toContain("hasPermission(businessId, 'manageStaff')");
+    expect(rules).toContain('existing().uid == request.auth.uid');
+    expect(rules).toContain("incoming().diff(existing()).affectedKeys().hasOnly(['summaryPending', 'updatedAt'])");
   });
 });
 
@@ -134,7 +141,10 @@ describe.runIf(Boolean(EMULATOR_HOST))('Firestore Rules Emulator Suite (@firebas
           manageStock: true,
           viewReports: true,
           manageExpenses: true,
+          manageCustomers: true,
+          manageSuppliers: true,
           manageCustomersSuppliers: true,
+          manageStaff: true,
         }),
         createdAt: now,
         updatedAt: now,
@@ -863,6 +873,184 @@ describe.runIf(Boolean(EMULATOR_HOST))('Firestore Rules Emulator Suite (@firebas
     // Cross-tenant isolation
     await assertFails(getDoc(doc(outsiderDb, 'businesses', 'biz_kinyozi', 'kinyoziServices', 'ksrv_fade')));
     await assertFails(getDoc(doc(outsiderDb, 'businesses', 'biz_kinyozi', 'kinyoziBarbers', 'kbrb_1')));
+  });
+
+  it('allows owner expenses + dailyStats updates and enforces split customer/supplier/staff permissions', async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const adminDb = ctx.firestore();
+      const now = Timestamp.now();
+
+      await setDoc(doc(adminDb, 'businesses', 'biz_1', 'members', 'attendant_cust'), {
+        uid: 'attendant_cust',
+        businessId: 'biz_1',
+        name: 'Customer Clerk',
+        email: 'cust@shop.ke',
+        phone: '+254733333333',
+        role: 'attendant',
+        active: true,
+        branchId: 'branch_1',
+        permissions: makeDefaultPermissions({
+          manageCustomers: true,
+          manageStaff: true,
+          manageStock: true,
+        }),
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      await setDoc(doc(adminDb, 'phoneIndex', '+254712345678'), {
+        phone: '+254712345678',
+        businessId: 'biz_1',
+        uid: 'owner_1',
+        createdAt: now,
+      });
+    });
+
+    const ownerDb = testEnv.authenticatedContext('owner_1', { email: 'owner1@shop.ke', email_verified: true }).firestore();
+    const custStaffDb = testEnv.authenticatedContext('attendant_cust', { email: 'cust@shop.ke', email_verified: true }).firestore();
+    const attDb = testEnv.authenticatedContext('attendant_1', { email: 'cashier1@shop.ke', email_verified: true }).firestore();
+
+    // 1. Owner creates an expense (Electricity, Cash, KES 50) + dailyStats summary
+    await assertSucceeds(
+      setDoc(doc(ownerDb, 'businesses', 'biz_1', 'expenses', 'exp_elec_50'), {
+        id: 'exp_elec_50',
+        businessId: 'biz_1',
+        branchId: 'branch_1',
+        category: 'Electricity',
+        amount: 50,
+        date: '2026-12-08',
+        paymentMethod: 'cash',
+        payee: 'Kenya Power',
+        notes: 'Token',
+        receiptUrl: '',
+        summaryPending: false,
+        recordedBy: 'owner_1',
+        recordedByName: 'Owner One',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    await assertSucceeds(
+      setDoc(doc(ownerDb, 'businesses', 'biz_1', 'dailyStats', 'branch_1_20261208'), {
+        id: 'branch_1_20261208',
+        businessId: 'biz_1',
+        branchId: 'branch_1',
+        date: '2026-12-08',
+        expensesTotal: 50,
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    // 2. Attendant with manageCustomers (not manageSuppliers) can create customers, NOT suppliers
+    await assertSucceeds(
+      setDoc(doc(custStaffDb, 'businesses', 'biz_1', 'customers', 'cust_new'), {
+        id: 'cust_new',
+        businessId: 'biz_1',
+        branchId: 'branch_1',
+        name: 'Jane Doe',
+        phone: '+254744444444',
+        email: '',
+        notes: '',
+        totalSpent: 0,
+        creditBalance: 0,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    await assertFails(
+      setDoc(doc(custStaffDb, 'businesses', 'biz_1', 'suppliers', 'sup_hack'), {
+        id: 'sup_hack',
+        businessId: 'biz_1',
+        name: 'Forbidden Supplier',
+        phone: '',
+        email: '',
+        location: '',
+        notes: '',
+        balanceOwed: 0,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    // 3. Attendant with manageStaff can invite attendants (not managers) and cannot escalate self
+    await assertSucceeds(
+      setDoc(doc(custStaffDb, 'businesses', 'biz_1', 'invites', 'newstaff@shop.ke'), {
+        id: 'newstaff@shop.ke',
+        businessId: 'biz_1',
+        businessName: 'Kibera Mini Mart',
+        email: 'newstaff@shop.ke',
+        name: 'New Attendant',
+        phone: '',
+        role: 'attendant',
+        branchId: 'branch_1',
+        permissions: makeDefaultPermissions({ makeSales: true }),
+        status: 'pending',
+        acceptedByUid: '',
+        acceptedAt: '',
+        createdBy: 'attendant_cust',
+        createdAt: serverTimestamp(),
+      })
+    );
+
+    await assertFails(
+      setDoc(doc(custStaffDb, 'businesses', 'biz_1', 'invites', 'newmgr@shop.ke'), {
+        id: 'newmgr@shop.ke',
+        businessId: 'biz_1',
+        businessName: 'Kibera Mini Mart',
+        email: 'newmgr@shop.ke',
+        name: 'Forbidden Manager',
+        phone: '',
+        role: 'manager',
+        branchId: 'branch_1',
+        permissions: makeDefaultPermissions({ makeSales: true }),
+        status: 'pending',
+        acceptedByUid: '',
+        acceptedAt: '',
+        createdBy: 'attendant_cust',
+        createdAt: serverTimestamp(),
+      })
+    );
+
+    await assertFails(
+      updateDoc(doc(custStaffDb, 'businesses', 'biz_1', 'members', 'attendant_cust'), {
+        role: 'owner',
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    // 4. Staff with manageStock can update business settings.categories only
+    await assertSucceeds(
+      updateDoc(doc(custStaffDb, 'businesses', 'biz_1'), {
+        'settings.categories': ['Food', 'Beverages'],
+        updatedAt: serverTimestamp(),
+      })
+    );
+    await assertFails(
+      updateDoc(doc(custStaffDb, 'businesses', 'biz_1'), {
+        name: 'Renamed By Staff',
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    // 5. phoneIndex same-UID retry succeeds; different-UID overwrite fails
+    await assertSucceeds(
+      setDoc(doc(ownerDb, 'phoneIndex', '+254712345678'), {
+        phone: '+254712345678',
+        businessId: 'biz_1',
+        uid: 'owner_1',
+        createdAt: serverTimestamp(),
+      })
+    );
+    await assertFails(
+      setDoc(doc(attDb, 'phoneIndex', '+254712345678'), {
+        phone: '+254712345678',
+        businessId: 'biz_1',
+        uid: 'attendant_1',
+        createdAt: serverTimestamp(),
+      })
+    );
   });
 });
 

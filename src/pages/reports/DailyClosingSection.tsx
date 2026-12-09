@@ -18,7 +18,8 @@ import {
 } from '../../types';
 import { exportDailyClosingReportPDF, generateDailyClosingPDFFile } from '../../utils/pdfExport';
 import { aggregateDailyStats, getBusinessDateISO } from '../../utils/reporting';
-import { mapOperationErrorToMessage } from '../../utils/validation';
+import { SaveErrorBanner } from '../../components/SaveErrorBanner';
+import { handleSaveFailure, SaveErrorState } from '../../utils/safeSave';
 import { SharedReportContext } from './reportTypes';
 
 export const DailyClosingSection: React.FC<{
@@ -27,7 +28,7 @@ export const DailyClosingSection: React.FC<{
   expenses: Expense[];
   debtPayments: DebtPayment[];
 }> = ({ ctx, products, expenses, debtPayments }) => {
-  const { user, member } = useAuth();
+  const { user, member, permissions, adminViewBusinessId } = useAuth();
   const { showToast } = useToast();
 
   const defaultBranchId =
@@ -45,6 +46,7 @@ export const DailyClosingSection: React.FC<{
   const [dayProdStats, setDayProdStats] = useState<DailyProductStat[]>([]);
   const [loadingDay, setLoadingDay] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<SaveErrorState | null>(null);
 
   useEffect(() => {
     if (ctx.selectedBranchId !== 'ALL') {
@@ -228,6 +230,8 @@ export const DailyClosingSection: React.FC<{
   const handleSaveClosing = async () => {
     if (!user || !closingBranchId || saving) return;
     setSaving(true);
+    setSaveError(null);
+    const reportId = `${closingBranchId}_${closingDate.replace(/-/g, '')}`;
     try {
       const payload = buildReportObject();
       await saveDailyClosingReport({
@@ -237,7 +241,24 @@ export const DailyClosingSection: React.FC<{
       await ctx.onRefreshClosingReports();
       showToast(`Closing report saved for ${branchName} (${closingDate})`, 'success');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not save daily closing report.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed:
+          member?.role === 'owner' ||
+          member?.role === 'manager' ||
+          !!adminViewBusinessId ||
+          permissions.viewReports,
+        actionLabel: 'save daily closing reports',
+        requiredPermission: 'viewReports',
+        route: 'reports-daily-closing',
+        operationType: existingReport ? 'update' : 'create',
+        path: `businesses/${ctx.business.id}/dailyClosingReports/${reportId}`,
+        uid: user.uid,
+        member,
+        business: ctx.business,
+        fallbackMessage: 'Could not save daily closing report.',
+      });
+      setSaveError(errState);
     } finally {
       setSaving(false);
     }
@@ -277,6 +298,12 @@ export const DailyClosingSection: React.FC<{
 
   return (
     <div className="space-y-6">
+      <SaveErrorBanner
+        error={saveError}
+        onRetry={() => void handleSaveClosing()}
+        onDismiss={() => setSaveError(null)}
+        retrying={saving}
+      />
       <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>

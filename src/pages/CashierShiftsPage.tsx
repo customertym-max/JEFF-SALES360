@@ -10,11 +10,12 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../components/Toast';
+import { SaveErrorBanner } from '../components/SaveErrorBanner';
 import { closeCashierShift, openCashierShift } from '../services/firestoreService';
+import { handleSaveFailure, SaveErrorState } from '../utils/safeSave';
 import {
   cashierShiftCloseSchema,
   cashierShiftOpenSchema,
-  mapOperationErrorToMessage,
 } from '../utils/validation';
 import { CashierShift, formatKES, Sale } from '../types';
 
@@ -33,6 +34,8 @@ export const CashierShiftsPage: React.FC<{
   const [closingCash, setClosingCash] = useState('');
   const [closeNotes, setCloseNotes] = useState('');
   const [saving, setSaving] = useState(false);
+  const [openError, setOpenError] = useState<SaveErrorState | null>(null);
+  const [closeError, setCloseError] = useState<SaveErrorState | null>(null);
 
   const isManagerOrOwner =
     member?.role === 'owner' || member?.role === 'manager' || !!adminViewBusinessId;
@@ -99,9 +102,10 @@ export const CashierShiftsPage: React.FC<{
     };
   };
 
-  const handleOpenShift = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleOpenShift = async (e?: React.FormEvent) => {
+    e?.preventDefault();
     if (!business || !user || !activeBranchId || saving) return;
+    setOpenError(null);
     const parsed = cashierShiftOpenSchema.safeParse({
       openingFloat,
       notes: openNotes,
@@ -126,15 +130,27 @@ export const CashierShiftsPage: React.FC<{
       setOpeningFloat('0');
       setOpenNotes('');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not open shift.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: true,
+        actionLabel: 'open cashier shift',
+        route: 'shifts-open',
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not open shift.',
+      });
+      setOpenError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSaving(false);
     }
   };
 
-  const handleCloseShift = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleCloseShift = async (e?: React.FormEvent) => {
+    e?.preventDefault();
     if (!business || !closeModalShift || saving) return;
+    setCloseError(null);
     const parsed = cashierShiftCloseSchema.safeParse({
       closingCashCount: closingCash,
       notes: closeNotes,
@@ -166,7 +182,18 @@ export const CashierShiftsPage: React.FC<{
       setClosingCash('');
       setCloseNotes('');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not close shift.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: closeModalShift.cashierUid === user?.uid || isManagerOrOwner,
+        actionLabel: 'close cashier shift',
+        route: 'shifts-close',
+        uid: user?.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not close shift.',
+      });
+      setCloseError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSaving(false);
     }
@@ -367,6 +394,7 @@ export const CashierShiftsPage: React.FC<{
                           <button
                             type="button"
                             onClick={() => {
+                              setCloseError(null);
                               setCloseModalShift(s);
                               setClosingCash(String(expected));
                               setCloseNotes('');
@@ -421,6 +449,12 @@ export const CashierShiftsPage: React.FC<{
                   className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
                 />
               </div>
+              <SaveErrorBanner
+                error={openError}
+                retrying={saving}
+                onRetry={() => void handleOpenShift()}
+                onDismiss={() => setOpenError(null)}
+              />
               <button
                 type="submit"
                 disabled={saving}
@@ -515,6 +549,13 @@ export const CashierShiftsPage: React.FC<{
                   className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
                 />
               </div>
+
+              <SaveErrorBanner
+                error={closeError}
+                retrying={saving}
+                onRetry={() => void handleCloseShift()}
+                onDismiss={() => setCloseError(null)}
+              />
 
               <button
                 type="submit"

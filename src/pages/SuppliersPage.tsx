@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../components/Toast';
+import { SaveErrorBanner } from '../components/SaveErrorBanner';
 import {
   createPurchaseOrder,
   receivePurchaseOrder,
@@ -28,7 +29,8 @@ import {
   exportSupplierStatementPDF,
   exportSupplierVoucherPDF,
 } from '../utils/pdfExport';
-import { mapOperationErrorToMessage, supplierPaymentSchema, supplierSchema } from '../utils/validation';
+import { handleSaveFailure, SaveErrorState } from '../utils/safeSave';
+import { supplierPaymentSchema, supplierSchema } from '../utils/validation';
 import {
   formatKES,
   Product,
@@ -73,11 +75,14 @@ export const SuppliersPage: React.FC<{
   const { showToast } = useToast();
 
   const isManagerOrOwner = member?.role === 'owner' || member?.role === 'manager';
-  const canEditPrices = isManagerOrOwner || permissions.editPrices;
+  const canManageSuppliers = Boolean(isManagerOrOwner || permissions.manageSuppliers);
+  const canEditPrices = Boolean(isManagerOrOwner || permissions.editPrices);
   const activeBranch = useMemo(
     () => branches.find((b) => b.id === activeBranchId),
     [branches, activeBranchId]
   );
+
+  const [pageError, setPageError] = useState<SaveErrorState | null>(null);
 
   const [tab, setTab] = useState<'suppliers' | 'orders' | 'payables'>('suppliers');
   const [search, setSearch] = useState('');
@@ -95,6 +100,7 @@ export const SuppliersPage: React.FC<{
   const [notes, setNotes] = useState('');
   const [supActive, setSupActive] = useState(true);
   const [savingSup, setSavingSup] = useState(false);
+  const [supError, setSupError] = useState<SaveErrorState | null>(null);
 
   // Create PO / Direct Purchase modal
   const [poModal, setPoModal] = useState(false);
@@ -110,6 +116,7 @@ export const SuppliersPage: React.FC<{
   const [poNotes, setPoNotes] = useState('');
   const [poUpdateBuyingPrice, setPoUpdateBuyingPrice] = useState(false);
   const [savingPo, setSavingPo] = useState(false);
+  const [poError, setPoError] = useState<SaveErrorState | null>(null);
 
   // Receive Goods Modal
   const [receivePo, setReceivePo] = useState<Purchase | null>(null);
@@ -119,6 +126,7 @@ export const SuppliersPage: React.FC<{
   const [receivePaidNow, setReceivePaidNow] = useState('0');
   const [receiveUpdateCost, setReceiveUpdateCost] = useState(false);
   const [receivingSaving, setReceivingSaving] = useState(false);
+  const [receiveError, setReceiveError] = useState<SaveErrorState | null>(null);
 
   // Cancel PO confirm modal
   const [cancelPoTarget, setCancelPoTarget] = useState<Purchase | null>(null);
@@ -130,6 +138,7 @@ export const SuppliersPage: React.FC<{
   const [payReference, setPayReference] = useState('');
   const [payNotes, setPayNotes] = useState('');
   const [payingSaving, setPayingSaving] = useState(false);
+  const [payError, setPayError] = useState<SaveErrorState | null>(null);
 
   const branchProducts = useMemo(
     () => products.filter((p) => p.branchId === activeBranchId && p.active),
@@ -175,12 +184,14 @@ export const SuppliersPage: React.FC<{
     setPaymentTerms(s?.paymentTerms || '');
     setNotes(s?.notes || '');
     setSupActive(s?.active !== false);
+    setSupError(null);
     setSupModal(true);
   };
 
-  const handleSaveSupplier = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleSaveSupplier = async (e?: React.FormEvent) => {
+    e?.preventDefault();
     if (!business || savingSup) return;
+    setSupError(null);
     const parsed = supplierSchema.safeParse({
       name,
       contactPerson,
@@ -197,16 +208,32 @@ export const SuppliersPage: React.FC<{
     }
     setSavingSup(true);
     try {
-      await saveSupplier(business.id, {
-        id: editing?.id,
-        ...parsed.data,
-        balanceOwed: editing?.balanceOwed ?? 0,
-        active: supActive,
-      });
+      await saveSupplier(
+        business.id,
+        {
+          id: editing?.id,
+          ...parsed.data,
+          balanceOwed: editing?.balanceOwed ?? 0,
+          active: supActive,
+        },
+        { isUpdate: Boolean(editing) }
+      );
       showToast(editing ? 'Supplier updated' : 'Supplier added', 'success');
       setSupModal(false);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Failed to save supplier'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageSuppliers,
+        actionLabel: editing ? 'update supplier' : 'add supplier',
+        requiredPermission: 'manageSuppliers',
+        route: 'suppliers-save',
+        uid: user?.uid,
+        member,
+        business,
+        fallbackMessage: 'Failed to save supplier',
+      });
+      setSupError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSavingSup(false);
     }
@@ -247,9 +274,10 @@ export const SuppliersPage: React.FC<{
     setPoQty('10');
   };
 
-  const handleCreatePO = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleCreatePO = async (e?: React.FormEvent) => {
+    e?.preventDefault();
     if (!business || !activeBranchId || !user || savingPo) return;
+    setPoError(null);
     const sup = suppliers.find((s) => s.id === poSupplierId);
     if (!sup || poItems.length === 0) {
       showToast('Select a supplier and add at least one product line', 'error');
@@ -293,7 +321,19 @@ export const SuppliersPage: React.FC<{
       setPoExpectedDate('');
       setPoUpdateBuyingPrice(false);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Failed to save purchase order'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageSuppliers,
+        actionLabel: 'save purchase order',
+        requiredPermission: 'manageSuppliers',
+        route: 'suppliers-create-po',
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Failed to save purchase order',
+      });
+      setPoError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSavingPo(false);
     }
@@ -301,6 +341,7 @@ export const SuppliersPage: React.FC<{
 
   const openReceiveModal = (po: Purchase) => {
     setReceivePo(po);
+    setReceiveError(null);
     setReceiveLines(
       po.items.map((item) => {
         const prev = Number(item.receivedQty ?? 0);
@@ -319,9 +360,10 @@ export const SuppliersPage: React.FC<{
     setReceiveUpdateCost(false);
   };
 
-  const handleConfirmReceive = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleConfirmReceive = async (e?: React.FormEvent) => {
+    e?.preventDefault();
     if (!business || !user || !receivePo || receivingSaving) return;
+    setReceiveError(null);
     if (receiveLines.every((l) => l.receiveNowQty <= 0)) {
       showToast('Enter at least 1 unit to receive', 'error');
       return;
@@ -345,7 +387,19 @@ export const SuppliersPage: React.FC<{
       showToast(`Goods received for ${receivePo.poNumber} — inventory updated!`, 'success');
       setReceivePo(null);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Failed to receive goods'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageSuppliers,
+        actionLabel: 'receive purchase order goods',
+        requiredPermission: 'manageSuppliers',
+        route: 'suppliers-receive-po',
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Failed to receive goods',
+      });
+      setReceiveError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setReceivingSaving(false);
     }
@@ -353,6 +407,7 @@ export const SuppliersPage: React.FC<{
 
   const handleMarkSent = async (po: Purchase) => {
     if (!business || !user) return;
+    setPageError(null);
     try {
       await updatePurchaseOrderStatus({
         businessId: business.id,
@@ -363,12 +418,25 @@ export const SuppliersPage: React.FC<{
       });
       showToast(`${po.poNumber} marked as Sent`, 'success');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not update PO status'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageSuppliers,
+        actionLabel: 'update purchase order status',
+        requiredPermission: 'manageSuppliers',
+        route: 'suppliers-mark-sent',
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not update PO status',
+      });
+      setPageError(errState);
+      showToast(errState.message, 'error');
     }
   };
 
   const handleConfirmCancelPo = async () => {
     if (!business || !user || !cancelPoTarget) return;
+    setPageError(null);
     try {
       await updatePurchaseOrderStatus({
         businessId: business.id,
@@ -380,13 +448,26 @@ export const SuppliersPage: React.FC<{
       showToast(`${cancelPoTarget.poNumber} cancelled`, 'info');
       setCancelPoTarget(null);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not cancel PO'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageSuppliers,
+        actionLabel: 'cancel purchase order',
+        requiredPermission: 'manageSuppliers',
+        route: 'suppliers-cancel-po',
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not cancel PO',
+      });
+      setPageError(errState);
+      showToast(errState.message, 'error');
     }
   };
 
-  const handleRecordSupplierPayment = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleRecordSupplierPayment = async (e?: React.FormEvent) => {
+    e?.preventDefault();
     if (!business || !user || !paySupplier || payingSaving) return;
+    setPayError(null);
     const parsed = supplierPaymentSchema.safeParse({
       amount: Number(payAmount || 0),
       method: payMethod,
@@ -428,7 +509,19 @@ export const SuppliersPage: React.FC<{
       setPayReference('');
       setPayNotes('');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Failed to record supplier payment'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageSuppliers,
+        actionLabel: 'record supplier payment',
+        requiredPermission: 'manageSuppliers',
+        route: 'suppliers-payment',
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Failed to record supplier payment',
+      });
+      setPayError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setPayingSaving(false);
     }
@@ -474,6 +567,7 @@ export const SuppliersPage: React.FC<{
           <button
             onClick={() => {
               setPoItems([]);
+              setPoError(null);
               setPoModal(true);
             }}
             className="inline-flex items-center gap-1.5 rounded-xl bg-blue-900 hover:bg-blue-800 text-white px-4 py-2 text-xs font-semibold min-h-[40px]"
@@ -482,6 +576,8 @@ export const SuppliersPage: React.FC<{
           </button>
         </div>
       </div>
+
+      <SaveErrorBanner error={pageError} onDismiss={() => setPageError(null)} />
 
       {tab === 'suppliers' && (
         <>
@@ -895,6 +991,12 @@ export const SuppliersPage: React.FC<{
                   Active Supplier
                 </label>
               )}
+              <SaveErrorBanner
+                error={supError}
+                retrying={savingSup}
+                onRetry={() => void handleSaveSupplier()}
+                onDismiss={() => setSupError(null)}
+              />
               <div className="flex justify-end gap-2 pt-2">
                 <button type="button" onClick={() => setSupModal(false)} className="px-3 py-2 text-xs">
                   Cancel
@@ -1098,6 +1200,12 @@ export const SuppliersPage: React.FC<{
                 className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs"
               />
 
+              <SaveErrorBanner
+                error={poError}
+                retrying={savingPo}
+                onRetry={() => void handleCreatePO()}
+                onDismiss={() => setPoError(null)}
+              />
               <div className="flex justify-end gap-2 pt-1">
                 <button type="button" onClick={() => setPoModal(false)} className="px-3 py-2 text-xs">
                   Cancel
@@ -1214,6 +1322,12 @@ export const SuppliersPage: React.FC<{
                 </span>
               </label>
 
+              <SaveErrorBanner
+                error={receiveError}
+                retrying={receivingSaving}
+                onRetry={() => void handleConfirmReceive()}
+                onDismiss={() => setReceiveError(null)}
+              />
               <div className="flex justify-end gap-2">
                 <button type="button" onClick={() => setReceivePo(null)} className="px-3 py-2 text-xs">
                   Cancel
@@ -1293,6 +1407,12 @@ export const SuppliersPage: React.FC<{
                   className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs"
                 />
               </div>
+              <SaveErrorBanner
+                error={payError}
+                retrying={payingSaving}
+                onRetry={() => void handleRecordSupplierPayment()}
+                onDismiss={() => setPayError(null)}
+              />
               <div className="flex justify-end gap-2">
                 <button type="button" onClick={() => setPaySupplier(null)} className="px-3 py-2 text-xs">
                   Cancel

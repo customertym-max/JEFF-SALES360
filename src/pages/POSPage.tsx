@@ -35,12 +35,12 @@ const LazyBarcodeScannerModal = lazy(() =>
 );
 import {
   createSaleTransaction,
-  recordClientErrorLog,
   saveCustomer,
   voidSaleTransaction,
 } from '../services/firestoreService';
-import { parseFirestoreErrorInfo } from '../lib/firebase';
-import { customerSchema, mapOperationErrorToMessage } from '../utils/validation';
+import { handleSaveFailure, SaveErrorState } from '../utils/safeSave';
+import { SaveErrorBanner } from '../components/SaveErrorBanner';
+import { customerSchema } from '../utils/validation';
 import {
   CashierShift,
   Customer,
@@ -94,9 +94,11 @@ export const POSPage: React.FC<{
   const [receiptSale, setReceiptSale] = useState<Sale | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [checkoutError, setCheckoutError] = useState<{
-    refCode: string;
+    state: SaveErrorState;
     status: 'completed' | 'held';
   } | null>(null);
+  const [voidError, setVoidError] = useState<SaveErrorState | null>(null);
+  const [quickCustError, setQuickCustError] = useState<SaveErrorState | null>(null);
 
   // Weighed item modal
   const [weightProduct, setWeightProduct] = useState<Product | null>(null);
@@ -373,7 +375,7 @@ export const POSPage: React.FC<{
   };
 
   const updateItemPrice = (productId: string, newPrice: number) => {
-    if (!permissions.editPrices) return;
+    if (!isManagerOrOwner && !permissions.editPrices) return;
     const cleanPrice = Math.max(0, Number(newPrice) || 0);
     setCart((prev) =>
       prev.map((item) =>
@@ -389,7 +391,7 @@ export const POSPage: React.FC<{
   };
 
   const updateItemDiscount = (productId: string, discountVal: number) => {
-    if (!permissions.giveDiscounts) return;
+    if (!isManagerOrOwner && !permissions.giveDiscounts) return;
     const cleanDisc = Math.max(0, Number(discountVal) || 0);
     setCart((prev) =>
       prev.map((item) =>
@@ -427,7 +429,8 @@ export const POSPage: React.FC<{
 
   const subtotal = useMemo(() => cart.reduce((sum, i) => sum + i.qty * i.unitPrice, 0), [cart]);
   const lineDiscount = useMemo(() => cart.reduce((sum, i) => sum + i.discount, 0), [cart]);
-  const totalDiscount = lineDiscount + (permissions.giveDiscounts ? Math.max(0, cartDiscount) : 0);
+  const totalDiscount =
+    lineDiscount + (isManagerOrOwner || permissions.giveDiscounts ? Math.max(0, cartDiscount) : 0);
   const afterDiscount = Math.max(0, subtotal - totalDiscount);
 
   const maxRedeemablePoints =
@@ -486,7 +489,7 @@ export const POSPage: React.FC<{
   const handleCheckout = async (status: 'completed' | 'held', overrideReasonArg?: string) => {
     if (!business || !user || !activeBranchId || submitting) return;
     setCheckoutError(null);
-    if (!permissions.makeSales) {
+    if (!isManagerOrOwner && !permissions.makeSales) {
       showToast('You do not have permission to process sales.', 'error');
       return;
     }
@@ -626,6 +629,7 @@ export const POSPage: React.FC<{
         creditDueDays: business.settings.creditDueDays || 30,
         resumeHeldSaleId: resumedSaleId,
         timezone: business.settings.businessTimezone,
+        cashierRole: member?.role || 'unknown',
       });
 
       if (status === 'held') {
@@ -642,33 +646,23 @@ export const POSPage: React.FC<{
       }
       resetCart();
     } catch (err) {
-      const parsed = parseFirestoreErrorInfo(err);
-      const rawMsg = (parsed?.error || (err instanceof Error ? err.message : String(err))).toLowerCase();
-      const isUserFixable =
-        rawMsg.includes('not enough stock') ||
-        rawMsg.includes('credit limit exceeded') ||
-        rawMsg.includes('registered customer') ||
-        rawMsg.includes('prepaid wallet');
-
-      if (isUserFixable) {
-        showToast(mapOperationErrorToMessage(err, 'Checkout failed. Please check your items.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: isManagerOrOwner || permissions.makeSales,
+        actionLabel: 'complete sales',
+        requiredPermission: 'makeSales',
+        route: 'pos-checkout',
+        path: `businesses/${business.id}/sales/${saleId}`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Checkout failed. Please check your items.',
+      });
+      if (errState.kind === 'validation') {
+        showToast(errState.message, 'error');
       } else {
-        const refCode = await recordClientErrorLog({
-          uid: user.uid,
-          businessId: business.id,
-          businessName: business.name,
-          route: 'pos-checkout',
-          message: parsed?.error || (err instanceof Error ? err.message : String(err)),
-          errorCode: parsed?.code,
-          operationType: parsed?.operationType || 'write',
-          path: parsed?.path || `businesses/${business.id}/sales/${saleId}`,
-          shortRefCode: parsed?.refCode,
-        });
-        setCheckoutError({ refCode, status });
-        showToast(
-          `We could not save this sale. Tap Retry. Reference code: ${refCode}`,
-          'error'
-        );
+        setCheckoutError({ state: errState, status });
+        showToast(errState.message, 'error');
       }
     } finally {
       setSubmitting(false);
@@ -693,6 +687,7 @@ export const POSPage: React.FC<{
     }
 
     setQuickCustSaving(true);
+    setQuickCustError(null);
     try {
       const newId = await saveCustomer(
         business.id,
@@ -707,7 +702,7 @@ export const POSPage: React.FC<{
           loyaltyPoints: 0,
           active: true,
         },
-        { existingCustomers: customers }
+        { isUpdate: false, existingCustomers: customers }
       );
       setSelectedCustomerId(newId);
       setQuickCustOpen(false);
@@ -716,7 +711,20 @@ export const POSPage: React.FC<{
       setQuickCustAddress('');
       showToast('Customer added and selected', 'success');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not add customer.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: isManagerOrOwner || permissions.manageCustomers || permissions.makeSales,
+        actionLabel: 'add customers',
+        requiredPermission: 'manageCustomers',
+        route: 'pos-quick-add-customer',
+        path: `businesses/${business.id}/customers`,
+        uid: user?.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not add customer.',
+      });
+      setQuickCustError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setQuickCustSaving(false);
     }
@@ -742,6 +750,7 @@ export const POSPage: React.FC<{
       return;
     }
     setVoiding(true);
+    setVoidError(null);
     try {
       await voidSaleTransaction({
         businessId: business.id,
@@ -757,7 +766,20 @@ export const POSPage: React.FC<{
       setVoidModalSale(null);
       setVoidReason('');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not void sale.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: isManagerOrOwner || permissions.voidSales,
+        actionLabel: 'void sales',
+        requiredPermission: 'voidSales',
+        route: 'pos-void-sale',
+        path: `businesses/${business.id}/sales/${voidModalSale.id}`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not void sale.',
+      });
+      setVoidError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setVoiding(false);
     }
@@ -1413,31 +1435,14 @@ export const POSPage: React.FC<{
           </div>
 
           {/* Persistent Save Error & Retry Card (Never Lose a Sale) */}
-          {checkoutError && (
-            <div
-              role="alert"
-              className="rounded-xl border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/50 p-3 space-y-2"
-            >
-              <div className="flex items-start gap-2 text-xs text-red-900 dark:text-red-200">
-                <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
-                <p className="leading-relaxed">
-                  We could not save this sale. Your items are still here. Tap Retry. If it keeps failing, contact support and quote code{' '}
-                  <strong className="font-mono font-bold select-all">{checkoutError.refCode}</strong>.
-                </p>
-              </div>
-              <div className="flex items-center justify-end gap-2">
-                <button
-                  type="button"
-                  disabled={submitting}
-                  onClick={() => void handleCheckout(checkoutError.status)}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white px-3 py-1.5 text-xs font-bold disabled:opacity-50"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  {submitting ? 'Retrying...' : 'Retry'}
-                </button>
-              </div>
-            </div>
-          )}
+          <SaveErrorBanner
+            error={checkoutError?.state ?? null}
+            retrying={submitting}
+            onRetry={
+              checkoutError ? () => void handleCheckout(checkoutError.status) : undefined
+            }
+            onDismiss={() => setCheckoutError(null)}
+          />
 
           {/* Action Buttons */}
           <div className="grid grid-cols-3 gap-2 pt-1">
@@ -1666,6 +1671,7 @@ export const POSPage: React.FC<{
                   className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
                 />
               </div>
+              <SaveErrorBanner error={voidError} onDismiss={() => setVoidError(null)} />
               <div className="flex justify-end gap-2">
                 <button
                   type="button"
@@ -1733,6 +1739,7 @@ export const POSPage: React.FC<{
                   className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
                 />
               </div>
+              <SaveErrorBanner error={quickCustError} onDismiss={() => setQuickCustError(null)} />
               <div className="flex justify-end gap-2 pt-1">
                 <button
                   type="button"

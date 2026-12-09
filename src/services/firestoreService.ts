@@ -31,6 +31,7 @@ import { notifyPendingWrite } from '../hooks/useOnlineStatus';
 import {
   AdminAuditLog,
   AdminUser,
+  APP_VERSION,
   AttendanceRecord,
   AuditLog,
   Branch,
@@ -102,6 +103,17 @@ import {
   toCompactDateKey,
 } from '../utils/reporting';
 
+function isBusinessValidationError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+  return (
+    msg.includes('not enough stock') ||
+    msg.includes('credit limit exceeded') ||
+    msg.includes('registered customer') ||
+    msg.includes('prepaid wallet') ||
+    msg.includes('must be greater than')
+  );
+}
+
 export async function logAudit(
   businessId: string,
   actorUid: string,
@@ -133,6 +145,7 @@ export async function logAudit(
 
 export async function recordClientErrorLog(params: {
   uid: string;
+  role?: string;
   businessId?: string;
   businessName?: string;
   route: string;
@@ -148,6 +161,7 @@ export async function recordClientErrorLog(params: {
     await setDoc(doc(db, 'errorLogs', id), {
       id,
       uid: params.uid,
+      role: (params.role || 'unknown').slice(0, 40),
       businessId: (params.businessId || '').slice(0, 128),
       businessName: (params.businessName || '').slice(0, 150),
       route: (params.route || 'unknown').slice(0, 120),
@@ -156,7 +170,7 @@ export async function recordClientErrorLog(params: {
       operationType: (params.operationType || '').slice(0, 32),
       path: (params.path || '').slice(0, 200),
       shortRefCode,
-      appVersion: '1.0.0',
+      appVersion: APP_VERSION,
       platform:
         typeof navigator !== 'undefined' ? (navigator.platform || 'web').slice(0, 40) : 'web',
       createdAt: serverTimestamp(),
@@ -432,13 +446,17 @@ export async function upsertUserProfile(params: {
       });
     } else {
       const existing = snap.data() as UserProfile;
-      await updateDoc(userRef, {
+      const updatePayload: Record<string, unknown> = {
         name: (params.name || existing.name || 'User').slice(0, 120),
         phone: (params.phone || existing.phone || '').slice(0, 30),
         activeBranchId: params.activeBranchId ?? existing.activeBranchId ?? '',
         lastLoginAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
-      });
+      };
+      if (!existing.businessId && params.businessId) {
+        updatePayload.businessId = params.businessId;
+      }
+      await updateDoc(userRef, updatePayload);
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
@@ -532,6 +550,30 @@ export async function isPhoneAlreadyRegistered(phone: string): Promise<boolean> 
   return snap.exists();
 }
 
+async function estimateServerNowMs(): Promise<number> {
+  if (typeof window === 'undefined' || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+    return Date.now();
+  }
+  try {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 1200) : null;
+    const res = await fetch('/manifest.webmanifest', {
+      method: 'HEAD',
+      cache: 'no-store',
+      signal: controller?.signal,
+    });
+    if (timer) clearTimeout(timer);
+    const dateHeader = res.headers.get('date');
+    if (dateHeader) {
+      const serverMs = new Date(dateHeader).getTime();
+      if (Number.isFinite(serverMs)) return serverMs;
+    }
+  } catch {
+    // fall back to local clock
+  }
+  return Date.now();
+}
+
 export async function createBusinessOnboarding(params: {
   ownerUid: string;
   ownerName: string;
@@ -549,121 +591,160 @@ export async function createBusinessOnboarding(params: {
     throw new Error('Enter a valid Kenyan phone number (07XX or 01XX)');
   }
 
-  // Enforce unique phone across free trials
+  const safeUid = params.ownerUid.replace(/[^a-zA-Z0-9_-]/g, '');
+  const businessId = `biz_${safeUid.slice(0, 28)}`;
+  const branchId = `br_${safeUid.slice(0, 16)}_main`;
+
+  // Idempotent recovery: if business already exists for this owner, ensure user profile points to it cleanly
+  try {
+    const existingBizSnap = await getDoc(doc(db, 'businesses', businessId));
+    if (existingBizSnap.exists() && existingBizSnap.data()?.ownerUid === params.ownerUid) {
+      const branchesSnap = await getDocs(
+        query(collection(db, 'businesses', businessId, 'branches'), limit(1))
+      );
+      const existingBranchId = branchesSnap.docs[0]?.id || branchId;
+      await upsertUserProfile({
+        uid: params.ownerUid,
+        email: normalizeEmail(params.ownerEmail),
+        name: params.ownerName,
+        phone: normalizedPhone,
+        businessId,
+        activeBranchId: existingBranchId,
+      });
+      return { businessId, branchId: existingBranchId };
+    }
+  } catch {
+    // Proceed to standard creation path if check failed
+  }
+
+  // Enforce unique phone across DIFFERENT accounts; allow same-UID retry
   const phoneRef = doc(db, 'phoneIndex', normalizedPhone);
   const existingPhone = await getDoc(phoneRef);
-  if (existingPhone.exists()) {
+  if (existingPhone.exists() && existingPhone.data()?.uid !== params.ownerUid) {
     throw new Error('This phone number is already registered');
   }
 
-  const businessId = generateId('biz');
-  const branchId = generateId('br');
+  const serverNowMs = await estimateServerNowMs();
   // Subtract 30s buffer so client clock skew never exceeds server request.time + 7 days
-  const trialEndMs = Date.now() + 7 * 24 * 60 * 60 * 1000 - 30000;
+  const trialEndMs = serverNowMs + 7 * 24 * 60 * 60 * 1000 - 30000;
   const trialEndsAt = Timestamp.fromMillis(trialEndMs);
-  const nowTs = Timestamp.now();
+  const nowTs = Timestamp.fromMillis(serverNowMs);
 
-  const batch = writeBatch(db);
   const businessRef = doc(db, 'businesses', businessId);
   const subRef = doc(db, 'businesses', businessId, 'subscription', 'current');
   const memberRef = doc(db, 'businesses', businessId, 'members', params.ownerUid);
   const branchRef = doc(db, 'businesses', businessId, 'branches', branchId);
   const userRef = doc(db, 'users', params.ownerUid);
-
-  batch.set(businessRef, {
-    id: businessId,
-    name: params.businessName.slice(0, 150),
-    type: params.businessType,
-    location: (params.location || 'Kenya').slice(0, 200),
-    phone: normalizedPhone,
-    email: normalizeEmail(params.ownerEmail).slice(0, 200),
-    kraPin: (params.kraPin || '').slice(0, 30),
-    logoUrl: (params.logoUrl || '').slice(0, 150000),
-    ownerUid: params.ownerUid,
-    settings: defaultSettingsForType(params.businessType),
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
-
-  batch.set(subRef, {
-    businessId,
-    status: 'trial',
-    trialEndsAt,
-    currentPeriodStart: nowTs,
-    currentPeriodEnd: trialEndsAt,
-    manualLocked: false,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-    updatedBy: params.ownerUid,
-  });
-
-  batch.set(memberRef, {
-    uid: params.ownerUid,
-    businessId,
-    name: params.ownerName.slice(0, 120),
-    email: normalizeEmail(params.ownerEmail).slice(0, 200),
-    phone: normalizedPhone,
-    role: 'owner',
-    active: true,
-    branchId,
-    permissions: DEFAULT_OWNER_PERMISSIONS,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
-
-  batch.set(branchRef, {
-    id: branchId,
-    businessId,
-    name: (params.branchName || 'Main').slice(0, 120),
-    location: (params.location || 'Kenya').slice(0, 200),
-    phone: normalizedPhone,
-    isMain: true,
-    active: true,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
-
-  batch.set(phoneRef, {
-    phone: normalizedPhone,
-    businessId,
-    uid: params.ownerUid,
-    createdAt: serverTimestamp(),
-  });
-
   const userSnap = await getDoc(userRef);
-  if (!userSnap.exists()) {
-    batch.set(userRef, {
-      uid: params.ownerUid,
-      email: normalizeEmail(params.ownerEmail).slice(0, 200),
-      name: params.ownerName.slice(0, 120),
+
+  const commitOnboardingBatch = async () => {
+    const batch = writeBatch(db);
+    batch.set(businessRef, {
+      id: businessId,
+      name: params.businessName.slice(0, 150),
+      type: params.businessType,
+      location: (params.location || 'Kenya').slice(0, 200),
       phone: normalizedPhone,
-      businessId,
-      activeBranchId: branchId,
-      lastLoginAt: serverTimestamp(),
+      email: normalizeEmail(params.ownerEmail).slice(0, 200),
+      kraPin: (params.kraPin || '').slice(0, 30),
+      logoUrl: (params.logoUrl || '').slice(0, 150000),
+      ownerUid: params.ownerUid,
+      settings: defaultSettingsForType(params.businessType),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
-  } else {
-    batch.update(userRef, {
-      name: params.ownerName.slice(0, 120),
-      phone: normalizedPhone,
+
+    batch.set(subRef, {
       businessId,
-      activeBranchId: branchId,
-      lastLoginAt: serverTimestamp(),
+      status: 'trial',
+      trialEndsAt,
+      currentPeriodStart: nowTs,
+      currentPeriodEnd: trialEndsAt,
+      manualLocked: false,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      updatedBy: params.ownerUid,
+    });
+
+    batch.set(memberRef, {
+      uid: params.ownerUid,
+      businessId,
+      name: params.ownerName.slice(0, 120),
+      email: normalizeEmail(params.ownerEmail).slice(0, 200),
+      phone: normalizedPhone,
+      role: 'owner',
+      active: true,
+      branchId,
+      permissions: DEFAULT_OWNER_PERMISSIONS,
+      createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
-  }
 
-  try {
-    await batch.commit();
-    return { businessId, branchId };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes('already-exists')) {
-      throw new Error('This phone number is already registered');
+    batch.set(branchRef, {
+      id: branchId,
+      businessId,
+      name: (params.branchName || 'Main').slice(0, 120),
+      location: (params.location || 'Kenya').slice(0, 200),
+      phone: normalizedPhone,
+      isMain: true,
+      active: true,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    batch.set(phoneRef, {
+      phone: normalizedPhone,
+      businessId,
+      uid: params.ownerUid,
+      createdAt: serverTimestamp(),
+    });
+
+    if (!userSnap.exists()) {
+      batch.set(userRef, {
+        uid: params.ownerUid,
+        email: normalizeEmail(params.ownerEmail).slice(0, 200),
+        name: params.ownerName.slice(0, 120),
+        phone: normalizedPhone,
+        businessId,
+        activeBranchId: branchId,
+        lastLoginAt: serverTimestamp(),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.update(userRef, {
+        name: params.ownerName.slice(0, 120),
+        phone: normalizedPhone,
+        businessId,
+        activeBranchId: branchId,
+        lastLoginAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
     }
-    handleFirestoreError(err, OperationType.CREATE, `businesses/${businessId}`);
+
+    await batch.commit();
+  };
+
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await commitOnboardingBatch();
+      return { businessId, branchId };
+    } catch (err) {
+      lastErr = err;
+      const code = extractFirestoreErrorCode(err);
+      const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+      if (msg.includes('already-exists')) {
+        throw new Error('This phone number is already registered');
+      }
+      if ((code === 'unavailable' || code === 'aborted' || msg.includes('deadline')) && attempt < 2) {
+        await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+        continue;
+      }
+      break;
+    }
   }
+  handleFirestoreError(lastErr, OperationType.CREATE, `businesses/${businessId}`);
 }
 
 export async function updateBusinessSettings(
@@ -920,6 +1001,7 @@ export async function createSaleTransaction(params: {
   resumeHeldSaleId?: string;
   cyberSessionId?: string;
   timezone?: string;
+  cashierRole?: string;
 }): Promise<{ receiptNumber: string; summaryPending?: boolean }> {
   const isCompleted = params.sale.status === 'completed';
   const branchRef = doc(db, 'businesses', params.businessId, 'branches', params.sale.branchId);
@@ -945,16 +1027,6 @@ export async function createSaleTransaction(params: {
 
   const dueDays = Math.max(1, Number(params.creditDueDays || 30));
   const newDueDate = new Date(Date.now() + dueDays * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
-
-  const isBusinessValidationError = (err: unknown): boolean => {
-    const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-    return (
-      msg.includes('not enough stock') ||
-      msg.includes('credit limit exceeded') ||
-      msg.includes('registered customer') ||
-      msg.includes('prepaid wallet')
-    );
-  };
 
   // Use a full Firestore transaction when online so sequential receipt number + stock + credit + loyalty commit atomically.
   const runOnlineTx = async (includeSummaries: boolean): Promise<string> => {
@@ -1435,6 +1507,7 @@ export async function createSaleTransaction(params: {
           });
           void recordClientErrorLog({
             uid: params.sale.cashierUid,
+            role: params.cashierRole || 'unknown',
             businessId: params.businessId,
             route: 'pos-checkout-primary',
             message: txErr instanceof Error ? txErr.message : String(txErr),
@@ -1728,6 +1801,7 @@ export async function saveCustomer(
     active?: boolean;
   },
   options?: {
+    isUpdate?: boolean;
     existingCustomers?: Customer[];
     actorUid?: string;
     actorName?: string;
@@ -1757,11 +1831,20 @@ export async function saveCustomer(
   }
 
   const creditLimitVal = Math.max(0, Number(data.creditLimit ?? 0));
+  const custRef = doc(db, 'businesses', businessId, 'customers', id);
+  let shouldUpdate = options?.isUpdate ?? Boolean(options?.previousCustomer);
+  if (options?.isUpdate === undefined && !options?.previousCustomer && data.id) {
+    try {
+      shouldUpdate = (await getDoc(custRef)).exists();
+    } catch {
+      shouldUpdate = false;
+    }
+  }
 
   try {
     notifyPendingWrite(1);
-    if (data.id) {
-      await updateDoc(doc(db, 'businesses', businessId, 'customers', id), {
+    if (shouldUpdate) {
+      await updateDoc(custRef, {
         name: data.name.slice(0, 120),
         phone: normalizedPhone,
         email: data.email.slice(0, 200),
@@ -1788,7 +1871,7 @@ export async function saveCustomer(
         );
       }
     } else {
-      await setDoc(doc(db, 'businesses', businessId, 'customers', id), {
+      await setDoc(custRef, {
         id,
         businessId,
         branchId: data.branchId,
@@ -1819,13 +1902,23 @@ export async function saveSupplier(
   data: Omit<Supplier, 'id' | 'businessId' | 'balanceOwed' | 'createdAt' | 'updatedAt'> & {
     id?: string;
     balanceOwed?: number;
-  }
+  },
+  options?: { isUpdate?: boolean }
 ): Promise<string> {
   const id = data.id || generateId('sup');
+  const supRef = doc(db, 'businesses', businessId, 'suppliers', id);
+  let shouldUpdate = options?.isUpdate ?? false;
+  if (options?.isUpdate === undefined && data.id) {
+    try {
+      shouldUpdate = (await getDoc(supRef)).exists();
+    } catch {
+      shouldUpdate = false;
+    }
+  }
   try {
     notifyPendingWrite(1);
-    if (data.id) {
-      await updateDoc(doc(db, 'businesses', businessId, 'suppliers', id), {
+    if (shouldUpdate) {
+      await updateDoc(supRef, {
         name: data.name.slice(0, 150),
         contactPerson: (data.contactPerson || '').slice(0, 120),
         phone: data.phone.slice(0, 30),
@@ -1839,7 +1932,7 @@ export async function saveSupplier(
         updatedAt: serverTimestamp(),
       });
     } else {
-      await setDoc(doc(db, 'businesses', businessId, 'suppliers', id), {
+      await setDoc(supRef, {
         id,
         businessId,
         name: data.name.slice(0, 150),
@@ -2193,18 +2286,46 @@ export async function saveExpense(
   businessId: string,
   expense: Omit<Expense, 'id' | 'businessId' | 'createdAt' | 'updatedAt'> & { id?: string },
   actor?: { uid: string; name: string },
-  options?: { previousExpense?: Expense | null; timezone?: string }
+  options?: {
+    isUpdate?: boolean;
+    actorRole?: string;
+    previousExpense?: Expense | null;
+    timezone?: string;
+  }
 ): Promise<string> {
   const id = expense.id || generateId('exp');
   const nextDate = getBusinessDateISO(expense.date, options?.timezone);
   const nextAmount = Number(expense.amount);
-  const batch = writeBatch(db);
-  const mergeSet: MergeSetFn = (r, d) => batch.set(r, d, { merge: true });
+  const expRef = doc(db, 'businesses', businessId, 'expenses', id);
 
-  try {
-    notifyPendingWrite(1);
-    if (expense.id) {
-      batch.update(doc(db, 'businesses', businessId, 'expenses', id), {
+  let shouldUpdate = options?.isUpdate ?? Boolean(options?.previousExpense);
+  if (options?.isUpdate === undefined && !options?.previousExpense && expense.id) {
+    try {
+      shouldUpdate = (await getDoc(expRef)).exists();
+    } catch {
+      shouldUpdate = false;
+    }
+  }
+
+  const canSafelySubtractStat = async (branchId: string, dateIso: string, delta: number): Promise<boolean> => {
+    if (delta >= 0) return true;
+    const statId = `${sanitizeStatDocKeyPart(branchId)}_${toCompactDateKey(dateIso)}`.slice(0, 128);
+    try {
+      const snap = await getDoc(doc(db, 'businesses', businessId, 'dailyStats', statId));
+      if (!snap.exists()) return false;
+      const cur = Number((snap.data() as DailyStat).expensesTotal || 0);
+      return cur + delta >= 0;
+    } catch {
+      return false;
+    }
+  };
+
+  const commitExpense = async (includeSummaries: boolean): Promise<void> => {
+    const batch = writeBatch(db);
+    const mergeSet: MergeSetFn = (r, d) => batch.set(r, d, { merge: true });
+
+    if (shouldUpdate) {
+      batch.update(expRef, {
         category: expense.category.slice(0, 80),
         amount: nextAmount,
         date: expense.date.slice(0, 30),
@@ -2212,16 +2333,17 @@ export async function saveExpense(
         payee: (expense.payee || '').slice(0, 150),
         notes: expense.notes.slice(0, 400),
         receiptUrl: expense.receiptUrl.slice(0, 100000),
+        summaryPending: !includeSummaries,
         updatedAt: serverTimestamp(),
       });
 
       const prev = options?.previousExpense;
-      if (prev) {
+      if (includeSummaries && prev) {
         const prevDate = getBusinessDateISO(prev.date, options?.timezone);
         const prevAmount = Number(prev.amount || 0);
         if (prev.branchId === expense.branchId && prevDate === nextDate) {
           const diff = nextAmount - prevAmount;
-          if (diff !== 0) {
+          if (diff !== 0 && (await canSafelySubtractStat(expense.branchId, nextDate, diff))) {
             writeDailyStatDelta({
               mergeSet,
               businessId,
@@ -2231,13 +2353,15 @@ export async function saveExpense(
             });
           }
         } else {
-          writeDailyStatDelta({
-            mergeSet,
-            businessId,
-            branchId: prev.branchId,
-            dateIso: prevDate,
-            deltas: { expensesTotal: -prevAmount },
-          });
+          if (prevAmount > 0 && (await canSafelySubtractStat(prev.branchId, prevDate, -prevAmount))) {
+            writeDailyStatDelta({
+              mergeSet,
+              businessId,
+              branchId: prev.branchId,
+              dateIso: prevDate,
+              deltas: { expensesTotal: -prevAmount },
+            });
+          }
           writeDailyStatDelta({
             mergeSet,
             businessId,
@@ -2247,21 +2371,8 @@ export async function saveExpense(
           });
         }
       }
-
-      await batch.commit();
-      if (actor) {
-        await logAudit(
-          businessId,
-          actor.uid,
-          actor.name,
-          'EXPENSE_UPDATED',
-          'expense',
-          id,
-          `Edited expense: ${expense.category} ${formatKES(nextAmount)} (${expense.date})`
-        );
-      }
     } else {
-      batch.set(doc(db, 'businesses', businessId, 'expenses', id), {
+      batch.set(expRef, {
         id,
         businessId,
         branchId: expense.branchId,
@@ -2276,20 +2387,73 @@ export async function saveExpense(
         receiptUrl: expense.receiptUrl.slice(0, 100000),
         recordedBy: expense.recordedBy,
         recordedByName: expense.recordedByName.slice(0, 120),
+        summaryPending: !includeSummaries,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-      writeDailyStatDelta({
-        mergeSet,
+      if (includeSummaries) {
+        writeDailyStatDelta({
+          mergeSet,
+          businessId,
+          branchId: expense.branchId,
+          dateIso: nextDate,
+          deltas: { expensesTotal: nextAmount },
+        });
+      }
+    }
+
+    await batch.commit();
+  };
+
+  try {
+    notifyPendingWrite(1);
+    try {
+      await commitExpense(true);
+    } catch (primaryErr) {
+      const code = extractFirestoreErrorCode(primaryErr);
+      const msg = primaryErr instanceof Error ? primaryErr.message.toLowerCase() : '';
+      const isOffline =
+        code === 'unavailable' ||
+        msg.includes('offline') ||
+        msg.includes('unavailable') ||
+        msg.includes('network');
+      if (isBusinessValidationError(primaryErr) || isOffline) {
+        throw primaryErr;
+      }
+
+      // Isolate dailyStats failure so saving the expense never aborts
+      const refCode = generateShortErrorCode();
+      void recordClientErrorLog({
+        uid: actor?.uid || expense.recordedBy,
+        role: options?.actorRole || 'unknown',
         businessId,
-        branchId: expense.branchId,
-        dateIso: nextDate,
-        deltas: { expensesTotal: nextAmount },
+        route: 'expense-summary',
+        message: primaryErr instanceof Error ? primaryErr.message : String(primaryErr),
+        errorCode: code,
+        operationType: OperationType.WRITE,
+        path: `businesses/${businessId}/expenses/${id}`,
+        shortRefCode: refCode,
       });
-      await batch.commit();
+
+      await commitExpense(false);
+    }
+
+    if (shouldUpdate && actor) {
+      void logAudit(
+        businessId,
+        actor.uid,
+        actor.name,
+        'EXPENSE_UPDATED',
+        'expense',
+        id,
+        `Edited expense: ${expense.category} ${formatKES(nextAmount)} (${expense.date})`
+      ).catch(() => {});
     }
     return id;
   } catch (err) {
+    if (isBusinessValidationError(err)) {
+      throw err;
+    }
     handleFirestoreError(err, OperationType.WRITE, `businesses/${businessId}/expenses/${id}`);
   }
 }
@@ -2305,17 +2469,29 @@ export async function deleteExpense(
     const batch = writeBatch(db);
     batch.delete(doc(db, 'businesses', businessId, 'expenses', expenseId));
     if (options?.expense) {
-      writeDailyStatDelta({
-        mergeSet: (r, d) => batch.set(r, d, { merge: true }),
-        businessId,
-        branchId: options.expense.branchId,
-        dateIso: getBusinessDateISO(options.expense.date, options.timezone),
-        deltas: { expensesTotal: -Number(options.expense.amount || 0) },
-      });
+      const dateIso = getBusinessDateISO(options.expense.date, options.timezone);
+      const amt = Number(options.expense.amount || 0);
+      if (amt > 0) {
+        const statId = `${sanitizeStatDocKeyPart(options.expense.branchId)}_${toCompactDateKey(dateIso)}`.slice(0, 128);
+        try {
+          const statSnap = await getDoc(doc(db, 'businesses', businessId, 'dailyStats', statId));
+          if (statSnap.exists() && Number((statSnap.data() as DailyStat).expensesTotal || 0) >= amt) {
+            writeDailyStatDelta({
+              mergeSet: (r, d) => batch.set(r, d, { merge: true }),
+              businessId,
+              branchId: options.expense.branchId,
+              dateIso,
+              deltas: { expensesTotal: -amt },
+            });
+          }
+        } catch {
+          // Proceed deleting the expense doc cleanly even if dailyStats doc check failed
+        }
+      }
     }
     await batch.commit();
     if (actor) {
-      await logAudit(
+      void logAudit(
         businessId,
         actor.uid,
         actor.name,
@@ -2323,7 +2499,7 @@ export async function deleteExpense(
         'expense',
         expenseId,
         `Deleted expense: ${actor.summary}`
-      );
+      ).catch(() => {});
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `businesses/${businessId}/expenses/${expenseId}`);
@@ -2332,13 +2508,23 @@ export async function deleteExpense(
 
 export async function saveRecurringExpense(
   businessId: string,
-  data: Omit<RecurringExpense, 'id' | 'businessId' | 'createdAt' | 'updatedAt'> & { id?: string }
+  data: Omit<RecurringExpense, 'id' | 'businessId' | 'createdAt' | 'updatedAt'> & { id?: string },
+  options?: { isUpdate?: boolean }
 ): Promise<string> {
   const id = data.id || generateId('rec');
+  const recRef = doc(db, 'businesses', businessId, 'recurringExpenses', id);
+  let shouldUpdate = options?.isUpdate ?? false;
+  if (options?.isUpdate === undefined && data.id) {
+    try {
+      shouldUpdate = (await getDoc(recRef)).exists();
+    } catch {
+      shouldUpdate = false;
+    }
+  }
   try {
     notifyPendingWrite(1);
-    if (data.id) {
-      await updateDoc(doc(db, 'businesses', businessId, 'recurringExpenses', id), {
+    if (shouldUpdate) {
+      await updateDoc(recRef, {
         branchId: data.branchId,
         category: data.category.slice(0, 80),
         amount: Number(data.amount),
@@ -2351,7 +2537,7 @@ export async function saveRecurringExpense(
         updatedAt: serverTimestamp(),
       });
     } else {
-      await setDoc(doc(db, 'businesses', businessId, 'recurringExpenses', id), {
+      await setDoc(recRef, {
         ...data,
         id,
         businessId,
@@ -2452,16 +2638,26 @@ export async function confirmRecurringExpense(params: {
 
 export async function saveCyberStation(
   businessId: string,
-  station: Omit<CyberStation, 'id' | 'businessId' | 'createdAt' | 'updatedAt'> & { id?: string }
+  station: Omit<CyberStation, 'id' | 'businessId' | 'createdAt' | 'updatedAt'> & { id?: string },
+  options?: { isUpdate?: boolean }
 ): Promise<string> {
   const id = station.id || generateId('pc');
   const nextStatus = station.status || 'free';
   const offlineSince =
     nextStatus === 'offline' ? station.offlineSince || new Date().toISOString() : '';
+  const stationRef = doc(db, 'businesses', businessId, 'cyberStations', id);
+  let shouldUpdate = options?.isUpdate ?? false;
+  if (options?.isUpdate === undefined && station.id) {
+    try {
+      shouldUpdate = (await getDoc(stationRef)).exists();
+    } catch {
+      shouldUpdate = false;
+    }
+  }
   try {
     notifyPendingWrite(1);
-    if (station.id) {
-      await updateDoc(doc(db, 'businesses', businessId, 'cyberStations', id), {
+    if (shouldUpdate) {
+      await updateDoc(stationRef, {
         name: station.name.slice(0, 60),
         type: station.type || 'PC',
         status: nextStatus,
@@ -2475,7 +2671,7 @@ export async function saveCyberStation(
         updatedAt: serverTimestamp(),
       });
     } else {
-      await setDoc(doc(db, 'businesses', businessId, 'cyberStations', id), {
+      await setDoc(stationRef, {
         id,
         businessId,
         branchId: station.branchId,
@@ -2587,13 +2783,23 @@ export async function setCyberStationStatus(params: {
 
 export async function saveCyberService(
   businessId: string,
-  service: Omit<CyberService, 'id' | 'businessId' | 'createdAt' | 'updatedAt'> & { id?: string }
+  service: Omit<CyberService, 'id' | 'businessId' | 'createdAt' | 'updatedAt'> & { id?: string },
+  options?: { isUpdate?: boolean }
 ): Promise<string> {
   const id = service.id || generateId('srv');
+  const srvRef = doc(db, 'businesses', businessId, 'services', id);
+  let shouldUpdate = options?.isUpdate ?? false;
+  if (options?.isUpdate === undefined && service.id) {
+    try {
+      shouldUpdate = (await getDoc(srvRef)).exists();
+    } catch {
+      shouldUpdate = false;
+    }
+  }
   try {
     notifyPendingWrite(1);
-    if (service.id) {
-      await updateDoc(doc(db, 'businesses', businessId, 'services', id), {
+    if (shouldUpdate) {
+      await updateDoc(srvRef, {
         name: service.name.slice(0, 120),
         category: service.category.slice(0, 80),
         price: Number(service.price),
@@ -2602,7 +2808,7 @@ export async function saveCyberService(
         updatedAt: serverTimestamp(),
       });
     } else {
-      await setDoc(doc(db, 'businesses', businessId, 'services', id), {
+      await setDoc(srvRef, {
         ...service,
         id,
         businessId,
@@ -3125,13 +3331,23 @@ export async function voidCyberSession(params: {
 
 export async function saveCyberPackage(
   businessId: string,
-  pkg: Omit<CyberPackage, 'id' | 'businessId' | 'createdAt' | 'updatedAt'> & { id?: string }
+  pkg: Omit<CyberPackage, 'id' | 'businessId' | 'createdAt' | 'updatedAt'> & { id?: string },
+  options?: { isUpdate?: boolean }
 ): Promise<string> {
   const id = pkg.id || generateId('pkg');
+  const pkgRef = doc(db, 'businesses', businessId, 'cyberPackages', id);
+  let shouldUpdate = options?.isUpdate ?? false;
+  if (options?.isUpdate === undefined && pkg.id) {
+    try {
+      shouldUpdate = (await getDoc(pkgRef)).exists();
+    } catch {
+      shouldUpdate = false;
+    }
+  }
   try {
     notifyPendingWrite(1);
-    if (pkg.id) {
-      await updateDoc(doc(db, 'businesses', businessId, 'cyberPackages', id), {
+    if (shouldUpdate) {
+      await updateDoc(pkgRef, {
         name: pkg.name.slice(0, 80),
         minutes: Number(pkg.minutes),
         price: Number(pkg.price),
@@ -3142,7 +3358,7 @@ export async function saveCyberPackage(
         updatedAt: serverTimestamp(),
       });
     } else {
-      await setDoc(doc(db, 'businesses', businessId, 'cyberPackages', id), {
+      await setDoc(pkgRef, {
         ...pkg,
         id,
         businessId,
@@ -4561,10 +4777,20 @@ export async function saveKinyoziService(params: {
   businessId: string;
   service: Omit<KinyoziService, 'id' | 'businessId' | 'createdAt' | 'updatedAt'> & { id?: string };
   previous?: KinyoziService | null;
+  isUpdate?: boolean;
   actorUid?: string;
   actorName?: string;
 }): Promise<string> {
   const id = params.service.id || generateId('ksrv');
+  const srvRef = doc(db, 'businesses', params.businessId, 'kinyoziServices', id);
+  let shouldUpdate = params.isUpdate ?? Boolean(params.previous);
+  if (params.isUpdate === undefined && !params.previous && params.service.id) {
+    try {
+      shouldUpdate = (await getDoc(srvRef)).exists();
+    } catch {
+      shouldUpdate = false;
+    }
+  }
   const cleanAddons: KinyoziServiceAddon[] = (params.service.addons || []).slice(0, 20).map((a) => ({
     id: (a.id || generateId('kadd')).slice(0, 128),
     name: a.name.trim().slice(0, 80),
@@ -4578,8 +4804,8 @@ export async function saveKinyoziService(params: {
 
   try {
     notifyPendingWrite(1);
-    if (params.service.id) {
-      await updateDoc(doc(db, 'businesses', params.businessId, 'kinyoziServices', id), {
+    if (shouldUpdate) {
+      await updateDoc(srvRef, {
         name: params.service.name.trim().slice(0, 120),
         category: params.service.category.trim().slice(0, 80),
         price: Math.max(0, Number(params.service.price)),
@@ -4591,7 +4817,7 @@ export async function saveKinyoziService(params: {
         updatedAt: serverTimestamp(),
       });
     } else {
-      await setDoc(doc(db, 'businesses', params.businessId, 'kinyoziServices', id), {
+      await setDoc(srvRef, {
         id,
         businessId: params.businessId,
         name: params.service.name.trim().slice(0, 120),
@@ -4672,14 +4898,24 @@ export async function softDeleteKinyoziService(params: {
 export async function saveKinyoziChair(params: {
   businessId: string;
   chair: Omit<KinyoziChair, 'id' | 'businessId' | 'createdAt' | 'updatedAt'> & { id?: string };
+  isUpdate?: boolean;
   actorUid?: string;
   actorName?: string;
 }): Promise<string> {
   const id = params.chair.id || generateId('kchr');
+  const chairRef = doc(db, 'businesses', params.businessId, 'kinyoziChairs', id);
+  let shouldUpdate = params.isUpdate ?? false;
+  if (params.isUpdate === undefined && params.chair.id) {
+    try {
+      shouldUpdate = (await getDoc(chairRef)).exists();
+    } catch {
+      shouldUpdate = false;
+    }
+  }
   try {
     notifyPendingWrite(1);
-    if (params.chair.id) {
-      await updateDoc(doc(db, 'businesses', params.businessId, 'kinyoziChairs', id), {
+    if (shouldUpdate) {
+      await updateDoc(chairRef, {
         name: params.chair.name.trim().slice(0, 60),
         chairType: params.chair.chairType || 'Barber Chair',
         status: params.chair.status || 'free',
@@ -4694,7 +4930,7 @@ export async function saveKinyoziChair(params: {
         updatedAt: serverTimestamp(),
       });
     } else {
-      await setDoc(doc(db, 'businesses', params.businessId, 'kinyoziChairs', id), {
+      await setDoc(chairRef, {
         id,
         businessId: params.businessId,
         branchId: params.chair.branchId,
@@ -4718,10 +4954,10 @@ export async function saveKinyoziChair(params: {
         params.businessId,
         params.actorUid,
         params.actorName,
-        params.chair.id ? 'KINYOZI_CHAIR_UPDATED' : 'KINYOZI_CHAIR_CREATED',
+        shouldUpdate ? 'KINYOZI_CHAIR_UPDATED' : 'KINYOZI_CHAIR_CREATED',
         'kinyoziChair',
         id,
-        `${params.chair.id ? 'Updated' : 'Created'} chair "${params.chair.name}" (${params.chair.chairType})`
+        `${shouldUpdate ? 'Updated' : 'Created'} chair "${params.chair.name}" (${params.chair.chairType})`
       );
     }
     return id;
@@ -4856,10 +5092,20 @@ export async function saveKinyoziBarber(params: {
   businessId: string;
   barber: Omit<KinyoziBarber, 'id' | 'businessId' | 'createdAt' | 'updatedAt'> & { id?: string };
   previous?: KinyoziBarber | null;
+  isUpdate?: boolean;
   actorUid?: string;
   actorName?: string;
 }): Promise<string> {
   const id = params.barber.id || generateId('kbrb');
+  const barberRef = doc(db, 'businesses', params.businessId, 'kinyoziBarbers', id);
+  let shouldUpdate = params.isUpdate ?? Boolean(params.previous);
+  if (params.isUpdate === undefined && !params.previous && params.barber.id) {
+    try {
+      shouldUpdate = (await getDoc(barberRef)).exists();
+    } catch {
+      shouldUpdate = false;
+    }
+  }
   const trimmedPhone = (params.barber.phone || '').trim();
   const normalizedPhone = trimmedPhone ? normalizeKenyanPhone(trimmedPhone) || trimmedPhone : '';
   const wh: KinyoziWorkingHours = {
@@ -4898,13 +5144,13 @@ export async function saveKinyoziBarber(params: {
 
   try {
     notifyPendingWrite(1);
-    if (params.barber.id) {
-      await updateDoc(doc(db, 'businesses', params.businessId, 'kinyoziBarbers', id), {
+    if (shouldUpdate) {
+      await updateDoc(barberRef, {
         ...cleanPayload,
         updatedAt: serverTimestamp(),
       });
     } else {
-      await setDoc(doc(db, 'businesses', params.businessId, 'kinyoziBarbers', id), {
+      await setDoc(barberRef, {
         id,
         businessId: params.businessId,
         ...cleanPayload,
@@ -6303,6 +6549,17 @@ export async function rebuildBusinessSummaries(params: {
       }
     }
 
+    for (const d of expensesSnap.docs) {
+      const ex = d.data() as Expense;
+      if (ex.summaryPending) {
+        writeOps.push({
+          ref: d.ref,
+          data: { summaryPending: false, updatedAt: serverTimestamp() },
+          isUpdate: true,
+        });
+      }
+    }
+
     for (let i = 0; i < writeOps.length; i += 350) {
       const chunk = writeOps.slice(i, i + 350);
       const batch = writeBatch(db);
@@ -6358,6 +6615,34 @@ export async function retryPendingSaleSummaries(params: {
       timezone: params.timezone,
     });
     batch.update(doc(db, 'businesses', params.businessId, 'sales', sale.id), {
+      summaryPending: false,
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+    fixed += 1;
+  }
+  return fixed;
+}
+
+export async function retryPendingExpenseSummaries(params: {
+  businessId: string;
+  expenses: Expense[];
+  timezone?: string;
+}): Promise<number> {
+  const pending = params.expenses.filter((e) => e.summaryPending);
+  if (pending.length === 0) return 0;
+
+  let fixed = 0;
+  for (const exp of pending.slice(0, 15)) {
+    const batch = writeBatch(db);
+    writeDailyStatDelta({
+      mergeSet: (r, d) => batch.set(r, d, { merge: true }),
+      businessId: params.businessId,
+      branchId: exp.branchId,
+      dateIso: getBusinessDateISO(exp.date, params.timezone),
+      deltas: { expensesTotal: Number(exp.amount || 0) },
+    });
+    batch.update(doc(db, 'businesses', params.businessId, 'expenses', exp.id), {
       summaryPending: false,
       updatedAt: serverTimestamp(),
     });

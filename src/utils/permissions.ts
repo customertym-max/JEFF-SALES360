@@ -123,7 +123,7 @@ export const ATTENDANT_DEFAULT_PERMISSIONS: StaffPermissions = {
   makeSalesForOthers: false,
 };
 
-export type RoleTemplateId = 'manager' | 'attendant' | 'full_access';
+export type RoleTemplateId = 'manager' | 'barber' | 'attendant' | 'full_access';
 
 export interface RoleTemplate {
   id: RoleTemplateId;
@@ -141,6 +141,18 @@ export const ROLE_TEMPLATES: RoleTemplate[] = [
     role: 'attendant',
     description: 'POS sales, cyber sessions/queue, and own daily earnings only.',
     permissions: ATTENDANT_DEFAULT_PERMISSIONS,
+  },
+  {
+    id: 'barber',
+    label: 'Barber / Stylist (Kinyozi)',
+    role: 'attendant',
+    description: 'Kinyozi queue, own sales, and own daily earnings.',
+    permissions: {
+      ...EMPTY_PERMISSIONS,
+      makeSales: true,
+      runQueue: true,
+      viewOwnEarnings: true,
+    },
   },
   {
     id: 'manager',
@@ -259,7 +271,7 @@ export function getPermissionLabel(perm: PermissionKey): string {
 
 export function formatPermissionDeniedMessage(actionLabel: string, perm?: PermissionKey): string {
   if (!perm) {
-    return `You do not have permission to ${actionLabel}. Ask your business owner to update your access in Staff & Attendance.`;
+    return `You do not have permission to ${actionLabel}. Ask the business owner to update your permissions.`;
   }
-  return `Missing "${getPermissionLabel(perm)}" permission to ${actionLabel}. Ask your business owner to enable it in Staff & Attendance.`;
+  return `You do not have permission to ${actionLabel}. Ask the business owner to turn on '${getPermissionLabel(perm)}' for you.`;
 }

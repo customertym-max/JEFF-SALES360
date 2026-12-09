@@ -12,9 +12,10 @@ import {
   Upload,
   WifiOff,
 } from 'lucide-react';
-import { useAuth } from '../contexts/AuthContext';
+import { ONBOARDING_DRAFT_KEY, useAuth } from '../contexts/AuthContext';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { useToast } from './Toast';
+import { SaveErrorBanner } from './SaveErrorBanner';
 import {
   businessOnboardingSchema,
   compressImageToDataUrl,
@@ -25,6 +26,7 @@ import {
 } from '../utils/validation';
 import { checkRateLimit, recordRateLimitAttempt, resetRateLimit } from '../utils/rateLimit';
 import { createBusinessOnboarding } from '../services/firestoreService';
+import { handleSaveFailure, SaveErrorState } from '../utils/safeSave';
 import { BusinessType } from '../types';
 
 type AuthMode = 'login' | 'register' | 'reset';
@@ -396,7 +398,9 @@ export const AuthScreen: React.FC<{
               {mode === 'login' && (loading ? 'Signing in...' : 'Sign In')}
               {mode === 'register' &&
                 (loading
-                  ? 'Creating account...'
+                  ? signupKind === 'business'
+                    ? 'Finishing your setup...'
+                    : 'Creating account...'
                   : signupKind === 'business'
                   ? 'Create Business & Start 7-Day Trial'
                   : 'Create Staff Account')}
@@ -556,15 +560,33 @@ export const BusinessOnboardingWizard: React.FC = () => {
   const { user, userProfile, reloadContext, logout } = useAuth();
   const { isOnline } = useOnlineStatus();
   const { showToast } = useToast();
-  const [ownerName, setOwnerName] = useState(userProfile?.name || user?.displayName || '');
-  const [phone, setPhone] = useState(userProfile?.phone || '');
-  const [businessName, setBusinessName] = useState('');
-  const [businessType, setBusinessType] = useState<BusinessType>('shop');
-  const [location, setLocation] = useState('');
+  const draft = (() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      const raw = localStorage.getItem(ONBOARDING_DRAFT_KEY);
+      return raw ? (JSON.parse(raw) as {
+        fullName?: string;
+        businessName?: string;
+        businessType?: BusinessType;
+        phone?: string;
+        recoveryReason?: string;
+      }) : null;
+    } catch {
+      return null;
+    }
+  })();
+
+  const [ownerName, setOwnerName] = useState(draft?.fullName || userProfile?.name || user?.displayName || '');
+  const [phone, setPhone] = useState(draft?.phone || userProfile?.phone || '');
+  const [businessName, setBusinessName] = useState(draft?.businessName || '');
+  const [businessType, setBusinessType] = useState<BusinessType>(draft?.businessType || 'shop');
+  const [location, setLocation] = useState('Kenya');
   const [kraPin, setKraPin] = useState('');
   const [branchName, setBranchName] = useState('Main');
   const [logoUrl, setLogoUrl] = useState('');
   const [loading, setLoading] = useState(false);
+  const [recoveryNotice, setRecoveryNotice] = useState(draft?.recoveryReason || '');
+  const [wizardError, setWizardError] = useState<SaveErrorState | null>(null);
 
   const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -578,9 +600,9 @@ export const BusinessOnboardingWizard: React.FC = () => {
     }
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitOnboarding = async () => {
     if (!user || loading) return;
+    setWizardError(null);
     if (!isOnline) {
       showToast('Connect to the internet to complete business setup.', 'error');
       return;
@@ -622,13 +644,33 @@ export const BusinessOnboardingWizard: React.FC = () => {
         logoUrl,
         branchName: parsed.data.branchName,
       });
+      if (typeof window !== 'undefined') {
+        localStorage.removeItem(ONBOARDING_DRAFT_KEY);
+      }
+      setRecoveryNotice('');
       await reloadContext();
       showToast('Business created! Your 7-day free trial is active.', 'success');
     } catch (err) {
-      showToast(mapAuthErrorToMessage(err, 'signup'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: true,
+        actionLabel: 'create business',
+        route: 'business-onboarding',
+        path: `businesses/biz_${user.uid.slice(0, 28)}`,
+        uid: user.uid,
+        member: { role: 'owner' },
+        fallbackMessage: mapAuthErrorToMessage(err, 'signup'),
+      });
+      setWizardError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitOnboarding();
   };
 
   return (
@@ -653,6 +695,21 @@ export const BusinessOnboardingWizard: React.FC = () => {
           >
             Sign Out
           </button>
+        </div>
+
+        {recoveryNotice && (
+          <div className="mb-4 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 p-3 text-xs text-amber-900 dark:text-amber-200">
+            {recoveryNotice}
+          </div>
+        )}
+
+        <div className="mb-4">
+          <SaveErrorBanner
+            error={wizardError}
+            onRetry={() => void submitOnboarding()}
+            onDismiss={() => setWizardError(null)}
+            retrying={loading}
+          />
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-4">

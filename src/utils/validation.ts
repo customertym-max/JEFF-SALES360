@@ -45,11 +45,17 @@ export function mapAuthErrorToMessage(
   if (code === 'auth/too-many-requests' || msg.includes('auth/too-many-requests')) {
     return 'Too many attempts. Please wait a few minutes.';
   }
+  if (code === 'auth/user-disabled' || msg.includes('auth/user-disabled')) {
+    return 'This account has been disabled. Please contact support.';
+  }
   if (msg.includes('This phone number is already registered')) {
     return 'This phone number is already registered';
   }
+  if (msg.includes('New business sign-up requires') || msg.includes('Enter a valid Kenyan phone')) {
+    return msg;
+  }
   if (context === 'signup') {
-    return 'Sign-up is temporarily unavailable. Please contact support.';
+    return 'Could not complete setup. Your login details are saved — please try again.';
   }
   if (context === 'reset') {
     return 'Password reset is temporarily unavailable. Please contact support.';

@@ -24,10 +24,11 @@ import {
   sellCyberPackageVoucher,
 } from '../services/firestoreService';
 import { exportCyberVouchersPDF } from '../utils/pdfExport';
+import { SaveErrorBanner } from '../components/SaveErrorBanner';
+import { handleSaveFailure, SaveErrorState } from '../utils/safeSave';
 import {
   cyberPackageSchema,
   cyberVoucherBatchSchema,
-  mapOperationErrorToMessage,
   walletTopUpSchema,
 } from '../utils/validation';
 import {
@@ -78,12 +79,17 @@ export const CyberPackagesVouchersPage: React.FC<{
   const canSell = isManagerOrOwner || permissions.makeSales;
   const canWalletTopUp =
     isManagerOrOwner ||
-    permissions.manageCustomersSuppliers ||
+    permissions.manageCustomers ||
     permissions.makeSales ||
     Boolean(permissions.runSessions);
   const walletEnabled = Boolean(business?.settings.cyberWalletEnabled);
 
   const [tab, setTab] = useState<'packages' | 'vouchers' | 'wallet'>('packages');
+  const [pageError, setPageError] = useState<SaveErrorState | null>(null);
+  const [pkgError, setPkgError] = useState<SaveErrorState | null>(null);
+  const [batchError, setBatchError] = useState<SaveErrorState | null>(null);
+  const [sellError, setSellError] = useState<SaveErrorState | null>(null);
+  const [topUpError, setTopUpError] = useState<SaveErrorState | null>(null);
 
   // Package Add/Edit Modal
   const [pkgModalOpen, setPkgModalOpen] = useState(false);
@@ -236,21 +242,39 @@ export const CyberPackagesVouchersPage: React.FC<{
       return;
     }
     setSavingPkg(true);
+    setPkgError(null);
     try {
-      await saveCyberPackage(business.id, {
-        id: editingPkg?.id,
-        name: parsed.data.name,
-        minutes: parsed.data.minutes,
-        price: parsed.data.price,
-        validityDays: parsed.data.validityDays,
-        isDailyPass: parsed.data.isDailyPass,
-        stationTypesAllowed: parsed.data.stationTypesAllowed,
-        active: pkgActive,
-      });
+      await saveCyberPackage(
+        business.id,
+        {
+          id: editingPkg?.id,
+          name: parsed.data.name,
+          minutes: parsed.data.minutes,
+          price: parsed.data.price,
+          validityDays: parsed.data.validityDays,
+          isDailyPass: parsed.data.isDailyPass,
+          stationTypesAllowed: parsed.data.stationTypesAllowed,
+          active: pkgActive,
+        },
+        { isUpdate: Boolean(editingPkg) }
+      );
       showToast(editingPkg ? 'Package updated' : 'Prepaid package added', 'success');
       setPkgModalOpen(false);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not save package.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageCyber,
+        actionLabel: 'save cyber packages',
+        requiredPermission: 'manageCyber',
+        route: 'cyber-packages-save',
+        path: `businesses/${business.id}/cyberPackages`,
+        uid: user?.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not save package.',
+      });
+      setPkgError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSavingPkg(false);
     }
@@ -258,20 +282,38 @@ export const CyberPackagesVouchersPage: React.FC<{
 
   const handleTogglePkgActive = async (pkg: CyberPackage) => {
     if (!business || !canManageCyber) return;
+    setPageError(null);
     try {
-      await saveCyberPackage(business.id, {
-        id: pkg.id,
-        name: pkg.name,
-        minutes: pkg.minutes,
-        price: pkg.price,
-        validityDays: pkg.validityDays,
-        isDailyPass: pkg.isDailyPass,
-        stationTypesAllowed: pkg.stationTypesAllowed,
-        active: !pkg.active,
-      });
+      await saveCyberPackage(
+        business.id,
+        {
+          id: pkg.id,
+          name: pkg.name,
+          minutes: pkg.minutes,
+          price: pkg.price,
+          validityDays: pkg.validityDays,
+          isDailyPass: pkg.isDailyPass,
+          stationTypesAllowed: pkg.stationTypesAllowed,
+          active: !pkg.active,
+        },
+        { isUpdate: true }
+      );
       showToast(pkg.active ? `${pkg.name} paused` : `${pkg.name} activated`, 'info');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not update package.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageCyber,
+        actionLabel: 'update cyber packages',
+        requiredPermission: 'manageCyber',
+        route: 'cyber-packages-toggle',
+        path: `businesses/${business.id}/cyberPackages/${pkg.id}`,
+        uid: user?.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not update package.',
+      });
+      setPageError(errState);
+      showToast(errState.message, 'error');
     }
   };
 
@@ -301,6 +343,7 @@ export const CyberPackagesVouchersPage: React.FC<{
       return;
     }
     setGeneratingBatch(true);
+    setBatchError(null);
     try {
       const created = await generateCyberVouchersBatch({
         businessId: business.id,
@@ -315,7 +358,20 @@ export const CyberPackagesVouchersPage: React.FC<{
       setTab('vouchers');
       setSelectedVoucherIds(created.map((v) => v.id));
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not generate vouchers.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageCyber,
+        actionLabel: 'generate vouchers',
+        requiredPermission: 'manageCyber',
+        route: 'cyber-vouchers-batch',
+        path: `businesses/${business.id}/cyberVouchers`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not generate vouchers.',
+      });
+      setBatchError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setGeneratingBatch(false);
     }
@@ -369,6 +425,7 @@ export const CyberPackagesVouchersPage: React.FC<{
     }
 
     setSelling(true);
+    setSellError(null);
     try {
       const { sale, voucher } = await sellCyberPackageVoucher({
         businessId: business.id,
@@ -389,7 +446,20 @@ export const CyberPackagesVouchersPage: React.FC<{
       setReceiptSale(sale);
       showToast(`Sold ${sellPkg.name} — Voucher ${voucher.code}`, 'success');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not complete package sale.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canSell,
+        actionLabel: 'sell cyber packages',
+        requiredPermission: 'makeSales',
+        route: 'cyber-package-sell',
+        path: `businesses/${business.id}/sales`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not complete package sale.',
+      });
+      setSellError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSelling(false);
     }
@@ -434,6 +504,7 @@ export const CyberPackagesVouchersPage: React.FC<{
     }
 
     setSavingTopUp(true);
+    setTopUpError(null);
     try {
       const nextBal = await recordWalletTopUp({
         businessId: business.id,
@@ -455,7 +526,20 @@ export const CyberPackagesVouchersPage: React.FC<{
       setTopUpRef('');
       setTopUpNotes('');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not record wallet top-up.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canWalletTopUp,
+        actionLabel: 'top up customer wallet',
+        requiredPermission: 'manageCustomers',
+        route: 'cyber-wallet-topup',
+        path: `businesses/${business.id}/customers/${topUpModalCustomer.id}`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not record wallet top-up.',
+      });
+      setTopUpError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSavingTopUp(false);
     }
@@ -463,6 +547,7 @@ export const CyberPackagesVouchersPage: React.FC<{
 
   return (
     <div className="space-y-5">
+      <SaveErrorBanner error={pageError} onDismiss={() => setPageError(null)} />
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
@@ -1120,6 +1205,7 @@ export const CyberPackagesVouchersPage: React.FC<{
                 Active (available for attendants to sell)
               </label>
 
+              <SaveErrorBanner error={pkgError} onDismiss={() => setPkgError(null)} />
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
@@ -1198,6 +1284,7 @@ export const CyberPackagesVouchersPage: React.FC<{
                   />
                 </div>
               </div>
+              <SaveErrorBanner error={batchError} onDismiss={() => setBatchError(null)} />
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
@@ -1308,6 +1395,7 @@ export const CyberPackagesVouchersPage: React.FC<{
                 <span className="font-mono text-green-600">{formatKES(sellPkg.price)}</span>
               </div>
 
+              <SaveErrorBanner error={sellError} onDismiss={() => setSellError(null)} />
               <div className="flex justify-end gap-2 pt-1">
                 <button
                   type="button"
@@ -1407,6 +1495,7 @@ export const CyberPackagesVouchersPage: React.FC<{
                   className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
                 />
               </div>
+              <SaveErrorBanner error={topUpError} onDismiss={() => setTopUpError(null)} />
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"

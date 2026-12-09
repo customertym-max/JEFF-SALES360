@@ -22,7 +22,9 @@ import {
   seedDefaultKinyoziServices,
   softDeleteKinyoziService,
 } from '../services/firestoreService';
-import { kinyoziServiceSchema, mapOperationErrorToMessage } from '../utils/validation';
+import { SaveErrorBanner } from '../components/SaveErrorBanner';
+import { handleSaveFailure, SaveErrorState } from '../utils/safeSave';
+import { kinyoziServiceSchema } from '../utils/validation';
 import { formatKES, generateId, KinyoziService, KinyoziServiceAddon } from '../types';
 
 const KINYOZI_SERVICE_CATEGORIES = [
@@ -69,6 +71,11 @@ export const KinyoziServicesPage: React.FC<{
   // Archive confirm modal
   const [archiveTarget, setArchiveTarget] = useState<KinyoziService | null>(null);
   const [archiving, setArchiving] = useState(false);
+
+  const [pageError, setPageError] = useState<SaveErrorState | null>(null);
+  const [modalError, setModalError] = useState<SaveErrorState | null>(null);
+  const [seedError, setSeedError] = useState<SaveErrorState | null>(null);
+  const [archiveError, setArchiveError] = useState<SaveErrorState | null>(null);
 
   const canManage =
     member?.role === 'owner' ||
@@ -203,6 +210,7 @@ export const KinyoziServicesPage: React.FC<{
     }
 
     setSaving(true);
+    setModalError(null);
     try {
       await saveKinyoziService({
         businessId: business.id,
@@ -218,13 +226,27 @@ export const KinyoziServicesPage: React.FC<{
           active,
         },
         previous: editing,
+        isUpdate: Boolean(editing),
         actorUid: user.uid,
         actorName: member?.name || user.email || 'Staff',
       });
       showToast(editing ? 'Service updated' : 'Service added to price list', 'success');
       setModalOpen(false);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not save service.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManage,
+        actionLabel: 'save kinyozi services',
+        requiredPermission: 'manageServices',
+        route: 'kinyozi-services-save',
+        path: `businesses/${business.id}/kinyoziServices`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not save service.',
+      });
+      setModalError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSaving(false);
     }
@@ -233,6 +255,7 @@ export const KinyoziServicesPage: React.FC<{
   const handleConfirmArchive = async () => {
     if (!business || !user || !archiveTarget || archiving) return;
     setArchiving(true);
+    setArchiveError(null);
     try {
       await softDeleteKinyoziService({
         businessId: business.id,
@@ -244,7 +267,20 @@ export const KinyoziServicesPage: React.FC<{
       showToast(`${archiveTarget.name} archived`, 'info');
       setArchiveTarget(null);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not archive service.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManage,
+        actionLabel: 'archive kinyozi services',
+        requiredPermission: 'manageServices',
+        route: 'kinyozi-services-archive',
+        path: `businesses/${business.id}/kinyoziServices/${archiveTarget.id}`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not archive service.',
+      });
+      setArchiveError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setArchiving(false);
     }
@@ -252,6 +288,7 @@ export const KinyoziServicesPage: React.FC<{
 
   const handleRestore = async (srv: KinyoziService) => {
     if (!business || !user || !canManage) return;
+    setPageError(null);
     try {
       await saveKinyoziService({
         businessId: business.id,
@@ -267,18 +304,33 @@ export const KinyoziServicesPage: React.FC<{
           active: true,
         },
         previous: srv,
+        isUpdate: true,
         actorUid: user.uid,
         actorName: member?.name || user.email || 'Staff',
       });
       showToast(`${srv.name} restored`, 'success');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not restore service.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManage,
+        actionLabel: 'restore kinyozi services',
+        requiredPermission: 'manageServices',
+        route: 'kinyozi-services-restore',
+        path: `businesses/${business.id}/kinyoziServices/${srv.id}`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not restore service.',
+      });
+      setPageError(errState);
+      showToast(errState.message, 'error');
     }
   };
 
   const handleSeedDefaults = async () => {
     if (!business || !user || seeding) return;
     setSeeding(true);
+    setSeedError(null);
     try {
       const count = await seedDefaultKinyoziServices({
         businessId: business.id,
@@ -289,7 +341,20 @@ export const KinyoziServicesPage: React.FC<{
       showToast(`Loaded ${count} Kinyozi services!`, 'success');
       setSeedModalOpen(false);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not load default price list.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManage,
+        actionLabel: 'load default kinyozi services',
+        requiredPermission: 'manageServices',
+        route: 'kinyozi-services-seed',
+        path: `businesses/${business.id}/kinyoziServices`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not load default price list.',
+      });
+      setSeedError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSeeding(false);
     }
@@ -297,6 +362,7 @@ export const KinyoziServicesPage: React.FC<{
 
   return (
     <div className="space-y-5">
+      <SaveErrorBanner error={pageError} onDismiss={() => setPageError(null)} />
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
@@ -772,6 +838,7 @@ export const KinyoziServicesPage: React.FC<{
                 </label>
               )}
 
+              <SaveErrorBanner error={modalError} onDismiss={() => setModalError(null)} />
               <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
@@ -820,6 +887,7 @@ export const KinyoziServicesPage: React.FC<{
                 </div>
               </div>
             </label>
+            <SaveErrorBanner error={seedError} onDismiss={() => setSeedError(null)} />
             <div className="flex justify-end gap-2">
               <button
                 type="button"
@@ -852,6 +920,7 @@ export const KinyoziServicesPage: React.FC<{
             <p className="text-xs text-slate-500 dark:text-slate-400">
               Historical sales and audit logs are preserved. You can restore this service anytime from the Archived tab.
             </p>
+            <SaveErrorBanner error={archiveError} onDismiss={() => setArchiveError(null)} />
             <div className="flex justify-end gap-2">
               <button
                 type="button"

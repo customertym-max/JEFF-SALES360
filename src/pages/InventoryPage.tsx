@@ -30,9 +30,10 @@ import {
 } from '../services/firestoreService';
 import { exportCSV } from '../utils/pdfExport';
 import { queueOfflinePhoto } from '../utils/offlineQueue';
+import { SaveErrorBanner } from '../components/SaveErrorBanner';
+import { handleSaveFailure, SaveErrorState } from '../utils/safeSave';
 import {
   compressImageToDataUrl,
-  mapOperationErrorToMessage,
   ParsedCSVProductRow,
   parseProductsCSV,
   productSchema,
@@ -130,6 +131,15 @@ export const InventoryPage: React.FC<{
   // Barcode labels selection
   const [selectedLabelIds, setSelectedLabelIds] = useState<string[]>([]);
   const [labelCopies, setLabelCopies] = useState<number>(1);
+
+  const [pageError, setPageError] = useState<SaveErrorState | null>(null);
+  const [productError, setProductError] = useState<SaveErrorState | null>(null);
+  const [adjustError, setAdjustError] = useState<SaveErrorState | null>(null);
+  const [csvError, setCsvError] = useState<SaveErrorState | null>(null);
+
+  const isManagerOrOwner = member?.role === 'owner' || member?.role === 'manager';
+  const canManageStock = isManagerOrOwner || permissions.manageStock;
+  const canEditPrices = isManagerOrOwner || permissions.editPrices;
 
   useEffect(() => {
     setTab(initialTab);
@@ -311,8 +321,8 @@ export const InventoryPage: React.FC<{
     e.preventDefault();
     if (!business || !user || !activeBranchId || savingProduct) return;
 
-    const finalBuying = editing && !permissions.editPrices ? editing.buyingPrice : buyingPrice;
-    const finalSelling = editing && !permissions.editPrices ? editing.sellingPrice : sellingPrice;
+    const finalBuying = editing && !canEditPrices ? editing.buyingPrice : buyingPrice;
+    const finalSelling = editing && !canEditPrices ? editing.sellingPrice : sellingPrice;
 
     const parsed = productSchema.safeParse({
       name,
@@ -368,14 +378,28 @@ export const InventoryPage: React.FC<{
       }
       setModalOpen(false);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not save product.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageStock,
+        actionLabel: 'save products',
+        requiredPermission: 'manageStock',
+        route: 'inventory-save-product',
+        path: `businesses/${business.id}/products`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not save product.',
+      });
+      setProductError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSavingProduct(false);
     }
   };
 
   const handleToggleProductActive = async (p: Product) => {
-    if (!business || !user || !permissions.manageStock) return;
+    if (!business || !user || !canManageStock) return;
+    setPageError(null);
     try {
       await saveProduct(
         business.id,
@@ -402,7 +426,20 @@ export const InventoryPage: React.FC<{
       );
       showToast(p.active ? `${p.name} deactivated` : `${p.name} reactivated`, 'info');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not update product status.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageStock,
+        actionLabel: 'update product status',
+        requiredPermission: 'manageStock',
+        route: 'inventory-toggle-active',
+        path: `businesses/${business.id}/products/${p.id}`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not update product status.',
+      });
+      setPageError(errState);
+      showToast(errState.message, 'error');
     }
   };
 
@@ -420,6 +457,7 @@ export const InventoryPage: React.FC<{
       : adjReasonPreset;
 
     setSavingAdj(true);
+    setAdjustError(null);
     try {
       await adjustStock({
         businessId: business.id,
@@ -436,7 +474,20 @@ export const InventoryPage: React.FC<{
       setAdjQty('');
       setAdjReasonNote('');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Stock adjustment failed.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageStock,
+        actionLabel: 'adjust stock',
+        requiredPermission: 'manageStock',
+        route: 'inventory-adjust-stock',
+        path: `businesses/${business.id}/products/${adjustModal.id}`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Stock adjustment failed.',
+      });
+      setAdjustError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSavingAdj(false);
     }
@@ -520,6 +571,7 @@ export const InventoryPage: React.FC<{
   const handleConfirmCsvImport = async () => {
     if (!business || !user || !activeBranchId || csvRows.length === 0 || importingCsv) return;
     setImportingCsv(true);
+    setCsvError(null);
     try {
       const count = await importProductsCSVBatch({
         businessId: business.id,
@@ -533,7 +585,20 @@ export const InventoryPage: React.FC<{
       setCsvErrors([]);
       setCsvModalOpen(false);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'CSV import failed.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageStock,
+        actionLabel: 'import products',
+        requiredPermission: 'manageStock',
+        route: 'inventory-csv-import',
+        path: `businesses/${business.id}/products`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'CSV import failed.',
+      });
+      setCsvError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setImportingCsv(false);
     }
@@ -549,6 +614,7 @@ export const InventoryPage: React.FC<{
       return;
     }
     setSavingDept(true);
+    setPageError(null);
     try {
       await updateBusinessSettings(
         business.id,
@@ -564,7 +630,20 @@ export const InventoryPage: React.FC<{
       setNewDeptName('');
       showToast(`Added department "${clean}"`, 'success');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not add category.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageStock,
+        actionLabel: 'add categories',
+        requiredPermission: 'manageStock',
+        route: 'inventory-add-category',
+        path: `businesses/${business.id}`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not add category.',
+      });
+      setPageError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSavingDept(false);
     }
@@ -581,6 +660,7 @@ export const InventoryPage: React.FC<{
 
   return (
     <div className="space-y-5">
+      <SaveErrorBanner error={pageError} onDismiss={() => setPageError(null)} />
       {/* Valuation & Alert KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 no-print">
         <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4">
@@ -1473,6 +1553,7 @@ export const InventoryPage: React.FC<{
                 <input type="file" accept="image/*" onChange={(e) => void handleImageUpload(e)} className="text-xs" />
               </div>
 
+              <SaveErrorBanner error={productError} onDismiss={() => setProductError(null)} />
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
@@ -1578,6 +1659,7 @@ export const InventoryPage: React.FC<{
                   className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
                 />
               </div>
+              <SaveErrorBanner error={adjustError} onDismiss={() => setAdjustError(null)} />
               <button
                 type="submit"
                 disabled={savingAdj}
@@ -1674,6 +1756,12 @@ export const InventoryPage: React.FC<{
               </div>
             )}
 
+            <SaveErrorBanner
+              error={csvError}
+              retrying={importingCsv}
+              onRetry={csvError ? () => void handleConfirmCsvImport() : undefined}
+              onDismiss={() => setCsvError(null)}
+            />
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"

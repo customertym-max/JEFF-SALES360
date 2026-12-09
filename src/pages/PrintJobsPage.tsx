@@ -11,9 +11,11 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../components/Toast';
+import { SaveErrorBanner } from '../components/SaveErrorBanner';
 import { ReceiptModal } from '../components/ReceiptModal';
 import { editPrintJob, savePrintJob } from '../services/firestoreService';
-import { mapOperationErrorToMessage, printJobSchema } from '../utils/validation';
+import { handleSaveFailure, SaveErrorState } from '../utils/safeSave';
+import { printJobSchema } from '../utils/validation';
 import {
   Customer,
   CyberService,
@@ -111,6 +113,8 @@ export const PrintJobsPage: React.FC<{
   const [editNotes, setEditNotes] = useState('');
   const [editReason, setEditReason] = useState('');
   const [savingEdit, setSavingEdit] = useState(false);
+  const [formError, setFormError] = useState<SaveErrorState | null>(null);
+  const [editError, setEditError] = useState<SaveErrorState | null>(null);
 
   const actorName = member?.name || userProfile?.name || user?.email || 'Staff';
   const branchIndex = useMemo(() => {
@@ -188,9 +192,10 @@ export const PrintJobsPage: React.FC<{
     }
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleSubmit = async (e?: React.FormEvent) => {
+    e?.preventDefault();
     if (!business || !activeBranch || !user || submitting) return;
+    setFormError(null);
 
     const parsed = printJobSchema.safeParse({
       jobType,
@@ -262,7 +267,22 @@ export const PrintJobsPage: React.FC<{
       setMpesaRef('');
       setNotes('');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not record print job.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canCollectMoney || paymentMethod === 'session' || paymentMethod === 'pending',
+        actionLabel: 'record print job',
+        requiredPermission:
+          paymentMethod === 'cash' || paymentMethod === 'mpesa' || paymentMethod === 'card'
+            ? 'makeSales'
+            : undefined,
+        route: 'print-jobs-save',
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not record print job.',
+      });
+      setFormError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSubmitting(false);
     }
@@ -276,11 +296,13 @@ export const PrintJobsPage: React.FC<{
     setEditMethod(job.paymentMethod);
     setEditNotes(job.notes || '');
     setEditReason('');
+    setEditError(null);
   };
 
-  const handleSaveEdit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleSaveEdit = async (e?: React.FormEvent) => {
+    e?.preventDefault();
     if (!business || !user || !editingJob || savingEdit) return;
+    setEditError(null);
     const parsed = printJobSchema.safeParse({
       jobType: editJobType,
       pages: editPages,
@@ -314,7 +336,18 @@ export const PrintJobsPage: React.FC<{
       showToast('Print job updated and logged to audit trail', 'success');
       setEditingJob(null);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not update print job.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: isManagerOrOwner,
+        actionLabel: 'correct print job',
+        route: 'print-jobs-edit',
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not update print job.',
+      });
+      setEditError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSavingEdit(false);
     }
@@ -578,6 +611,13 @@ export const PrintJobsPage: React.FC<{
               </span>
             </div>
 
+            <SaveErrorBanner
+              error={formError}
+              retrying={submitting}
+              onRetry={() => void handleSubmit()}
+              onDismiss={() => setFormError(null)}
+            />
+
             <button
               type="submit"
               disabled={submitting}
@@ -805,6 +845,12 @@ export const PrintJobsPage: React.FC<{
                   className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
                 />
               </div>
+              <SaveErrorBanner
+                error={editError}
+                retrying={savingEdit}
+                onRetry={() => void handleSaveEdit()}
+                onDismiss={() => setEditError(null)}
+              />
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"

@@ -25,10 +25,11 @@ import {
   updateKinyoziChairStatus,
 } from '../services/firestoreService';
 import { formatDurationHMS } from '../utils/cyberBilling';
+import { SaveErrorBanner } from '../components/SaveErrorBanner';
+import { handleSaveFailure, SaveErrorState } from '../utils/safeSave';
 import {
   bulkKinyoziChairsSchema,
   kinyoziChairSchema,
-  mapOperationErrorToMessage,
 } from '../utils/validation';
 import {
   KinyoziBarber,
@@ -120,6 +121,12 @@ export const KinyoziChairsPage: React.FC<{
   // Archive confirm modal
   const [archiveTarget, setArchiveTarget] = useState<KinyoziChair | null>(null);
   const [archiving, setArchiving] = useState(false);
+
+  const [pageError, setPageError] = useState<SaveErrorState | null>(null);
+  const [chairError, setChairError] = useState<SaveErrorState | null>(null);
+  const [bulkError, setBulkError] = useState<SaveErrorState | null>(null);
+  const [seatError, setSeatError] = useState<SaveErrorState | null>(null);
+  const [archiveError, setArchiveError] = useState<SaveErrorState | null>(null);
 
   useEffect(() => {
     const id = setInterval(() => setNowMs(Date.now()), 1000);
@@ -215,6 +222,7 @@ export const KinyoziChairsPage: React.FC<{
     }
     const assignedBarber = branchBarbers.find((b) => b.id === chairBarberId);
     setSavingChair(true);
+    setChairError(null);
     try {
       await saveKinyoziChair({
         businessId: business.id,
@@ -233,13 +241,27 @@ export const KinyoziChairsPage: React.FC<{
           sortOrder: editingChair?.sortOrder ?? activeBranchChairs.length + 1,
           active: true,
         },
+        isUpdate: Boolean(editingChair),
         actorUid: user.uid,
         actorName: member?.name || user.email || 'Staff',
       });
       showToast(editingChair ? 'Chair updated' : 'Chair added', 'success');
       setChairModalOpen(false);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not save chair.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageStructure,
+        actionLabel: 'save kinyozi chairs',
+        requiredPermission: 'manageBarbers',
+        route: 'kinyozi-chairs-save',
+        path: `businesses/${business.id}/kinyoziChairs`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not save chair.',
+      });
+      setChairError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSavingChair(false);
     }
@@ -263,6 +285,7 @@ export const KinyoziChairsPage: React.FC<{
       return;
     }
     setBulking(true);
+    setBulkError(null);
     try {
       const created = await bulkCreateKinyoziChairs({
         businessId: business.id,
@@ -278,7 +301,20 @@ export const KinyoziChairsPage: React.FC<{
       showToast(`Created ${created} chairs`, 'success');
       setBulkOpen(false);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not bulk add chairs.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageStructure,
+        actionLabel: 'bulk add kinyozi chairs',
+        requiredPermission: 'manageBarbers',
+        route: 'kinyozi-chairs-bulk-add',
+        path: `businesses/${business.id}/kinyoziChairs`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not bulk add chairs.',
+      });
+      setBulkError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setBulking(false);
     }
@@ -292,6 +328,7 @@ export const KinyoziChairsPage: React.FC<{
     setSeatBarberId(defaultBarber?.id || '');
     setSeatCustomerName(chair.currentCustomerName || '');
     setSeatServiceName(chair.currentServiceName || activeServices[0]?.name || '');
+    setSeatError(null);
   };
 
   const handleSeatCustomer = async (e: React.FormEvent) => {
@@ -299,6 +336,7 @@ export const KinyoziChairsPage: React.FC<{
     if (!business || !seatTarget || seating) return;
     const pickedBarber = branchBarbers.find((b) => b.id === seatBarberId);
     setSeating(true);
+    setSeatError(null);
     try {
       await updateKinyoziChairStatus({
         businessId: business.id,
@@ -313,7 +351,20 @@ export const KinyoziChairsPage: React.FC<{
       showToast(`${seatTarget.name} marked Busy`, 'success');
       setSeatTarget(null);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not update chair status.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canUpdateBoard,
+        actionLabel: 'seat client on chair',
+        requiredPermission: 'runQueue',
+        route: 'kinyozi-chairs-seat',
+        path: `businesses/${business.id}/kinyoziChairs/${seatTarget.id}`,
+        uid: user?.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not update chair status.',
+      });
+      setSeatError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSeating(false);
     }
@@ -321,6 +372,7 @@ export const KinyoziChairsPage: React.FC<{
 
   const handleQuickStatus = async (chair: KinyoziChair, nextStatus: KinyoziChairStatus) => {
     if (!business || !canUpdateBoard) return;
+    setPageError(null);
     try {
       await updateKinyoziChairStatus({
         businessId: business.id,
@@ -331,13 +383,27 @@ export const KinyoziChairsPage: React.FC<{
       });
       showToast(`${chair.name} marked ${nextStatus.replace('_', ' ')}`, 'info');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not update chair status.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canUpdateBoard,
+        actionLabel: 'update chair status',
+        requiredPermission: 'runQueue',
+        route: 'kinyozi-chairs-status',
+        path: `businesses/${business.id}/kinyoziChairs/${chair.id}`,
+        uid: user?.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not update chair status.',
+      });
+      setPageError(errState);
+      showToast(errState.message, 'error');
     }
   };
 
   const handleConfirmArchive = async () => {
     if (!business || !user || !archiveTarget || archiving) return;
     setArchiving(true);
+    setArchiveError(null);
     try {
       await softDeleteKinyoziChair({
         businessId: business.id,
@@ -349,7 +415,20 @@ export const KinyoziChairsPage: React.FC<{
       showToast(`${archiveTarget.name} archived`, 'info');
       setArchiveTarget(null);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not archive chair.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageStructure,
+        actionLabel: 'archive kinyozi chair',
+        requiredPermission: 'manageBarbers',
+        route: 'kinyozi-chairs-archive',
+        path: `businesses/${business.id}/kinyoziChairs/${archiveTarget.id}`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not archive chair.',
+      });
+      setArchiveError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setArchiving(false);
     }
@@ -359,6 +438,7 @@ export const KinyoziChairsPage: React.FC<{
 
   return (
     <div className="space-y-5">
+      <SaveErrorBanner error={pageError} onDismiss={() => setPageError(null)} />
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
@@ -762,6 +842,7 @@ export const KinyoziChairsPage: React.FC<{
                   className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-sm min-h-[44px]"
                 />
               </div>
+              <SaveErrorBanner error={chairError} onDismiss={() => setChairError(null)} />
               <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
@@ -858,6 +939,7 @@ export const KinyoziChairsPage: React.FC<{
                   </select>
                 </div>
               </div>
+              <SaveErrorBanner error={bulkError} onDismiss={() => setBulkError(null)} />
               <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
@@ -944,6 +1026,7 @@ export const KinyoziChairsPage: React.FC<{
                   ))}
                 </datalist>
               </div>
+              <SaveErrorBanner error={seatError} onDismiss={() => setSeatError(null)} />
               <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
@@ -976,6 +1059,7 @@ export const KinyoziChairsPage: React.FC<{
             <p className="text-xs text-slate-500 dark:text-slate-400">
               Historical records remain intact. Archived chairs will no longer appear on the live floor board.
             </p>
+            <SaveErrorBanner error={archiveError} onDismiss={() => setArchiveError(null)} />
             <div className="flex justify-end gap-2">
               <button
                 type="button"

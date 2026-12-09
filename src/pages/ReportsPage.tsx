@@ -37,7 +37,7 @@ import {
   getBusinessDateISO,
   resolveDateRangePreset,
 } from '../utils/reporting';
-import { mapOperationErrorToMessage } from '../utils/validation';
+import { handleSaveFailure } from '../utils/safeSave';
 import {
   REPORT_CATALOG,
   ReportExportPayload,
@@ -188,11 +188,23 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
       setClosingReports(closings);
       setLastUpdated(new Date().toLocaleTimeString('en-KE'));
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Could not load report summaries.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canAccessReports,
+        actionLabel: 'view reports',
+        requiredPermission: 'viewReports',
+        route: 'reports-load',
+        operationType: 'list',
+        uid: user?.uid,
+        member,
+        business,
+        fallbackMessage: 'Could not load report summaries.',
+      });
+      showToast(errState.message, 'error');
     } finally {
       setLoading(false);
     }
-  }, [business?.id, canAccessReports, selectedBranchId, dateRange, showToast]);
+  }, [business, member, user?.uid, canAccessReports, selectedBranchId, dateRange, showToast]);
 
   useEffect(() => {
     void loadReportData();
@@ -241,7 +253,17 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
       setRebuildOpen(false);
       await loadReportData();
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Summary rebuild failed.'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: isOwner,
+        actionLabel: 'rebuild report summaries',
+        route: 'reports-rebuild',
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Summary rebuild failed.',
+      });
+      showToast(errState.message, 'error');
     } finally {
       setRebuilding(false);
     }

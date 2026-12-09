@@ -25,12 +25,13 @@ import {
   saveRecurringExpense,
   updateBusinessSettings,
 } from '../services/firestoreService';
+import { SaveErrorBanner } from '../components/SaveErrorBanner';
 import { exportCSV } from '../utils/pdfExport';
 import { queueOfflinePhoto } from '../utils/offlineQueue';
+import { handleSaveFailure, SaveErrorState } from '../utils/safeSave';
 import {
   compressImageToDataUrl,
   expenseSchema,
-  mapOperationErrorToMessage,
   recurringExpenseSchema,
 } from '../utils/validation';
 import {
@@ -98,10 +99,13 @@ export const ExpensesPage: React.FC<{
   const [recActive, setRecActive] = useState(true);
   const [savingRec, setSavingRec] = useState(false);
 
-  // Categories Manager Modal (Owner)
+  // Categories Manager Modal (manageExpenses)
   const [catModalOpen, setCatModalOpen] = useState(false);
   const [newCatName, setNewCatName] = useState('');
   const [renamingCat, setRenamingCat] = useState<{ orig: string; val: string } | null>(null);
+  const [pageError, setPageError] = useState<SaveErrorState | null>(null);
+  const [modalError, setModalError] = useState<SaveErrorState | null>(null);
+  const [recError, setRecError] = useState<SaveErrorState | null>(null);
 
   const allCategories = useMemo(
     () => business?.settings.expenseCategories || DEFAULT_EXPENSE_CATEGORIES,
@@ -178,6 +182,7 @@ export const ExpensesPage: React.FC<{
     setPayee(exp?.payee || '');
     setNotes(exp?.notes || '');
     setReceiptUrl(exp?.receiptUrl || '');
+    setModalError(null);
     setModalOpen(true);
   };
 
@@ -193,9 +198,9 @@ export const ExpensesPage: React.FC<{
     }
   };
 
-  const handleSaveExpense = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitExpense = async () => {
     if (!business || !activeBranchId || !user || savingExp) return;
+    setModalError(null);
     const parsed = expenseSchema.safeParse({
       category,
       amount: Number(amount || 0),
@@ -210,8 +215,8 @@ export const ExpensesPage: React.FC<{
     }
 
     setSavingExp(true);
+    const targetId = editingExpense?.id || generateId('exp');
     try {
-      const targetId = editingExpense?.id || generateId('exp');
       const offlineWithPhoto =
         typeof navigator !== 'undefined' &&
         !navigator.onLine &&
@@ -234,7 +239,12 @@ export const ExpensesPage: React.FC<{
           recordedByName: editingExpense?.recordedByName || member?.name || user.email || 'Staff',
         },
         { uid: user.uid, name: member?.name || user.email || 'Staff' },
-        { previousExpense: editingExpense, timezone: business.settings.businessTimezone }
+        {
+          isUpdate: Boolean(editingExpense),
+          actorRole: member?.role || 'unknown',
+          previousExpense: editingExpense,
+          timezone: business.settings.businessTimezone,
+        }
       );
 
       if (offlineWithPhoto) {
@@ -250,10 +260,28 @@ export const ExpensesPage: React.FC<{
       }
       setModalOpen(false);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Failed to save expense'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManage,
+        actionLabel: editingExpense ? 'edit expense' : 'record expense',
+        requiredPermission: 'manageExpenses',
+        route: 'expenses-save',
+        path: `businesses/${business.id}/expenses/${targetId}`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Failed to save expense',
+      });
+      setModalError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSavingExp(false);
     }
+  };
+
+  const handleSaveExpense = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitExpense();
   };
 
   const handleConfirmDeleteExpense = async () => {
@@ -272,7 +300,20 @@ export const ExpensesPage: React.FC<{
       showToast('Expense deleted', 'info');
       setDeleteTarget(null);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Failed to delete expense'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManage,
+        actionLabel: 'delete expense',
+        requiredPermission: 'manageExpenses',
+        route: 'expenses-delete',
+        path: `businesses/${business.id}/expenses/${deleteTarget.id}`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Failed to delete expense',
+      });
+      setPageError(errState);
+      showToast(errState.message, 'error');
     }
   };
 
@@ -286,12 +327,13 @@ export const ExpensesPage: React.FC<{
     setRecFreq(rec?.frequency || 'monthly');
     setRecNextDue(rec?.nextDueDate || localTodayStr());
     setRecActive(rec?.active ?? true);
+    setRecError(null);
     setRecModalOpen(true);
   };
 
-  const handleSaveRecurring = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitRecurring = async () => {
     if (!business || !activeBranchId || !user || savingRec) return;
+    setRecError(null);
     const parsed = recurringExpenseSchema.safeParse({
       category: recCategory,
       amount: Number(recAmount || 0),
@@ -308,27 +350,49 @@ export const ExpensesPage: React.FC<{
 
     setSavingRec(true);
     try {
-      await saveRecurringExpense(business.id, {
-        id: editingRec?.id,
-        branchId: editingRec?.branchId || activeBranchId,
-        category: parsed.data.category,
-        amount: parsed.data.amount,
-        paymentMethod: parsed.data.paymentMethod,
-        payee: parsed.data.payee,
-        notes: parsed.data.notes,
-        frequency: parsed.data.frequency,
-        nextDueDate: parsed.data.nextDueDate,
-        active: recActive,
-        lastPostedDate: editingRec?.lastPostedDate || '',
-        createdBy: editingRec?.createdBy || user.uid,
-      });
+      await saveRecurringExpense(
+        business.id,
+        {
+          id: editingRec?.id,
+          branchId: editingRec?.branchId || activeBranchId,
+          category: parsed.data.category,
+          amount: parsed.data.amount,
+          paymentMethod: parsed.data.paymentMethod,
+          payee: parsed.data.payee,
+          notes: parsed.data.notes,
+          frequency: parsed.data.frequency,
+          nextDueDate: parsed.data.nextDueDate,
+          active: recActive,
+          lastPostedDate: editingRec?.lastPostedDate || '',
+          createdBy: editingRec?.createdBy || user.uid,
+        },
+        { isUpdate: Boolean(editingRec) }
+      );
       showToast(editingRec ? 'Recurring expense updated' : 'Recurring expense scheduled', 'success');
       setRecModalOpen(false);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Failed to save recurring expense'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManage,
+        actionLabel: 'save recurring expense',
+        requiredPermission: 'manageExpenses',
+        route: 'expenses-recurring-save',
+        path: `businesses/${business.id}/recurringExpenses`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Failed to save recurring expense',
+      });
+      setRecError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSavingRec(false);
     }
+  };
+
+  const handleSaveRecurring = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitRecurring();
   };
 
   const handleConfirmDueRecurring = async (rec: RecurringExpense) => {
@@ -343,7 +407,20 @@ export const ExpensesPage: React.FC<{
       });
       showToast(`Recorded ${rec.category} (${formatKES(rec.amount)}) & advanced next due date`, 'success');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Failed to post recurring expense'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManage,
+        actionLabel: 'record recurring expense',
+        requiredPermission: 'manageExpenses',
+        route: 'expenses-recurring-confirm',
+        path: `businesses/${business.id}/expenses`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Failed to post recurring expense',
+      });
+      setPageError(errState);
+      showToast(errState.message, 'error');
     }
   };
 
@@ -364,7 +441,20 @@ export const ExpensesPage: React.FC<{
       );
       showToast('Expense categories updated', 'success');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Failed to update categories'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManage,
+        actionLabel: 'update expense categories',
+        requiredPermission: 'manageExpenses',
+        route: 'expenses-categories',
+        path: `businesses/${business.id}`,
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Failed to update categories',
+      });
+      setPageError(errState);
+      showToast(errState.message, 'error');
     }
   };
 
@@ -441,7 +531,7 @@ export const ExpensesPage: React.FC<{
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {isOwner && (
+          {canManage && (
             <button
               onClick={() => setCatModalOpen(true)}
               className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold min-h-[40px]"
@@ -473,6 +563,8 @@ export const ExpensesPage: React.FC<{
           )}
         </div>
       </div>
+
+      <SaveErrorBanner error={pageError} onDismiss={() => setPageError(null)} />
 
       {tab === 'expenses' && (
         <>
@@ -706,9 +798,26 @@ export const ExpensesPage: React.FC<{
                             >
                               <Edit2 className="w-4 h-4" />
                             </button>
-                            {business && (
+                            {business && user && (
                               <button
-                                onClick={() => void deleteRecurringExpense(business.id, r.id)}
+                                onClick={() => {
+                                  void deleteRecurringExpense(business.id, r.id).catch(async (err) => {
+                                    const errState = await handleSaveFailure({
+                                      err,
+                                      uiAllowed: canManage,
+                                      actionLabel: 'delete recurring expense',
+                                      requiredPermission: 'manageExpenses',
+                                      route: 'expenses-recurring-delete',
+                                      path: `businesses/${business.id}/recurringExpenses/${r.id}`,
+                                      uid: user.uid,
+                                      member,
+                                      business,
+                                      fallbackMessage: 'Failed to delete recurring expense',
+                                    });
+                                    setPageError(errState);
+                                    showToast(errState.message, 'error');
+                                  });
+                                }}
                                 className="p-1.5 text-red-600 hover:bg-red-50 rounded-lg"
                               >
                                 <Trash2 className="w-4 h-4" />
@@ -825,6 +934,12 @@ export const ExpensesPage: React.FC<{
                   )}
                 </div>
               </div>
+              <SaveErrorBanner
+                error={modalError}
+                onRetry={() => void submitExpense()}
+                onDismiss={() => setModalError(null)}
+                retrying={savingExp}
+              />
               <div className="flex justify-end gap-2 pt-2">
                 <button type="button" onClick={() => setModalOpen(false)} className="px-3 py-2 text-xs">
                   Cancel
@@ -984,6 +1099,12 @@ export const ExpensesPage: React.FC<{
                   Schedule Active
                 </label>
               )}
+              <SaveErrorBanner
+                error={recError}
+                onRetry={() => void submitRecurring()}
+                onDismiss={() => setRecError(null)}
+                retrying={savingRec}
+              />
               <div className="flex justify-end gap-2">
                 <button type="button" onClick={() => setRecModalOpen(false)} className="px-3 py-2 text-xs">
                   Cancel
@@ -1001,8 +1122,8 @@ export const ExpensesPage: React.FC<{
         </div>
       )}
 
-      {/* Owner Categories Manager Modal */}
-      {catModalOpen && isOwner && (
+      {/* Categories Manager Modal */}
+      {catModalOpen && canManage && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 overflow-y-auto">
           <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-4">
             <div className="flex items-center justify-between">

@@ -17,9 +17,11 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../components/Toast';
+import { SaveErrorBanner } from '../components/SaveErrorBanner';
 import { recordCustomerDebtPayment, saveCustomer } from '../services/firestoreService';
 import { exportCustomerStatementPDF, exportDebtPaymentReceiptPDF } from '../utils/pdfExport';
-import { customerSchema, mapOperationErrorToMessage } from '../utils/validation';
+import { handleSaveFailure, SaveErrorState } from '../utils/safeSave';
+import { customerSchema } from '../utils/validation';
 import { Customer, DebtPayment, formatKES, Sale } from '../types';
 
 type CustomerFilter = 'all' | 'has_debt' | 'overdue' | 'top_buyers' | 'inactive';
@@ -43,8 +45,8 @@ export const CustomersPage: React.FC<{
   const { showToast } = useToast();
 
   const isManagerOrOwner = member?.role === 'owner' || member?.role === 'manager';
-  const canManageCustomers = isManagerOrOwner || permissions.manageCustomersSuppliers;
-  const canAddCustomer = canManageCustomers || permissions.makeSales;
+  const canManageCustomers = Boolean(isManagerOrOwner || permissions.manageCustomers);
+  const canAddCustomer = Boolean(canManageCustomers || permissions.makeSales);
   const loyaltyEnabled = Boolean(business?.settings.loyaltyEnabled);
   const activeBranch = useMemo(
     () => branches.find((b) => b.id === activeBranchId),
@@ -65,6 +67,7 @@ export const CustomersPage: React.FC<{
   const [notes, setNotes] = useState('');
   const [activeFlag, setActiveFlag] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState<SaveErrorState | null>(null);
 
   // Pay Debt Modal
   const [debtCustomer, setDebtCustomer] = useState<Customer | null>(null);
@@ -73,6 +76,7 @@ export const CustomersPage: React.FC<{
   const [debtRef, setDebtRef] = useState('');
   const [debtNotes, setDebtNotes] = useState('');
   const [recordingDebt, setRecordingDebt] = useState(false);
+  const [debtError, setDebtError] = useState<SaveErrorState | null>(null);
 
   // Profile / Ledger Modal
   const [profileCustomerId, setProfileCustomerId] = useState<string | null>(null);
@@ -142,12 +146,14 @@ export const CustomersPage: React.FC<{
     setCreditLimit(String(cust?.creditLimit ?? business?.settings.defaultCreditLimit ?? 0));
     setNotes(cust?.notes || '');
     setActiveFlag(cust?.active !== false);
+    setFormError(null);
     setFormOpen(true);
   };
 
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleSave = async (e?: React.FormEvent) => {
+    e?.preventDefault();
     if (!business || !activeBranchId || saving) return;
+    setFormError(null);
     const parsed = customerSchema.safeParse({
       name,
       phone,
@@ -171,6 +177,7 @@ export const CustomersPage: React.FC<{
           active: activeFlag,
         },
         {
+          isUpdate: Boolean(editing),
           existingCustomers: customers,
           actorUid: user?.uid,
           actorName: member?.name || user?.email || 'Staff',
@@ -180,15 +187,28 @@ export const CustomersPage: React.FC<{
       showToast(editing ? 'Customer updated' : 'Customer registered', 'success');
       setFormOpen(false);
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Failed to save customer'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canAddCustomer,
+        actionLabel: editing ? 'edit customer' : 'add customer',
+        requiredPermission: editing ? 'manageCustomers' : undefined,
+        route: 'customers-save',
+        uid: user?.uid,
+        member,
+        business,
+        fallbackMessage: 'Failed to save customer',
+      });
+      setFormError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setSaving(false);
     }
   };
 
-  const handlePayDebt = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handlePayDebt = async (e?: React.FormEvent) => {
+    e?.preventDefault();
     if (!business || !activeBranchId || !user || !debtCustomer || recordingDebt) return;
+    setDebtError(null);
     const amt = Number(debtAmount);
     if (!amt || amt <= 0) {
       showToast('Enter a valid repayment amount', 'error');
@@ -230,7 +250,19 @@ export const CustomersPage: React.FC<{
       setDebtRef('');
       setDebtNotes('');
     } catch (err) {
-      showToast(mapOperationErrorToMessage(err, 'Failed to record debt payment'), 'error');
+      const errState = await handleSaveFailure({
+        err,
+        uiAllowed: canManageCustomers,
+        actionLabel: 'record customer debt payment',
+        requiredPermission: 'manageCustomers',
+        route: 'customers-debt-payment',
+        uid: user.uid,
+        member,
+        business,
+        fallbackMessage: 'Failed to record debt payment',
+      });
+      setDebtError(errState);
+      showToast(errState.message, 'error');
     } finally {
       setRecordingDebt(false);
     }
@@ -394,6 +426,7 @@ export const CustomersPage: React.FC<{
                           {c.creditBalance > 0 && canManageCustomers && (
                             <button
                               onClick={() => {
+                                setDebtError(null);
                                 setDebtCustomer(c);
                                 setDebtAmount(String(c.creditBalance));
                                 setDebtRef('');
@@ -520,6 +553,12 @@ export const CustomersPage: React.FC<{
                   Customer Account Active
                 </label>
               )}
+              <SaveErrorBanner
+                error={formError}
+                retrying={saving}
+                onRetry={() => void handleSave()}
+                onDismiss={() => setFormError(null)}
+              />
               <div className="flex justify-end gap-2 pt-2">
                 <button type="button" onClick={() => setFormOpen(false)} className="px-3 py-2 text-xs">
                   Cancel
@@ -604,6 +643,12 @@ export const CustomersPage: React.FC<{
                   className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs"
                 />
               </div>
+              <SaveErrorBanner
+                error={debtError}
+                retrying={recordingDebt}
+                onRetry={() => void handlePayDebt()}
+                onDismiss={() => setDebtError(null)}
+              />
               <div className="flex justify-end gap-2 pt-1">
                 <button type="button" onClick={() => setDebtCustomer(null)} className="px-3 py-2 text-xs">
                   Cancel

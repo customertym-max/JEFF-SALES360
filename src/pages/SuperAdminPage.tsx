@@ -1293,6 +1293,7 @@ export const SuperAdminPage: React.FC<{
                     <tr>
                       <th className="py-3 px-4">Time</th>
                       <th className="py-3 px-4">Business</th>
+                      <th className="py-3 px-4">Role</th>
                       <th className="py-3 px-4">Code / Ref</th>
                       <th className="py-3 px-4">Failing Path</th>
                       <th className="py-3 px-4">Route</th>
@@ -1302,7 +1303,7 @@ export const SuperAdminPage: React.FC<{
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                     {errorLogs.length === 0 ? (
                       <tr>
-                        <td colSpan={6} className="py-10 text-center text-slate-500">
+                        <td colSpan={7} className="py-10 text-center text-slate-500">
                           No recent client errors logged.
                         </td>
                       </tr>
@@ -1315,6 +1316,7 @@ export const SuperAdminPage: React.FC<{
                           <td className="py-2.5 px-4 font-semibold">
                             {e.businessName || e.businessId || 'Platform'}
                           </td>
+                          <td className="py-2.5 px-4 font-mono uppercase">{e.role || '-'}</td>
                           <td className="py-2.5 px-4 font-mono whitespace-nowrap">
                             <span className="text-red-600 font-bold">{e.errorCode || 'error'}</span>
                             {e.shortRefCode ? ` · #${e.shortRefCode}` : ''}
