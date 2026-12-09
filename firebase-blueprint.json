@@ -110,11 +110,49 @@
         "currentPeriodStart": { "type": "string", "format": "date-time" },
         "currentPeriodEnd": { "type": "string", "format": "date-time" },
         "manualLocked": { "type": "boolean" },
+        "lockedByAdmin": { "type": "boolean" },
+        "lockReason": { "type": "string", "maxLength": 300 },
+        "lockedByUid": { "type": "string", "maxLength": 128 },
+        "lockedByName": { "type": "string", "maxLength": 120 },
+        "lockedAt": { "type": "string", "maxLength": 40 },
+        "statusBeforeLock": { "type": "string", "enum": ["trial", "active", "expired", "locked"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" },
         "updatedBy": { "type": "string", "maxLength": 128 }
       },
       "required": ["businessId", "status", "trialEndsAt", "currentPeriodStart", "currentPeriodEnd", "manualLocked", "createdAt", "updatedAt", "updatedBy"]
+    },
+    "BusinessActivity": {
+      "title": "BusinessActivity",
+      "description": "Server-timestamped last login, sale, expense, and activity tracking per business.",
+      "type": "object",
+      "properties": {
+        "businessId": { "type": "string", "maxLength": 128 },
+        "lastLoginAt": { "type": "string", "format": "date-time" },
+        "lastSaleAt": { "type": "string", "format": "date-time" },
+        "lastExpenseAt": { "type": "string", "format": "date-time" },
+        "lastActiveAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["businessId", "updatedAt"]
+    },
+    "SupportAccessLog": {
+      "title": "SupportAccessLog",
+      "description": "Append-only log of Super Admin support view access and PII reveal reasons.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "adminUid": { "type": "string", "maxLength": 128 },
+        "adminEmail": { "type": "string", "maxLength": 200 },
+        "adminName": { "type": "string", "maxLength": 120 },
+        "action": { "type": "string", "enum": ["INSPECT_SECTION", "REVEAL_CUSTOMER_PII", "VIEW_STYLE_PHOTO"] },
+        "section": { "type": "string", "maxLength": 80 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "reason": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "adminUid", "adminEmail", "adminName", "action", "section", "createdAt"]
     },
     "Member": {
       "title": "Member",

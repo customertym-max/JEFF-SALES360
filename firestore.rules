@@ -7,6 +7,11 @@ rules_version = '2';
 // - Allowed idempotent same-UID phoneIndex update and 15m clock-skew margin on initial trial subscription creation.
 // - Wired manageStaff on invites (attendant-only for non-owners), inviteLookup, members (attendant-only), attendance, and staffSchedules.
 // - Allowed manageStock/manageExpenses settings category updates on businesses/{businessId}.
+// Phase B & C Super Admin Read-Only & Subscription Expiry Lock Changelog:
+// - Enforced request.time expiry checks, lockedByAdmin == false, manualLocked == false, and status != 'locked' in hasValidUnexpiredSubscription().
+// - Added optional lock metadata fields on Subscription (lockedByAdmin, lockReason, lockedByUid, lockedByName, lockedAt, statusBeforeLock) and optional supportPhone on PlatformConfig.
+// - Removed isSuperAdmin() from all operational business writes (kept full read-only Inspect access even when locked/expired, plus narrow admin billing/lock/closure/support-log tools).
+// - Added top-level /businessActivity/{businessId} (timestamp-only activity tracking) and /businesses/{businessId}/supportAccessLogs/{logId} (append-only Inspect/PII reveal logs).
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -120,7 +125,9 @@ service cloud.firestore {
     }
 
     function hasValidUnexpiredSubscription(sub) {
-      return (!('manualLocked' in sub) || sub.manualLocked == false) && (
+      return (!('manualLocked' in sub) || sub.manualLocked == false) &&
+        (!('lockedByAdmin' in sub) || sub.lockedByAdmin == false) &&
+        sub.status != 'locked' && (
         (sub.status == 'trial' && 'trialEndsAt' in sub && sub.trialEndsAt is timestamp && request.time < sub.trialEndsAt) ||
         (sub.status == 'active' && 'currentPeriodEnd' in sub && sub.currentPeriodEnd is timestamp && request.time < sub.currentPeriodEnd)
       );
@@ -329,13 +336,23 @@ service cloud.firestore {
 
     function isValidSubscription(d) {
       return d.keys().hasAll(['businessId', 'status', 'trialEndsAt', 'currentPeriodStart', 'currentPeriodEnd', 'manualLocked', 'createdAt', 'updatedAt', 'updatedBy']) &&
-        d.keys().hasOnly(['businessId', 'status', 'trialEndsAt', 'currentPeriodStart', 'currentPeriodEnd', 'manualLocked', 'createdAt', 'updatedAt', 'updatedBy']) &&
+        d.keys().hasOnly([
+          'businessId', 'status', 'trialEndsAt', 'currentPeriodStart', 'currentPeriodEnd',
+          'manualLocked', 'lockedByAdmin', 'lockReason', 'lockedByUid', 'lockedByName', 'lockedAt', 'statusBeforeLock',
+          'createdAt', 'updatedAt', 'updatedBy'
+        ]) &&
         isValidId(d.businessId) &&
         d.status in ['trial', 'active', 'expired', 'locked'] &&
         d.trialEndsAt is timestamp &&
         d.currentPeriodStart is timestamp &&
         d.currentPeriodEnd is timestamp &&
         d.manualLocked is bool &&
+        (!('lockedByAdmin' in d) || d.lockedByAdmin is bool) &&
+        (!('lockReason' in d) || (d.lockReason is string && d.lockReason.size() <= 300)) &&
+        (!('lockedByUid' in d) || (d.lockedByUid is string && d.lockedByUid.size() <= 128)) &&
+        (!('lockedByName' in d) || (d.lockedByName is string && d.lockedByName.size() <= 120)) &&
+        (!('lockedAt' in d) || (d.lockedAt is string && d.lockedAt.size() <= 40)) &&
+        (!('statusBeforeLock' in d) || (d.statusBeforeLock in ['trial', 'active', 'expired', 'locked'])) &&
         d.createdAt is timestamp &&
         d.updatedAt is timestamp &&
         isValidId(d.updatedBy);
@@ -1315,11 +1332,48 @@ service cloud.firestore {
 
     function isValidPlatformConfig(d) {
       return d.keys().hasAll(['id', 'offlineGraceHours', 'updatedAt', 'updatedBy']) &&
-        d.keys().hasOnly(['id', 'offlineGraceHours', 'updatedAt', 'updatedBy']) &&
+        d.keys().hasOnly(['id', 'offlineGraceHours', 'supportPhone', 'updatedAt', 'updatedBy']) &&
         d.id == 'config' &&
         d.offlineGraceHours is number && d.offlineGraceHours >= 0 && d.offlineGraceHours <= 168 &&
+        (!('supportPhone' in d) || (d.supportPhone is string && d.supportPhone.size() <= 30)) &&
         d.updatedAt is timestamp &&
         isValidId(d.updatedBy);
+    }
+
+    function isValidBusinessActivity(d, businessId) {
+      return d.keys().hasAll(['businessId', 'updatedAt']) &&
+        d.keys().hasOnly(['businessId', 'lastLoginAt', 'lastSaleAt', 'lastExpenseAt', 'lastActiveAt', 'updatedAt']) &&
+        d.businessId == businessId &&
+        (!('lastLoginAt' in d) || d.lastLoginAt is timestamp) &&
+        (!('lastSaleAt' in d) || d.lastSaleAt is timestamp) &&
+        (!('lastExpenseAt' in d) || d.lastExpenseAt is timestamp) &&
+        (!('lastActiveAt' in d) || d.lastActiveAt is timestamp) &&
+        d.updatedAt is timestamp;
+    }
+
+    function isActivityFieldCreatedNow(d, fieldName) {
+      return !(fieldName in d) || d[fieldName] == request.time;
+    }
+
+    function isActivityFieldUnchangedOrNow(newDoc, oldDoc, fieldName) {
+      return !(fieldName in oldDoc)
+        ? (!(fieldName in newDoc) || newDoc[fieldName] == request.time)
+        : (fieldName in newDoc && (newDoc[fieldName] == oldDoc[fieldName] || newDoc[fieldName] == request.time));
+    }
+
+    function isValidSupportAccessLog(d) {
+      return d.keys().hasAll(['id', 'businessId', 'adminUid', 'adminEmail', 'adminName', 'action', 'section', 'createdAt']) &&
+        d.keys().hasOnly(['id', 'businessId', 'adminUid', 'adminEmail', 'adminName', 'action', 'section', 'targetId', 'reason', 'createdAt']) &&
+        isValidId(d.id) &&
+        isValidId(d.businessId) &&
+        isValidId(d.adminUid) &&
+        d.adminEmail is string && d.adminEmail.size() >= 3 && d.adminEmail.size() <= 200 &&
+        d.adminName is string && d.adminName.size() >= 1 && d.adminName.size() <= 120 &&
+        d.action in ['INSPECT_SECTION', 'REVEAL_CUSTOMER_PII', 'VIEW_STYLE_PHOTO'] &&
+        d.section is string && d.section.size() >= 1 && d.section.size() <= 80 &&
+        (!('targetId' in d) || (d.targetId is string && d.targetId.size() <= 128)) &&
+        (!('reason' in d) || (d.reason is string && d.reason.size() <= 300)) &&
+        d.createdAt is timestamp;
     }
 
     function isValidAdminAuditLog(d) {
@@ -1550,6 +1604,32 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // Real-time activity timestamps (server timestamps only; active members update only activity fields, no delete)
+    match /businessActivity/{businessId} {
+      allow get, list: if isSuperAdmin() || (isValidId(businessId) && isBusinessMember(businessId));
+      allow create: if isSignedIn() && isValidId(businessId) &&
+        isBusinessMember(businessId) &&
+        hasActiveSubscription(businessId) &&
+        isValidBusinessActivity(incoming(), businessId) &&
+        incoming().updatedAt == request.time &&
+        isActivityFieldCreatedNow(incoming(), 'lastLoginAt') &&
+        isActivityFieldCreatedNow(incoming(), 'lastSaleAt') &&
+        isActivityFieldCreatedNow(incoming(), 'lastExpenseAt') &&
+        isActivityFieldCreatedNow(incoming(), 'lastActiveAt');
+      allow update: if isSignedIn() && isValidId(businessId) &&
+        isBusinessMember(businessId) &&
+        hasActiveSubscription(businessId) &&
+        isValidBusinessActivity(incoming(), businessId) &&
+        incoming().businessId == existing().businessId &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['lastLoginAt', 'lastSaleAt', 'lastExpenseAt', 'lastActiveAt', 'updatedAt']) &&
+        isActivityFieldUnchangedOrNow(incoming(), existing(), 'lastLoginAt') &&
+        isActivityFieldUnchangedOrNow(incoming(), existing(), 'lastSaleAt') &&
+        isActivityFieldUnchangedOrNow(incoming(), existing(), 'lastExpenseAt') &&
+        isActivityFieldUnchangedOrNow(incoming(), existing(), 'lastActiveAt');
+      allow delete: if false;
+    }
+
     // =========================================================================
     // MULTI-TENANT BUSINESSES & SUBCOLLECTIONS
     // =========================================================================
@@ -1570,7 +1650,10 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
           (isValidBusiness(incoming()) && (
-            isSuperAdmin() || (
+            (isSuperAdmin() &&
+              exists(/databases/$(database)/documents/closureRequests/$(businessId)) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['closureRequested', 'closedAt', 'updatedAt'])
+            ) || (
               isBusinessOwner(businessId) &&
               hasActiveSubscription(businessId) &&
               incoming().diff(existing()).affectedKeys().hasOnly(['name', 'type', 'location', 'phone', 'email', 'kraPin', 'logoUrl', 'settings', 'closureRequested', 'updatedAt'])
@@ -1599,7 +1682,7 @@ service cloud.firestore {
             )
           )
         );
-      allow delete: if isSuperAdmin();
+      allow delete: if false;
 
       // Subscription singleton doc (writable ONLY by super admin after trial creation)
       match /subscription/{subId} {
@@ -1625,8 +1708,23 @@ service cloud.firestore {
           incoming().businessId == existing().businessId &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'trialEndsAt', 'currentPeriodStart', 'currentPeriodEnd', 'manualLocked', 'updatedAt', 'updatedBy']);
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'trialEndsAt', 'currentPeriodStart', 'currentPeriodEnd', 'manualLocked',
+            'lockedByAdmin', 'lockReason', 'lockedByUid', 'lockedByName', 'lockedAt', 'statusBeforeLock',
+            'updatedAt', 'updatedBy'
+          ]);
         allow delete: if false;
+      }
+
+      // Append-only Support Access & PII Reveal Log (written by Super Admin during Inspect; readable by Business Owner/Manager)
+      match /supportAccessLogs/{logId} {
+        allow get, list: if isSuperAdmin() || isBusinessManagerOrOwner(businessId);
+        allow create: if isSuperAdmin() && isValidId(logId) && isValidSupportAccessLog(incoming()) &&
+          incoming().id == logId &&
+          incoming().businessId == businessId &&
+          incoming().adminUid == request.auth.uid &&
+          incoming().createdAt == request.time;
+        allow update, delete: if false;
       }
 
       // Per-business staff invites keyed by lowercase email
@@ -1643,7 +1741,7 @@ service cloud.firestore {
           incoming().acceptedAt == '' &&
           incoming().createdBy == request.auth.uid &&
           incoming().createdAt == request.time &&
-          canOperate(businessId) &&
+          hasActiveSubscription(businessId) &&
           (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageStaff')) &&
           (isBusinessOwner(businessId) || incoming().role == 'attendant');
         allow update: if isSignedIn() && isValidEmailId(inviteEmail) && isValidInvite(incoming()) &&
@@ -1653,7 +1751,7 @@ service cloud.firestore {
           incoming().createdBy == existing().createdBy &&
           incoming().createdAt == existing().createdAt && (
             ((isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageStaff')) &&
-              canOperate(businessId) &&
+              hasActiveSubscription(businessId) &&
               (isBusinessOwner(businessId) || (existing().role == 'attendant' && incoming().role == 'attendant'))) ||
             (
               'email' in request.auth.token &&
@@ -1668,10 +1766,10 @@ service cloud.firestore {
               existsAfter(/databases/$(database)/documents/businesses/$(businessId)/members/$(request.auth.uid))
             )
           );
-        allow delete: if isSuperAdmin() || (canOperate(businessId) && (
+        allow delete: if hasActiveSubscription(businessId) && (
           isBusinessManagerOrOwner(businessId) ||
           (hasPermission(businessId, 'manageStaff') && existing().role == 'attendant')
-        ));
+        );
       }
 
       // Staff members & permissions (users can NEVER modify their own role or permissions)
@@ -1685,7 +1783,6 @@ service cloud.firestore {
           incoming().businessId == businessId &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time && (
-            isSuperAdmin() ||
             (
               memberId == request.auth.uid &&
               incoming().role == 'owner' &&
@@ -1708,22 +1805,19 @@ service cloud.firestore {
           incoming().uid == existing().uid &&
           incoming().businessId == existing().businessId &&
           incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time && (
-            isSuperAdmin() || (
-              canOperate(businessId) &&
-              memberId != request.auth.uid && (
-                (
-                  isBusinessOwner(businessId) &&
-                  incoming().role in ['manager', 'attendant'] &&
-                  incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'role', 'active', 'branchId', 'permissions', 'updatedAt'])
-                ) ||
-                (
-                  (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageStaff')) &&
-                  existing().role == 'attendant' &&
-                  incoming().role == 'attendant' &&
-                  incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'active', 'branchId', 'permissions', 'updatedAt'])
-                )
-              )
+          incoming().updatedAt == request.time &&
+          hasActiveSubscription(businessId) &&
+          memberId != request.auth.uid && (
+            (
+              isBusinessOwner(businessId) &&
+              incoming().role in ['manager', 'attendant'] &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'role', 'active', 'branchId', 'permissions', 'updatedAt'])
+            ) ||
+            (
+              (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageStaff')) &&
+              existing().role == 'attendant' &&
+              incoming().role == 'attendant' &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'active', 'branchId', 'permissions', 'updatedAt'])
             )
           );
         allow delete: if false;
@@ -1738,7 +1832,6 @@ service cloud.firestore {
           incoming().businessId == businessId &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time && (
-            isSuperAdmin() ||
             (getAfter(/databases/$(database)/documents/businesses/$(businessId)).data.ownerUid == request.auth.uid && incoming().isMain == true) ||
             (isBusinessOwner(businessId) && hasActiveSubscription(businessId))
           );
@@ -1746,21 +1839,18 @@ service cloud.firestore {
           incoming().id == existing().id &&
           incoming().businessId == existing().businessId &&
           incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time && (
-            (isValidBranch(incoming()) && (
-              isSuperAdmin() || (
-                isBusinessOwner(businessId) &&
-                hasActiveSubscription(businessId) &&
-                incoming().diff(existing()).affectedKeys().hasOnly(['name', 'location', 'phone', 'isMain', 'active', 'receiptSeq', 'branchCode', 'updatedAt'])
-              )
-            )) || (
-              hasActiveSubscription(businessId) &&
+          incoming().updatedAt == request.time &&
+          hasActiveSubscription(businessId) && (
+            (isValidBranch(incoming()) &&
+              isBusinessOwner(businessId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['name', 'location', 'phone', 'isMain', 'active', 'receiptSeq', 'branchCode', 'updatedAt'])
+            ) || (
               hasPermission(businessId, 'makeSales') &&
               incoming().receiptSeq is number && incoming().receiptSeq >= 0 &&
               incoming().diff(existing()).affectedKeys().hasOnly(['receiptSeq', 'updatedAt'])
             )
           );
-        allow delete: if isSuperAdmin() || (isBusinessOwner(businessId) && hasActiveSubscription(businessId) && isValidId(branchId) && !existing().isMain);
+        allow delete: if isBusinessOwner(businessId) && hasActiveSubscription(businessId) && isValidId(branchId) && !existing().isMain;
       }
 
       // Products
@@ -1772,28 +1862,25 @@ service cloud.firestore {
           incoming().businessId == businessId &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && hasPermission(businessId, 'manageStock')));
+          hasActiveSubscription(businessId) && hasPermission(businessId, 'manageStock');
         allow update: if isSignedIn() && isValidId(productId) && isValidProduct(incoming()) &&
           incoming().id == existing().id &&
           incoming().businessId == existing().businessId &&
           incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time && (
-            isSuperAdmin() || (
-              hasActiveSubscription(businessId) && (
-                (hasPermission(businessId, 'manageStock') &&
-                  ((incoming().sellingPrice == existing().sellingPrice && incoming().buyingPrice == existing().buyingPrice) || hasPermission(businessId, 'editPrices')) &&
-                  incoming().diff(existing()).affectedKeys().hasOnly([
-                    'branchId', 'name', 'sku', 'barcode', 'category', 'buyingPrice', 'sellingPrice',
-                    'stockQty', 'reorderLevel', 'unit', 'supplierId', 'imageUrl', 'expiryDate', 'active', 'updatedAt'
-                  ])
-                ) ||
-                (hasPermission(businessId, 'makeSales') &&
-                  incoming().diff(existing()).affectedKeys().hasOnly(['stockQty', 'updatedAt'])
-                ) ||
-                (hasPermission(businessId, 'editPrices') &&
-                  incoming().diff(existing()).affectedKeys().hasOnly(['sellingPrice', 'updatedAt'])
-                )
-              )
+          incoming().updatedAt == request.time &&
+          hasActiveSubscription(businessId) && (
+            (hasPermission(businessId, 'manageStock') &&
+              ((incoming().sellingPrice == existing().sellingPrice && incoming().buyingPrice == existing().buyingPrice) || hasPermission(businessId, 'editPrices')) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'branchId', 'name', 'sku', 'barcode', 'category', 'buyingPrice', 'sellingPrice',
+                'stockQty', 'reorderLevel', 'unit', 'supplierId', 'imageUrl', 'expiryDate', 'active', 'updatedAt'
+              ])
+            ) ||
+            (hasPermission(businessId, 'makeSales') &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['stockQty', 'updatedAt'])
+            ) ||
+            (hasPermission(businessId, 'editPrices') &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['sellingPrice', 'updatedAt'])
             )
           );
         allow delete: if false;
@@ -1801,17 +1888,17 @@ service cloud.firestore {
 
       // Stock movements
       match /stockMovements/{movementId} {
-        allow get: if isValidId(movementId) && canOperate(businessId) && (isSuperAdmin() || hasPermission(businessId, 'manageStock') || hasPermission(businessId, 'viewReports'));
-        allow list: if canOperate(businessId) && (isSuperAdmin() || hasPermission(businessId, 'manageStock') || hasPermission(businessId, 'viewReports'));
+        allow get: if isValidId(movementId) && (isSuperAdmin() || (canOperate(businessId) && (hasPermission(businessId, 'manageStock') || hasPermission(businessId, 'viewReports'))));
+        allow list: if isSuperAdmin() || (canOperate(businessId) && (hasPermission(businessId, 'manageStock') || hasPermission(businessId, 'viewReports')));
         allow create: if isSignedIn() && isValidId(movementId) && isValidStockMovement(incoming()) &&
           incoming().id == movementId &&
           incoming().businessId == businessId &&
           incoming().createdAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && (
+          hasActiveSubscription(businessId) && (
             hasPermission(businessId, 'manageStock') ||
             hasPermission(businessId, 'makeSales') ||
             hasPermission(businessId, 'voidSales')
-          )));
+          );
         allow update, delete: if false;
       }
 
@@ -1826,36 +1913,33 @@ service cloud.firestore {
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
           incoming().status in ['completed', 'held'] &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && hasPermission(businessId, 'makeSales')));
+          hasActiveSubscription(businessId) && hasPermission(businessId, 'makeSales');
         allow update: if isSignedIn() && isValidId(saleId) && isValidSale(incoming()) &&
           incoming().id == existing().id &&
           incoming().businessId == existing().businessId &&
           incoming().cashierUid == existing().cashierUid &&
           incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time && (
-            isSuperAdmin() || (
-              hasActiveSubscription(businessId) && (
-                (existing().status == 'held' && incoming().status in ['completed', 'voided'] && hasPermission(businessId, 'makeSales') &&
-                  incoming().diff(existing()).affectedKeys().hasOnly([
-                    'receiptNumber', 'items', 'subtotal', 'discountTotal', 'vatAmount', 'totalAmount', 'profitTotal',
-                    'paymentMethod', 'paymentSplit', 'mpesaRef', 'amountPaid', 'changeGiven',
-                    'customerId', 'customerName', 'status', 'voidReason', 'voidedBy',
-                    'loyaltyPointsEarned', 'loyaltyPointsRedeemed', 'loyaltyDiscount',
-                    'creditDueDate', 'creditOverrideReason', 'walletPaid', 'promotionName',
-                    'summaryPending', 'updatedAt'
-                  ])
-                ) ||
-                (existing().status == 'completed' && incoming().status in ['voided', 'refunded'] && hasPermission(businessId, 'voidSales') &&
-                  incoming().voidedBy == request.auth.uid &&
-                  incoming().diff(existing()).affectedKeys().hasOnly(['status', 'voidReason', 'voidedBy', 'updatedAt'])
-                ) ||
-                (existing().status in ['completed', 'voided'] &&
-                  incoming().status == existing().status &&
-                  incoming().summaryPending == false &&
-                  (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'makeSales') || hasPermission(businessId, 'voidSales') || hasPermission(businessId, 'viewReports')) &&
-                  incoming().diff(existing()).affectedKeys().hasOnly(['summaryPending', 'updatedAt'])
-                )
-              )
+          incoming().updatedAt == request.time &&
+          hasActiveSubscription(businessId) && (
+            (existing().status == 'held' && incoming().status in ['completed', 'voided'] && hasPermission(businessId, 'makeSales') &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'receiptNumber', 'items', 'subtotal', 'discountTotal', 'vatAmount', 'totalAmount', 'profitTotal',
+                'paymentMethod', 'paymentSplit', 'mpesaRef', 'amountPaid', 'changeGiven',
+                'customerId', 'customerName', 'status', 'voidReason', 'voidedBy',
+                'loyaltyPointsEarned', 'loyaltyPointsRedeemed', 'loyaltyDiscount',
+                'creditDueDate', 'creditOverrideReason', 'walletPaid', 'promotionName',
+                'summaryPending', 'updatedAt'
+              ])
+            ) ||
+            (existing().status == 'completed' && incoming().status in ['voided', 'refunded'] && hasPermission(businessId, 'voidSales') &&
+              incoming().voidedBy == request.auth.uid &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'voidReason', 'voidedBy', 'updatedAt'])
+            ) ||
+            (existing().status in ['completed', 'voided'] &&
+              incoming().status == existing().status &&
+              incoming().summaryPending == false &&
+              (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'makeSales') || hasPermission(businessId, 'voidSales') || hasPermission(businessId, 'viewReports')) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['summaryPending', 'updatedAt'])
             )
           );
         allow delete: if false;
@@ -1870,7 +1954,7 @@ service cloud.firestore {
           incoming().businessId == businessId &&
           incoming().cashierUid == request.auth.uid &&
           incoming().createdAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && hasPermission(businessId, 'makeSales')));
+          hasActiveSubscription(businessId) && hasPermission(businessId, 'makeSales');
         allow update, delete: if false;
       }
 
@@ -1886,76 +1970,70 @@ service cloud.firestore {
           incoming().closedAt == '' &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && hasPermission(businessId, 'makeSales')));
+          hasActiveSubscription(businessId) && hasPermission(businessId, 'makeSales');
         allow update: if isSignedIn() && isValidId(shiftId) && isValidCashierShift(incoming()) &&
           incoming().id == existing().id &&
           incoming().businessId == existing().businessId &&
           incoming().cashierUid == existing().cashierUid &&
           incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time && (
-            isSuperAdmin() || (
-              hasActiveSubscription(businessId) &&
-              existing().status == 'open' &&
-              incoming().status == 'closed' &&
-              (existing().cashierUid == request.auth.uid || isBusinessManagerOrOwner(businessId)) &&
-              hasPermission(businessId, 'makeSales') &&
-              incoming().diff(existing()).affectedKeys().hasOnly([
-                'closingCashCount', 'expectedCash', 'cashSalesTotal', 'mpesaSalesTotal',
-                'cardSalesTotal', 'salesCount', 'variance', 'status', 'notes', 'closedAt', 'updatedAt'
-              ])
-            )
-          );
+          incoming().updatedAt == request.time &&
+          hasActiveSubscription(businessId) &&
+          existing().status == 'open' &&
+          incoming().status == 'closed' &&
+          (existing().cashierUid == request.auth.uid || isBusinessManagerOrOwner(businessId)) &&
+          hasPermission(businessId, 'makeSales') &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'closingCashCount', 'expectedCash', 'cashSalesTotal', 'mpesaSalesTotal',
+            'cardSalesTotal', 'salesCount', 'variance', 'status', 'notes', 'closedAt', 'updatedAt'
+          ]);
         allow delete: if false;
       }
 
       // Customers
       match /customers/{customerId} {
-        allow get: if isValidId(customerId) && canOperate(businessId) && (
-          isSuperAdmin() || isBusinessManagerOrOwner(businessId) ||
+        allow get: if isValidId(customerId) && (isSuperAdmin() || (canOperate(businessId) && (
+          isBusinessManagerOrOwner(businessId) ||
           hasPermission(businessId, 'manageCustomers') ||
           hasPermission(businessId, 'makeSales') ||
           hasPermission(businessId, 'runSessions') ||
           hasPermission(businessId, 'voidSales')
-        );
-        allow list: if canOperate(businessId) && (
-          isSuperAdmin() || isBusinessManagerOrOwner(businessId) ||
+        )));
+        allow list: if isSuperAdmin() || (canOperate(businessId) && (
+          isBusinessManagerOrOwner(businessId) ||
           hasPermission(businessId, 'manageCustomers') ||
           hasPermission(businessId, 'makeSales') ||
           hasPermission(businessId, 'runSessions') ||
           hasPermission(businessId, 'voidSales')
-        );
+        ));
         allow create: if isSignedIn() && isValidId(customerId) && isValidCustomer(incoming()) &&
           incoming().id == customerId &&
           incoming().businessId == businessId &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && (
+          hasActiveSubscription(businessId) && (
             isBusinessManagerOrOwner(businessId) ||
             hasPermission(businessId, 'manageCustomers') ||
             hasPermission(businessId, 'makeSales') ||
             hasPermission(businessId, 'runSessions')
-          )));
+          );
         allow update: if isSignedIn() && isValidId(customerId) && isValidCustomer(incoming()) &&
           incoming().id == existing().id &&
           incoming().businessId == existing().businessId &&
           incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time && (
-            isSuperAdmin() || (
-              hasActiveSubscription(businessId) && (
-                ((isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCustomers')) &&
-                  incoming().diff(existing()).affectedKeys().hasOnly([
-                    'name', 'phone', 'email', 'address', 'notes', 'creditLimit', 'loyaltyPoints',
-                    'prepaidWalletBalance', 'totalSpent', 'creditBalance', 'creditDueDate',
-                    'lastCreditSaleAt', 'active', 'updatedAt'
-                  ])
-                ) ||
-                ((hasPermission(businessId, 'makeSales') || hasPermission(businessId, 'runSessions') || hasPermission(businessId, 'voidSales')) &&
-                  incoming().diff(existing()).affectedKeys().hasOnly([
-                    'prepaidWalletBalance', 'totalSpent', 'creditBalance', 'loyaltyPoints',
-                    'creditDueDate', 'lastCreditSaleAt', 'updatedAt'
-                  ])
-                )
-              )
+          incoming().updatedAt == request.time &&
+          hasActiveSubscription(businessId) && (
+            ((isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCustomers')) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'name', 'phone', 'email', 'address', 'notes', 'creditLimit', 'loyaltyPoints',
+                'prepaidWalletBalance', 'totalSpent', 'creditBalance', 'creditDueDate',
+                'lastCreditSaleAt', 'active', 'updatedAt'
+              ])
+            ) ||
+            ((hasPermission(businessId, 'makeSales') || hasPermission(businessId, 'runSessions') || hasPermission(businessId, 'voidSales')) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'prepaidWalletBalance', 'totalSpent', 'creditBalance', 'loyaltyPoints',
+                'creditDueDate', 'lastCreditSaleAt', 'updatedAt'
+              ])
             )
           );
         allow delete: if false;
@@ -1963,66 +2041,63 @@ service cloud.firestore {
 
       // Customer Debt Payments
       match /debtPayments/{paymentId} {
-        allow get: if isValidId(paymentId) && canOperate(businessId) && (
-          isSuperAdmin() || isBusinessManagerOrOwner(businessId) ||
+        allow get: if isValidId(paymentId) && (isSuperAdmin() || (canOperate(businessId) && (
+          isBusinessManagerOrOwner(businessId) ||
           hasPermission(businessId, 'manageCustomers') ||
           hasPermission(businessId, 'makeSales') ||
           hasPermission(businessId, 'voidSales')
-        );
-        allow list: if canOperate(businessId) && (
-          isSuperAdmin() || isBusinessManagerOrOwner(businessId) ||
+        )));
+        allow list: if isSuperAdmin() || (canOperate(businessId) && (
+          isBusinessManagerOrOwner(businessId) ||
           hasPermission(businessId, 'manageCustomers') ||
           hasPermission(businessId, 'makeSales') ||
           hasPermission(businessId, 'voidSales')
-        );
+        ));
         allow create: if isSignedIn() && isValidId(paymentId) && isValidDebtPayment(incoming()) &&
           incoming().id == paymentId &&
           incoming().businessId == businessId &&
           incoming().recordedBy == request.auth.uid &&
           incoming().createdAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && (
+          hasActiveSubscription(businessId) && (
             isBusinessManagerOrOwner(businessId) ||
             hasPermission(businessId, 'manageCustomers') ||
             hasPermission(businessId, 'makeSales')
-          )));
+          );
         allow update, delete: if false;
       }
 
       // Suppliers
       match /suppliers/{supplierId} {
-        allow get: if isValidId(supplierId) && canOperate(businessId) && (
-          isSuperAdmin() || isBusinessManagerOrOwner(businessId) ||
+        allow get: if isValidId(supplierId) && (isSuperAdmin() || (canOperate(businessId) && (
+          isBusinessManagerOrOwner(businessId) ||
           hasPermission(businessId, 'manageSuppliers') ||
           hasPermission(businessId, 'manageStock')
-        );
-        allow list: if canOperate(businessId) && (
-          isSuperAdmin() || isBusinessManagerOrOwner(businessId) ||
+        )));
+        allow list: if isSuperAdmin() || (canOperate(businessId) && (
+          isBusinessManagerOrOwner(businessId) ||
           hasPermission(businessId, 'manageSuppliers') ||
           hasPermission(businessId, 'manageStock')
-        );
+        ));
         allow create: if isSignedIn() && isValidId(supplierId) && isValidSupplier(incoming()) &&
           incoming().id == supplierId &&
           incoming().businessId == businessId &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageSuppliers'))));
+          hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageSuppliers'));
         allow update: if isSignedIn() && isValidId(supplierId) && isValidSupplier(incoming()) &&
           incoming().id == existing().id &&
           incoming().businessId == existing().businessId &&
           incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time && (
-            isSuperAdmin() || (
-              hasActiveSubscription(businessId) && (
-                ((isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageSuppliers')) &&
-                  incoming().diff(existing()).affectedKeys().hasOnly([
-                    'name', 'contactPerson', 'phone', 'email', 'location',
-                    'productsSupplied', 'paymentTerms', 'notes', 'balanceOwed', 'active', 'updatedAt'
-                  ])
-                ) ||
-                (hasPermission(businessId, 'manageStock') &&
-                  incoming().diff(existing()).affectedKeys().hasOnly(['balanceOwed', 'updatedAt'])
-                )
-              )
+          incoming().updatedAt == request.time &&
+          hasActiveSubscription(businessId) && (
+            ((isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageSuppliers')) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'name', 'contactPerson', 'phone', 'email', 'location',
+                'productsSupplied', 'paymentTerms', 'notes', 'balanceOwed', 'active', 'updatedAt'
+              ])
+            ) ||
+            (hasPermission(businessId, 'manageStock') &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['balanceOwed', 'updatedAt'])
             )
           );
         allow delete: if false;
@@ -2030,150 +2105,138 @@ service cloud.firestore {
 
       // Purchases
       match /purchases/{purchaseId} {
-        allow get: if isValidId(purchaseId) && canOperate(businessId) && (isSuperAdmin() || isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageStock') || hasPermission(businessId, 'manageSuppliers'));
-        allow list: if canOperate(businessId) && (isSuperAdmin() || isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageStock') || hasPermission(businessId, 'manageSuppliers'));
+        allow get: if isValidId(purchaseId) && (isSuperAdmin() || (canOperate(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageStock') || hasPermission(businessId, 'manageSuppliers'))));
+        allow list: if isSuperAdmin() || (canOperate(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageStock') || hasPermission(businessId, 'manageSuppliers')));
         allow create: if isSignedIn() && isValidId(purchaseId) && isValidPurchase(incoming()) &&
           incoming().id == purchaseId &&
           incoming().businessId == businessId &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageStock') || hasPermission(businessId, 'manageSuppliers'))));
+          hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageStock') || hasPermission(businessId, 'manageSuppliers'));
         allow update: if isSignedIn() && isValidId(purchaseId) && isValidPurchase(incoming()) &&
           incoming().id == existing().id &&
           incoming().businessId == existing().businessId &&
           incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time && (
-            isSuperAdmin() || (
-              hasActiveSubscription(businessId) &&
-              (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageStock') || hasPermission(businessId, 'manageSuppliers')) &&
-              incoming().diff(existing()).affectedKeys().hasOnly([
-                'items', 'totalAmount', 'amountPaid', 'status', 'notes',
-                'expectedDate', 'receivedDate', 'updateBuyingPrices', 'receivedBy', 'updatedAt'
-              ])
-            )
-          );
+          incoming().updatedAt == request.time &&
+          hasActiveSubscription(businessId) &&
+          (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageStock') || hasPermission(businessId, 'manageSuppliers')) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'items', 'totalAmount', 'amountPaid', 'status', 'notes',
+            'expectedDate', 'receivedDate', 'updateBuyingPrices', 'receivedBy', 'updatedAt'
+          ]);
         allow delete: if false;
       }
 
       // Supplier Payments (append-only payment vouchers)
       match /supplierPayments/{paymentId} {
-        allow get: if isValidId(paymentId) && canOperate(businessId) && (
-          isSuperAdmin() || isBusinessManagerOrOwner(businessId) ||
+        allow get: if isValidId(paymentId) && (isSuperAdmin() || (canOperate(businessId) && (
+          isBusinessManagerOrOwner(businessId) ||
           hasPermission(businessId, 'manageSuppliers') ||
           hasPermission(businessId, 'manageStock')
-        );
-        allow list: if canOperate(businessId) && (
-          isSuperAdmin() || isBusinessManagerOrOwner(businessId) ||
+        )));
+        allow list: if isSuperAdmin() || (canOperate(businessId) && (
+          isBusinessManagerOrOwner(businessId) ||
           hasPermission(businessId, 'manageSuppliers') ||
           hasPermission(businessId, 'manageStock')
-        );
+        ));
         allow create: if isSignedIn() && isValidId(paymentId) && isValidSupplierPayment(incoming()) &&
           incoming().id == paymentId &&
           incoming().businessId == businessId &&
           incoming().recordedBy == request.auth.uid &&
           incoming().createdAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageSuppliers'))));
+          hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageSuppliers'));
         allow update, delete: if false;
       }
 
       // Expenses
       match /expenses/{expenseId} {
-        allow get: if isValidId(expenseId) && canOperate(businessId) && (isSuperAdmin() || isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageExpenses') || hasPermission(businessId, 'viewReports'));
-        allow list: if canOperate(businessId) && (isSuperAdmin() || isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageExpenses') || hasPermission(businessId, 'viewReports'));
+        allow get: if isValidId(expenseId) && (isSuperAdmin() || (canOperate(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageExpenses') || hasPermission(businessId, 'viewReports'))));
+        allow list: if isSuperAdmin() || (canOperate(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageExpenses') || hasPermission(businessId, 'viewReports')));
         allow create: if isSignedIn() && isValidId(expenseId) && isValidExpense(incoming()) &&
           incoming().id == expenseId &&
           incoming().businessId == businessId &&
           incoming().recordedBy == request.auth.uid &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageExpenses'))));
+          hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageExpenses'));
         allow update: if isSignedIn() && isValidId(expenseId) && isValidExpense(incoming()) &&
           incoming().id == existing().id &&
           incoming().businessId == existing().businessId &&
           incoming().recordedBy == existing().recordedBy &&
           incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time && (
-            isSuperAdmin() || (
-              hasActiveSubscription(businessId) && (
-                ((isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageExpenses')) &&
-                  incoming().diff(existing()).affectedKeys().hasOnly([
-                    'category', 'amount', 'date', 'paymentMethod', 'payee', 'notes', 'receiptUrl', 'summaryPending', 'updatedAt'
-                  ])
-                ) ||
-                ((isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageExpenses') || hasPermission(businessId, 'viewReports')) &&
-                  incoming().summaryPending == false &&
-                  incoming().diff(existing()).affectedKeys().hasOnly(['summaryPending', 'updatedAt'])
-                )
-              )
+          incoming().updatedAt == request.time &&
+          hasActiveSubscription(businessId) && (
+            ((isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageExpenses')) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'category', 'amount', 'date', 'paymentMethod', 'payee', 'notes', 'receiptUrl', 'summaryPending', 'updatedAt'
+              ])
+            ) ||
+            ((isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageExpenses') || hasPermission(businessId, 'viewReports')) &&
+              incoming().summaryPending == false &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['summaryPending', 'updatedAt'])
             )
           );
-        allow delete: if isSuperAdmin() || (isValidId(expenseId) && hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageExpenses')));
+        allow delete: if isValidId(expenseId) && hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageExpenses'));
       }
 
       // Recurring Expense Templates
       match /recurringExpenses/{recurringId} {
-        allow get: if isValidId(recurringId) && canOperate(businessId) && (
-          isSuperAdmin() || isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageExpenses')
-        );
-        allow list: if canOperate(businessId) && (
-          isSuperAdmin() || isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageExpenses')
-        );
+        allow get: if isValidId(recurringId) && (isSuperAdmin() || (canOperate(businessId) && (
+          isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageExpenses')
+        )));
+        allow list: if isSuperAdmin() || (canOperate(businessId) && (
+          isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageExpenses')
+        ));
         allow create: if isSignedIn() && isValidId(recurringId) && isValidRecurringExpense(incoming()) &&
           incoming().id == recurringId &&
           incoming().businessId == businessId &&
           incoming().createdBy == request.auth.uid &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageExpenses'))));
+          hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageExpenses'));
         allow update: if isSignedIn() && isValidId(recurringId) && isValidRecurringExpense(incoming()) &&
           incoming().id == existing().id &&
           incoming().businessId == existing().businessId &&
           incoming().createdBy == existing().createdBy &&
           incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time && (
-            isSuperAdmin() || (
-              hasActiveSubscription(businessId) &&
-              (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageExpenses')) &&
-              incoming().diff(existing()).affectedKeys().hasOnly([
-                'branchId', 'category', 'amount', 'paymentMethod', 'payee', 'notes',
-                'frequency', 'nextDueDate', 'active', 'lastPostedDate', 'updatedAt'
-              ])
-            )
-          );
-        allow delete: if isSuperAdmin() || (isValidId(recurringId) && hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageExpenses')));
+          incoming().updatedAt == request.time &&
+          hasActiveSubscription(businessId) &&
+          (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageExpenses')) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'branchId', 'category', 'amount', 'paymentMethod', 'payee', 'notes',
+            'frequency', 'nextDueDate', 'active', 'lastPostedDate', 'updatedAt'
+          ]);
+        allow delete: if isValidId(recurringId) && hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageExpenses'));
       }
 
       // Attendance (attendants can only view their own shifts; managers/owners or manageStaff view & correct all)
       match /attendance/{recordId} {
-        allow get: if isValidId(recordId) && canOperate(businessId) && (
-          isSuperAdmin() || isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageStaff') || existing().uid == request.auth.uid
-        );
-        allow list: if canOperate(businessId) && (
-          isSuperAdmin() || isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageStaff') || existing().uid == request.auth.uid
-        );
+        allow get: if isValidId(recordId) && (isSuperAdmin() || (canOperate(businessId) && (
+          isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageStaff') || existing().uid == request.auth.uid
+        )));
+        allow list: if isSuperAdmin() || (canOperate(businessId) && (
+          isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageStaff') || existing().uid == request.auth.uid
+        ));
         allow create: if isSignedIn() && isValidId(recordId) && isValidAttendance(incoming()) &&
           incoming().id == recordId &&
           incoming().businessId == businessId &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && (incoming().uid == request.auth.uid || isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageStaff'))));
+          hasActiveSubscription(businessId) && (incoming().uid == request.auth.uid || isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageStaff'));
         allow update: if isSignedIn() && isValidId(recordId) && isValidAttendance(incoming()) &&
           incoming().id == existing().id &&
           incoming().businessId == existing().businessId &&
           incoming().uid == existing().uid &&
           incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time && (
-            isSuperAdmin() || (
-              hasActiveSubscription(businessId) && (
-                (existing().uid == request.auth.uid &&
-                  incoming().diff(existing()).affectedKeys().hasOnly(['clockOut', 'notes', 'updatedAt'])
-                ) ||
-                ((isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageStaff')) &&
-                  incoming().diff(existing()).affectedKeys().hasOnly([
-                    'clockIn', 'clockOut', 'notes', 'editedBy', 'editedByName', 'editReason', 'updatedAt'
-                  ])
-                )
-              )
+          incoming().updatedAt == request.time &&
+          hasActiveSubscription(businessId) && (
+            (existing().uid == request.auth.uid &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['clockOut', 'notes', 'updatedAt'])
+            ) ||
+            ((isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageStaff')) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'clockIn', 'clockOut', 'notes', 'editedBy', 'editedByName', 'editReason', 'updatedAt'
+              ])
             )
           );
         allow delete: if false;
@@ -2181,31 +2244,25 @@ service cloud.firestore {
 
       // Confidential Staff HR Profiles (Manager/Owner only — strictly hidden from attendants)
       match /staffHR/{staffUid} {
-        allow get: if isValidId(staffUid) && canOperate(businessId) && (
-          isSuperAdmin() || isBusinessManagerOrOwner(businessId)
-        );
-        allow list: if canOperate(businessId) && (
-          isSuperAdmin() || isBusinessManagerOrOwner(businessId)
-        );
+        allow get: if isValidId(staffUid) && (isSuperAdmin() || (canOperate(businessId) && isBusinessManagerOrOwner(businessId)));
+        allow list: if isSuperAdmin() || (canOperate(businessId) && isBusinessManagerOrOwner(businessId));
         allow create: if isSignedIn() && isValidId(staffUid) && isValidStaffHRProfile(incoming()) &&
           incoming().uid == staffUid &&
           incoming().businessId == businessId &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && isBusinessManagerOrOwner(businessId)));
+          hasActiveSubscription(businessId) && isBusinessManagerOrOwner(businessId);
         allow update: if isSignedIn() && isValidId(staffUid) && isValidStaffHRProfile(incoming()) &&
           incoming().uid == existing().uid &&
           incoming().businessId == existing().businessId &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (
-            hasActiveSubscription(businessId) &&
-            isBusinessManagerOrOwner(businessId) &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'branchId', 'idNumber', 'payType', 'payRate', 'startDate', 'notes', 'updatedBy', 'updatedAt'
-            ])
-          ));
-        allow delete: if isSuperAdmin() || (isValidId(staffUid) && hasActiveSubscription(businessId) && isBusinessOwner(businessId));
+          hasActiveSubscription(businessId) &&
+          isBusinessManagerOrOwner(businessId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'branchId', 'idNumber', 'payType', 'payRate', 'startDate', 'notes', 'updatedBy', 'updatedAt'
+          ]);
+        allow delete: if isValidId(staffUid) && hasActiveSubscription(businessId) && isBusinessOwner(businessId);
       }
 
       // Weekly Branch Shift Schedules
@@ -2218,37 +2275,31 @@ service cloud.firestore {
           incoming().businessId == businessId &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageStaff'))));
+          hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageStaff'));
         allow update: if isSignedIn() && isValidId(branchId) && isValidBranchSchedule(incoming()) &&
           incoming().id == existing().id &&
           incoming().branchId == existing().branchId &&
           incoming().businessId == existing().businessId &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (
-            hasActiveSubscription(businessId) &&
-            (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageStaff')) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['shifts', 'updatedBy', 'updatedAt'])
-          ));
-        allow delete: if isSuperAdmin() || (isValidId(branchId) && hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageStaff')));
+          hasActiveSubscription(businessId) &&
+          (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageStaff')) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['shifts', 'updatedBy', 'updatedAt']);
+        allow delete: if isValidId(branchId) && hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageStaff'));
       }
 
       // Confidential Payroll Notes (Manager/Owner only — strictly hidden from attendants)
       match /payrollNotes/{noteId} {
-        allow get: if isValidId(noteId) && canOperate(businessId) && (
-          isSuperAdmin() || isBusinessManagerOrOwner(businessId)
-        );
-        allow list: if canOperate(businessId) && (
-          isSuperAdmin() || isBusinessManagerOrOwner(businessId)
-        );
+        allow get: if isValidId(noteId) && (isSuperAdmin() || (canOperate(businessId) && isBusinessManagerOrOwner(businessId)));
+        allow list: if isSuperAdmin() || (canOperate(businessId) && isBusinessManagerOrOwner(businessId));
         allow create: if isSignedIn() && isValidId(noteId) && isValidPayrollNote(incoming()) &&
           incoming().id == noteId &&
           incoming().businessId == businessId &&
           incoming().recordedBy == request.auth.uid &&
           incoming().createdAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && isBusinessManagerOrOwner(businessId)));
+          hasActiveSubscription(businessId) && isBusinessManagerOrOwner(businessId);
         allow update: if false;
-        allow delete: if isSuperAdmin() || (isValidId(noteId) && hasActiveSubscription(businessId) && isBusinessManagerOrOwner(businessId));
+        allow delete: if isValidId(noteId) && hasActiveSubscription(businessId) && isBusinessManagerOrOwner(businessId);
       }
 
       // Cyber Stations
@@ -2260,24 +2311,21 @@ service cloud.firestore {
           incoming().businessId == businessId &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber'))));
+          hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber'));
         allow update: if isSignedIn() && isValidId(stationId) && isValidCyberStation(incoming()) &&
           incoming().id == existing().id &&
           incoming().businessId == existing().businessId &&
           incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time && (
-            isSuperAdmin() || (
-              hasActiveSubscription(businessId) && (
-                ((isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber')) &&
-                  incoming().diff(existing()).affectedKeys().hasOnly([
-                    'name', 'type', 'status', 'ratePerHour', 'minCharge', 'sortOrder',
-                    'notes', 'offlineSince', 'active', 'currentSessionId', 'updatedAt'
-                  ])
-                ) ||
-                (hasRunSessions(businessId) &&
-                  incoming().diff(existing()).affectedKeys().hasOnly(['status', 'currentSessionId', 'offlineSince', 'notes', 'updatedAt'])
-                )
-              )
+          incoming().updatedAt == request.time &&
+          hasActiveSubscription(businessId) && (
+            ((isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber')) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'name', 'type', 'status', 'ratePerHour', 'minCharge', 'sortOrder',
+                'notes', 'offlineSince', 'active', 'currentSessionId', 'updatedAt'
+              ])
+            ) ||
+            (hasRunSessions(businessId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'currentSessionId', 'offlineSince', 'notes', 'updatedAt'])
             )
           );
         allow delete: if false;
@@ -2294,47 +2342,44 @@ service cloud.firestore {
           incoming().status in ['active', 'paused'] &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && hasRunSessions(businessId)));
+          hasActiveSubscription(businessId) && hasRunSessions(businessId);
         allow update: if isSignedIn() && isValidId(sessionId) && isValidCyberSession(incoming()) &&
           incoming().id == existing().id &&
           incoming().businessId == existing().businessId &&
           incoming().attendantUid == existing().attendantUid &&
           incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time && (
-            isSuperAdmin() || (
-              hasActiveSubscription(businessId) && (
-                (existing().status in ['active', 'paused', 'completed', 'pending_payment'] &&
-                  incoming().status != 'voided' &&
-                  hasRunSessions(businessId) &&
-                  incoming().diff(existing()).affectedKeys().hasOnly([
-                    'stationId', 'stationName', 'customerId', 'customerName',
-                    'pausedAt', 'totalPausedMs', 'lastResumedAt',
-                    'endedAt', 'durationMinutes', 'timeCost', 'services', 'servicesTotal',
-                    'items', 'itemsTotal', 'totalCost', 'walletPaid', 'paymentMethod',
-                    'notes', 'status', 'saleId', 'updatedAt'
-                  ])
-                ) ||
-                ((isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'giveDiscounts')) &&
-                  existing().status in ['active', 'paused', 'completed', 'pending_payment'] &&
-                  incoming().status != 'voided' &&
-                  ((!('adjustedReason' in incoming()) || incoming().adjustedReason == '') || (incoming().adjustedReason is string && incoming().adjustedReason.size() >= 3)) &&
-                  ((!('waiveReason' in incoming()) || incoming().waiveReason == '') || (incoming().waiveReason is string && incoming().waiveReason.size() >= 3)) &&
-                  incoming().diff(existing()).affectedKeys().hasOnly([
-                    'stationId', 'stationName', 'customerId', 'customerName',
-                    'startedAt', 'pausedAt', 'totalPausedMs', 'lastResumedAt',
-                    'endedAt', 'durationMinutes', 'timeCost', 'services', 'servicesTotal',
-                    'items', 'itemsTotal', 'discount', 'totalCost', 'walletPaid', 'paymentMethod',
-                    'waiveReason', 'adjustedBy', 'adjustedReason', 'notes', 'status', 'saleId', 'updatedAt'
-                  ])
-                ) ||
-                ((isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'voidSales')) &&
-                  existing().status != 'voided' &&
-                  incoming().status == 'voided' &&
-                  incoming().voidedBy == request.auth.uid &&
-                  incoming().voidReason is string && incoming().voidReason.size() >= 3 &&
-                  incoming().diff(existing()).affectedKeys().hasOnly(['status', 'voidReason', 'voidedBy', 'updatedAt'])
-                )
-              )
+          incoming().updatedAt == request.time &&
+          hasActiveSubscription(businessId) && (
+            (existing().status in ['active', 'paused', 'completed', 'pending_payment'] &&
+              incoming().status != 'voided' &&
+              hasRunSessions(businessId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'stationId', 'stationName', 'customerId', 'customerName',
+                'pausedAt', 'totalPausedMs', 'lastResumedAt',
+                'endedAt', 'durationMinutes', 'timeCost', 'services', 'servicesTotal',
+                'items', 'itemsTotal', 'totalCost', 'walletPaid', 'paymentMethod',
+                'notes', 'status', 'saleId', 'updatedAt'
+              ])
+            ) ||
+            ((isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'giveDiscounts')) &&
+              existing().status in ['active', 'paused', 'completed', 'pending_payment'] &&
+              incoming().status != 'voided' &&
+              ((!('adjustedReason' in incoming()) || incoming().adjustedReason == '') || (incoming().adjustedReason is string && incoming().adjustedReason.size() >= 3)) &&
+              ((!('waiveReason' in incoming()) || incoming().waiveReason == '') || (incoming().waiveReason is string && incoming().waiveReason.size() >= 3)) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'stationId', 'stationName', 'customerId', 'customerName',
+                'startedAt', 'pausedAt', 'totalPausedMs', 'lastResumedAt',
+                'endedAt', 'durationMinutes', 'timeCost', 'services', 'servicesTotal',
+                'items', 'itemsTotal', 'discount', 'totalCost', 'walletPaid', 'paymentMethod',
+                'waiveReason', 'adjustedBy', 'adjustedReason', 'notes', 'status', 'saleId', 'updatedAt'
+              ])
+            ) ||
+            ((isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'voidSales')) &&
+              existing().status != 'voided' &&
+              incoming().status == 'voided' &&
+              incoming().voidedBy == request.auth.uid &&
+              incoming().voidReason is string && incoming().voidReason.size() >= 3 &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'voidReason', 'voidedBy', 'updatedAt'])
             )
           );
         allow delete: if false;
@@ -2349,18 +2394,15 @@ service cloud.firestore {
           incoming().businessId == businessId &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber'))));
+          hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber'));
         allow update: if isSignedIn() && isValidId(serviceId) && isValidCyberService(incoming()) &&
           incoming().id == existing().id &&
           incoming().businessId == existing().businessId &&
           incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time && (
-            isSuperAdmin() || (
-              hasActiveSubscription(businessId) &&
-              (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber')) &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['name', 'category', 'price', 'unit', 'active', 'updatedAt'])
-            )
-          );
+          incoming().updatedAt == request.time &&
+          hasActiveSubscription(businessId) &&
+          (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber')) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'category', 'price', 'unit', 'active', 'updatedAt']);
         allow delete: if false;
       }
 
@@ -2373,22 +2415,19 @@ service cloud.firestore {
           incoming().businessId == businessId &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber'))));
+          hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber'));
         allow update: if isSignedIn() && isValidId(packageId) && isValidCyberPackage(incoming()) &&
           incoming().id == existing().id &&
           incoming().businessId == existing().businessId &&
           incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time && (
-            isSuperAdmin() || (
-              hasActiveSubscription(businessId) &&
-              (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber')) &&
-              incoming().diff(existing()).affectedKeys().hasOnly([
-                'name', 'minutes', 'price', 'validityDays', 'stationTypesAllowed',
-                'isDailyPass', 'active', 'updatedAt'
-              ])
-            )
-          );
-        allow delete: if isSuperAdmin() || (isValidId(packageId) && hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber')));
+          incoming().updatedAt == request.time &&
+          hasActiveSubscription(businessId) &&
+          (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber')) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'minutes', 'price', 'validityDays', 'stationTypesAllowed',
+            'isDailyPass', 'active', 'updatedAt'
+          ]);
+        allow delete: if isValidId(packageId) && hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber'));
       }
 
       // Prepaid / Wi-Fi Vouchers
@@ -2401,24 +2440,21 @@ service cloud.firestore {
           incoming().createdBy == request.auth.uid &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber') || hasRunSessions(businessId))));
+          hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber') || hasRunSessions(businessId));
         allow update: if isSignedIn() && isValidId(voucherId) && isValidCyberVoucher(incoming()) &&
           incoming().id == existing().id &&
           incoming().businessId == existing().businessId &&
           incoming().code == existing().code &&
           incoming().createdBy == existing().createdBy &&
           incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time && (
-            isSuperAdmin() || (
-              hasActiveSubscription(businessId) &&
-              (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber') || hasRunSessions(businessId)) &&
-              incoming().diff(existing()).affectedKeys().hasOnly([
-                'status', 'customerId', 'customerName', 'sessionId', 'saleId',
-                'soldAt', 'usedAt', 'expiresAt', 'updatedAt'
-              ])
-            )
-          );
-        allow delete: if isSuperAdmin() || (isValidId(voucherId) && hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber')));
+          incoming().updatedAt == request.time &&
+          hasActiveSubscription(businessId) &&
+          (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber') || hasRunSessions(businessId)) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'customerId', 'customerName', 'sessionId', 'saleId',
+            'soldAt', 'usedAt', 'expiresAt', 'updatedAt'
+          ]);
+        allow delete: if isValidId(voucherId) && hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber'));
       }
 
       // Customer Prepaid Cyber Wallet Ledger (append-only)
@@ -2430,11 +2466,11 @@ service cloud.firestore {
           incoming().businessId == businessId &&
           incoming().recordedBy == request.auth.uid &&
           incoming().createdAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && (
+          hasActiveSubscription(businessId) && (
             isBusinessManagerOrOwner(businessId) ||
             hasPermission(businessId, 'manageCustomers') ||
             hasRunSessions(businessId)
-          )));
+          );
         allow update, delete: if false;
       }
 
@@ -2448,28 +2484,25 @@ service cloud.firestore {
           incoming().attendantUid == request.auth.uid &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && hasRunSessions(businessId)));
+          hasActiveSubscription(businessId) && hasRunSessions(businessId);
         allow update: if isSignedIn() && isValidId(jobId) && isValidPrintJob(incoming()) &&
           incoming().id == existing().id &&
           incoming().businessId == existing().businessId &&
           incoming().attendantUid == existing().attendantUid &&
           incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time && (
-            isSuperAdmin() || (
-              hasActiveSubscription(businessId) &&
-              isBusinessManagerOrOwner(businessId) &&
-              incoming().editedBy == request.auth.uid &&
-              incoming().editReason is string && incoming().editReason.size() >= 3 &&
-              incoming().diff(existing()).affectedKeys().hasOnly([
-                'jobType', 'pages', 'ratePerPage', 'totalAmount', 'paymentMethod',
-                'mpesaRef', 'notes', 'editedBy', 'editedByName', 'editReason', 'updatedAt'
-              ])
-            )
-          );
+          incoming().updatedAt == request.time &&
+          hasActiveSubscription(businessId) &&
+          isBusinessManagerOrOwner(businessId) &&
+          incoming().editedBy == request.auth.uid &&
+          incoming().editReason is string && incoming().editReason.size() >= 3 &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'jobType', 'pages', 'ratePerPage', 'totalAmount', 'paymentMethod',
+            'mpesaRef', 'notes', 'editedBy', 'editedByName', 'editReason', 'updatedAt'
+          ]);
         allow delete: if false;
       }
 
-      // Audit logs (append-only)
+      // Audit logs (append-only; Super Admin may append admin-action logs for billing/lock/unlock)
       match /auditLogs/{logId} {
         allow get: if isValidId(logId) && (isSuperAdmin() || (canOperate(businessId) && isBusinessManagerOrOwner(businessId)));
         allow list: if isSuperAdmin() || (canOperate(businessId) && isBusinessManagerOrOwner(businessId));
@@ -2478,7 +2511,14 @@ service cloud.firestore {
           incoming().businessId == businessId &&
           incoming().actorUid == request.auth.uid &&
           incoming().createdAt == request.time &&
-          (isSuperAdmin() || isBusinessMember(businessId));
+          (
+            isBusinessMember(businessId) ||
+            (isSuperAdmin() && incoming().action in [
+              'PAYMENT_APPROVED', 'PAYMENT_REJECTED',
+              'ADMIN_LOCK', 'ADMIN_UNLOCK',
+              'ADMIN_EXTEND_TRIAL', 'ADMIN_EXTEND_DAYS', 'ADMIN_SET_EXPIRY'
+            ])
+          );
         allow update, delete: if false;
       }
 
@@ -2492,7 +2532,7 @@ service cloud.firestore {
           incoming().id == statId &&
           incoming().businessId == businessId &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && (
+          hasActiveSubscription(businessId) && (
             isBusinessManagerOrOwner(businessId) ||
             hasPermission(businessId, 'makeSales') ||
             hasPermission(businessId, 'voidSales') ||
@@ -2502,7 +2542,7 @@ service cloud.firestore {
             hasPermission(businessId, 'manageSuppliers') ||
             hasPermission(businessId, 'runSessions') ||
             hasPermission(businessId, 'viewReports')
-          )));
+          );
         allow update: if isSignedIn() && isValidId(statId) &&
           isValidDailyStat(incoming()) &&
           incoming().id == existing().id &&
@@ -2518,7 +2558,7 @@ service cloud.firestore {
             'pagesPrinted', 'cyberSessionsCount', 'debtPaymentsTotal',
             'supplierPaymentsTotal', 'stockMovementsCount', 'updatedAt'
           ]) &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && (
+          hasActiveSubscription(businessId) && (
             isBusinessManagerOrOwner(businessId) ||
             hasPermission(businessId, 'makeSales') ||
             hasPermission(businessId, 'voidSales') ||
@@ -2528,7 +2568,7 @@ service cloud.firestore {
             hasPermission(businessId, 'manageSuppliers') ||
             hasPermission(businessId, 'runSessions') ||
             hasPermission(businessId, 'viewReports')
-          )));
+          );
         allow delete: if false;
       }
 
@@ -2542,13 +2582,13 @@ service cloud.firestore {
           incoming().id == statId &&
           incoming().businessId == businessId &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && (
+          hasActiveSubscription(businessId) && (
             isBusinessManagerOrOwner(businessId) ||
             hasPermission(businessId, 'makeSales') ||
             hasPermission(businessId, 'voidSales') ||
             hasPermission(businessId, 'runSessions') ||
             hasPermission(businessId, 'viewReports')
-          )));
+          );
         allow update: if isSignedIn() && isValidId(statId) &&
           isValidDailyProductStat(incoming()) &&
           incoming().id == existing().id &&
@@ -2561,13 +2601,13 @@ service cloud.firestore {
             'productName', 'category', 'isCyber',
             'qtySold', 'revenue', 'costOfGoods', 'discountTotal', 'updatedAt'
           ]) &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && (
+          hasActiveSubscription(businessId) && (
             isBusinessManagerOrOwner(businessId) ||
             hasPermission(businessId, 'makeSales') ||
             hasPermission(businessId, 'voidSales') ||
             hasPermission(businessId, 'runSessions') ||
             hasPermission(businessId, 'viewReports')
-          )));
+          );
         allow delete: if false;
       }
 
@@ -2589,13 +2629,13 @@ service cloud.firestore {
           incoming().id == statId &&
           incoming().businessId == businessId &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && (
+          hasActiveSubscription(businessId) && (
             isBusinessManagerOrOwner(businessId) ||
             hasPermission(businessId, 'makeSales') ||
             hasPermission(businessId, 'voidSales') ||
             hasPermission(businessId, 'runSessions') ||
             hasPermission(businessId, 'viewReports')
-          )));
+          );
         allow update: if isSignedIn() && isValidId(statId) &&
           isValidDailyStaffStat(incoming()) &&
           incoming().id == existing().id &&
@@ -2608,13 +2648,13 @@ service cloud.firestore {
             'staffName', 'salesCount', 'salesTotal', 'voidsCount', 'voidsTotal',
             'discountsTotal', 'pagesPrinted', 'cyberSessionsCount', 'updatedAt'
           ]) &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && (
+          hasActiveSubscription(businessId) && (
             isBusinessManagerOrOwner(businessId) ||
             hasPermission(businessId, 'makeSales') ||
             hasPermission(businessId, 'voidSales') ||
             hasPermission(businessId, 'runSessions') ||
             hasPermission(businessId, 'viewReports')
-          )));
+          );
         allow delete: if false;
       }
 
@@ -2628,7 +2668,7 @@ service cloud.firestore {
           incoming().closedByUid == request.auth.uid &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'viewReports'))));
+          hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'viewReports'));
         allow update: if isSignedIn() && isValidId(reportId) && isValidDailyClosingReport(incoming()) &&
           incoming().id == existing().id &&
           incoming().businessId == existing().businessId &&
@@ -2636,8 +2676,8 @@ service cloud.firestore {
           incoming().date == existing().date &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'viewReports'))));
-        allow delete: if isSuperAdmin() || (isValidId(reportId) && hasActiveSubscription(businessId) && isBusinessOwner(businessId));
+          hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'viewReports'));
+        allow delete: if isValidId(reportId) && hasActiveSubscription(businessId) && isBusinessOwner(businessId);
       }
 
       // Kinyozi Stage K1: Services & Price List (soft-delete only via active: false)
@@ -2649,10 +2689,10 @@ service cloud.firestore {
           incoming().businessId == businessId &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && (
+          hasActiveSubscription(businessId) && (
             isBusinessManagerOrOwner(businessId) ||
             hasPermission(businessId, 'manageServices')
-          )));
+          );
         allow update: if isSignedIn() && isValidId(serviceId) && isValidKinyoziService(incoming()) &&
           incoming().id == existing().id &&
           incoming().businessId == existing().businessId &&
@@ -2662,10 +2702,10 @@ service cloud.firestore {
             'name', 'category', 'price', 'durationMinutes', 'defaultCommissionRate',
             'priceVaries', 'addons', 'active', 'updatedAt'
           ]) &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && (
+          hasActiveSubscription(businessId) && (
             isBusinessManagerOrOwner(businessId) ||
             hasPermission(businessId, 'manageServices')
-          )));
+          );
         allow delete: if false;
       }
 
@@ -2678,18 +2718,18 @@ service cloud.firestore {
           incoming().businessId == businessId &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && (
+          hasActiveSubscription(businessId) && (
             isBusinessManagerOrOwner(businessId) ||
             hasPermission(businessId, 'manageBarbers') ||
             hasPermission(businessId, 'manageServices')
-          )));
+          );
         allow update: if isSignedIn() && isValidId(chairId) && isValidKinyoziChair(incoming()) &&
           incoming().id == existing().id &&
           incoming().businessId == existing().businessId &&
           incoming().branchId == existing().branchId &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && (
+          hasActiveSubscription(businessId) && (
             (
               (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageBarbers') || hasPermission(businessId, 'manageServices')) &&
               incoming().diff(existing()).affectedKeys().hasOnly([
@@ -2706,7 +2746,7 @@ service cloud.firestore {
                 'notes', 'updatedAt'
               ])
             )
-          )));
+          );
         allow delete: if false;
       }
 
@@ -2733,10 +2773,10 @@ service cloud.firestore {
           incoming().businessId == businessId &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && (
+          hasActiveSubscription(businessId) && (
             isBusinessManagerOrOwner(businessId) ||
             hasPermission(businessId, 'manageBarbers')
-          )));
+          );
         allow update: if isSignedIn() && isValidId(barberId) && isValidKinyoziBarber(incoming()) &&
           incoming().id == existing().id &&
           incoming().businessId == existing().businessId &&
@@ -2748,10 +2788,10 @@ service cloud.firestore {
             'commissionRate', 'serviceCommissionOverrides', 'chairRentAmount',
             'chairRentFrequency', 'baseSalary', 'fixedPerServiceAmount', 'updatedAt'
           ]) &&
-          (isSuperAdmin() || (hasActiveSubscription(businessId) && (
+          hasActiveSubscription(businessId) && (
             isBusinessManagerOrOwner(businessId) ||
             hasPermission(businessId, 'manageBarbers')
-          )));
+          );
         allow delete: if false;
       }
     }

@@ -166,9 +166,37 @@ export interface SubscriptionDoc {
   currentPeriodStart: Timestamp;
   currentPeriodEnd: Timestamp;
   manualLocked: boolean;
+  lockedByAdmin?: boolean;
+  lockReason?: string;
+  lockedByUid?: string;
+  lockedByName?: string;
+  lockedAt?: string;
+  statusBeforeLock?: SubscriptionStatus;
   createdAt?: Timestamp | null;
   updatedAt: Timestamp | null;
   updatedBy: string;
+}
+
+export interface BusinessActivity {
+  businessId: string;
+  lastLoginAt?: Timestamp | null;
+  lastSaleAt?: Timestamp | null;
+  lastExpenseAt?: Timestamp | null;
+  lastActiveAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface SupportAccessLog {
+  id: string;
+  businessId: string;
+  adminUid: string;
+  adminEmail: string;
+  adminName: string;
+  action: 'INSPECT_SECTION' | 'REVEAL_CUSTOMER_PII' | 'VIEW_STYLE_PHOTO';
+  section: string;
+  targetId?: string;
+  reason?: string;
+  createdAt: Timestamp | null;
 }
 
 export interface UserProfile {
@@ -1025,6 +1053,7 @@ export interface AdminUser {
 export interface PlatformConfig {
   id: 'config';
   offlineGraceHours: number;
+  supportPhone?: string;
   updatedAt: Timestamp | null;
   updatedBy: string;
 }

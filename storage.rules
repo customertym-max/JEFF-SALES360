@@ -11,6 +11,13 @@ service firebase.storage {
       return request.auth != null;
     }
 
+    function isSuperAdmin() {
+      return isSignedIn() &&
+        request.auth.token.email_verified == true &&
+        'email' in request.auth.token &&
+        request.auth.token.email.lower() == 'customertym@gmail.com';
+    }
+
     function isActiveMember(businessId) {
       return isSignedIn() && (
         (
@@ -23,13 +30,22 @@ service firebase.storage {
       );
     }
 
+    function isSubDocValid(sub) {
+      return (!('manualLocked' in sub) || sub.manualLocked == false) &&
+        (!('lockedByAdmin' in sub) || sub.lockedByAdmin == false) &&
+        sub.status != 'locked' && (
+          (sub.status == 'trial' && 'trialEndsAt' in sub && sub.trialEndsAt is timestamp && request.time < sub.trialEndsAt) ||
+          (sub.status == 'active' && 'currentPeriodEnd' in sub && sub.currentPeriodEnd is timestamp && request.time < sub.currentPeriodEnd)
+        );
+    }
+
     function hasActiveSub(businessId) {
       return (
         firestore.exists(/databases/ai-studio-30864c6c-9c9a-458e-95a1-67d732579beb/documents/businesses/$(businessId)/subscription/current) &&
-        !firestore.get(/databases/ai-studio-30864c6c-9c9a-458e-95a1-67d732579beb/documents/businesses/$(businessId)/subscription/current).data.manualLocked
+        isSubDocValid(firestore.get(/databases/ai-studio-30864c6c-9c9a-458e-95a1-67d732579beb/documents/businesses/$(businessId)/subscription/current).data)
       ) || (
         firestore.exists(/databases/(default)/documents/businesses/$(businessId)/subscription/current) &&
-        !firestore.get(/databases/(default)/documents/businesses/$(businessId)/subscription/current).data.manualLocked
+        isSubDocValid(firestore.get(/databases/(default)/documents/businesses/$(businessId)/subscription/current).data)
       );
     }
 
@@ -41,9 +57,12 @@ service firebase.storage {
     }
 
     // Tenant-isolated business media (logos, product photos, expense receipts)
+    // Super Admin can read in Support View (even if locked), but CANNOT write.
     match /businesses/{businessId}/{folder}/{fileName} {
-      allow read: if isActiveMember(businessId) &&
-        folder in ['logos', 'products', 'receipts'];
+      allow read: if folder in ['logos', 'products', 'receipts'] && (
+        isSuperAdmin() ||
+        (isActiveMember(businessId) && hasActiveSub(businessId))
+      );
       allow create, update: if isActiveMember(businessId) &&
         hasActiveSub(businessId) &&
         folder in ['logos', 'products', 'receipts'] &&
