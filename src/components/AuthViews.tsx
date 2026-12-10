@@ -116,7 +116,14 @@ export const AuthScreen: React.FC<{
           const pendingDraft =
             typeof window !== 'undefined' ? localStorage.getItem(ONBOARDING_DRAFT_KEY) : null;
           if (pendingDraft) {
-            showToast('Login created! Tap Launch Business below to finish setup.', 'info');
+            let reason = 'Tap Launch Business below to finish setting up your workspace.';
+            try {
+              const parsedDraft = JSON.parse(pendingDraft) as { recoveryReason?: string };
+              if (parsedDraft.recoveryReason) reason = parsedDraft.recoveryReason;
+            } catch {
+              // ignore
+            }
+            showToast(reason, 'info');
           } else {
             showToast('Business created! Your 7-day free trial is now active.', 'success');
           }
@@ -576,6 +583,7 @@ export const BusinessOnboardingWizard: React.FC = () => {
         businessType?: BusinessType;
         phone?: string;
         recoveryReason?: string;
+        recoveryError?: SaveErrorState;
       }) : null;
     } catch {
       return null;
@@ -592,7 +600,7 @@ export const BusinessOnboardingWizard: React.FC = () => {
   const [logoUrl, setLogoUrl] = useState('');
   const [loading, setLoading] = useState(false);
   const [recoveryNotice, setRecoveryNotice] = useState(draft?.recoveryReason || '');
-  const [wizardError, setWizardError] = useState<SaveErrorState | null>(null);
+  const [wizardError, setWizardError] = useState<SaveErrorState | null>(draft?.recoveryError || null);
 
   const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -638,6 +646,7 @@ export const BusinessOnboardingWizard: React.FC = () => {
 
     setLoading(true);
     try {
+      await user.getIdToken(true);
       await createBusinessOnboarding({
         ownerUid: user.uid,
         ownerName: ownerName.trim(),

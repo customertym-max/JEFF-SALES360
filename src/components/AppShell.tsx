@@ -146,7 +146,6 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
   const [activeTab, setActiveTab] = useState<string>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
-  const [onboardingDismissedLocal, setOnboardingDismissedLocal] = useState(false);
   const [openCsvOnInventory, setOpenCsvOnInventory] = useState(false);
   const [reportDeepLink, setReportDeepLink] = useState<{
     report: ReportId;
@@ -461,25 +460,8 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
     [products, services, kinyoziServices, activeBranchId]
   );
 
-  // Auto-open first-run onboarding once per session if owner has not completed or dismissed setup
-  useEffect(() => {
-    if (
-      !business ||
-      member?.role !== 'owner' ||
-      adminViewBusinessId ||
-      onboardingDismissedLocal ||
-      business.settings.onboardingDismissed
-    ) {
-      return;
-    }
-    const allComplete =
-      Boolean(business.settings.onboardingProfileConfirmed) &&
-      Boolean(business.settings.onboardingReceiptConfigured) &&
-      (Boolean(business.settings.onboardingCatalogStarted) || hasCatalogItems);
-    if (!allComplete) {
-      setOnboardingOpen(true);
-    }
-  }, [business, member?.role, adminViewBusinessId, onboardingDismissedLocal, hasCatalogItems]);
+  // Keep onboarding modal non-blocking on first entry: new owners enter Dashboard directly
+  // and can launch OnboardingModal anytime from the Dashboard checklist or Settings.
 
   const canViewSalesHistory =
     permissions.makeSales || permissions.viewReports || isManagerOrOwner;
@@ -1517,12 +1499,10 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
       <OnboardingModal
         open={onboardingOpen}
         onClose={() => {
-          setOnboardingDismissedLocal(true);
           setOnboardingOpen(false);
         }}
         hasCatalogItems={hasCatalogItems}
         onOpenInventoryImport={() => {
-          setOnboardingDismissedLocal(true);
           setOnboardingOpen(false);
           setOpenCsvOnInventory(true);
           setActiveTab('inventory');

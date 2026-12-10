@@ -1,8 +1,12 @@
 import { initializeApp, getApps, FirebaseApp } from 'firebase/app';
 import {
-  getAuth,
+  Auth,
   browserLocalPersistence,
-  setPersistence,
+  browserPopupRedirectResolver,
+  browserSessionPersistence,
+  getAuth,
+  initializeAuth,
+  inMemoryPersistence,
 } from 'firebase/auth';
 import {
   initializeFirestore,
@@ -62,13 +66,26 @@ function createDb(firebaseApp: FirebaseApp): Firestore {
   }
 }
 
-export const db: Firestore = createDb(app);
-export const auth = getAuth(app);
+function createAuth(firebaseApp: FirebaseApp): Auth {
+  if (typeof window === 'undefined') {
+    return getAuth(firebaseApp);
+  }
+  try {
+    return initializeAuth(firebaseApp, {
+      popupRedirectResolver: browserPopupRedirectResolver,
+      persistence: [
+        browserLocalPersistence,
+        browserSessionPersistence,
+        inMemoryPersistence,
+      ],
+    });
+  } catch {
+    return getAuth(firebaseApp);
+  }
+}
 
-// Keep users signed in across refreshes and offline sessions
-setPersistence(auth, browserLocalPersistence).catch(() => {
-  // Handled silently if browser blocks IndexedDB storage
-});
+export const db: Firestore = createDb(app);
+export const auth: Auth = createAuth(app);
 
 export enum OperationType {
   CREATE = 'create',

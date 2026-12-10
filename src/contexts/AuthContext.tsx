@@ -25,10 +25,12 @@ import {
   db,
   extractFirestoreErrorCode,
   fetchServerTimeOffsetMs,
+  generateShortErrorCode,
   getServerAdjustedNowMs,
   getServerOffsetMs,
   handleFirestoreError,
   OperationType,
+  parseFirestoreErrorInfo,
 } from '../lib/firebase';
 import {
   Branch,
@@ -54,6 +56,7 @@ import {
 } from '../services/firestoreService';
 import { resolvePermissions } from '../utils/permissions';
 import { normalizeKenyanPhone } from '../utils/validation';
+import { buildRetryMessage } from '../utils/safeSave';
 import {
   CachedSubscriptionSnapshot,
   clampTimerDelayMs,
@@ -661,13 +664,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     const runSignup = async () => {
+      const cleanEmail = params.email.trim();
+      const cleanName = params.fullName.trim();
+      const cleanBizName = params.businessName.trim();
+
       if (typeof window !== 'undefined') {
         try {
           localStorage.setItem(
             ONBOARDING_DRAFT_KEY,
             JSON.stringify({
-              fullName: params.fullName.trim(),
-              businessName: params.businessName.trim(),
+              fullName: cleanName,
+              businessName: cleanBizName,
               businessType: params.businessType,
               phone: normalizedPhone,
               recoveryReason: '',
@@ -678,51 +685,151 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
       }
 
-      const cred = await createUserWithEmailAndPassword(auth, params.email.trim(), params.password);
+      let cred;
       try {
-        await updateProfile(cred.user, { displayName: params.fullName.trim() });
-        await createBusinessOnboarding({
+        cred = await createUserWithEmailAndPassword(auth, cleanEmail, params.password);
+      } catch (authErr) {
+        const authCode =
+          typeof authErr === 'object' && authErr !== null && 'code' in authErr
+            ? String((authErr as { code?: unknown }).code || '')
+            : '';
+        if (authCode !== 'auth/email-already-in-use') {
+          throw authErr;
+        }
+        // If an earlier signup created their Auth account but onboarding didn't finish,
+        // verify their password via sign-in and finish workspace creation directly.
+        try {
+          cred = await signInWithEmailAndPassword(auth, cleanEmail, params.password);
+          const existingSnap = await getDoc(doc(db, 'users', cred.user.uid));
+          if (existingSnap.exists() && existingSnap.data()?.businessId) {
+            const prof = existingSnap.data() as UserProfile;
+            setUserProfile(prof);
+            if (prof.activeBranchId) setActiveBranchState(prof.activeBranchId);
+            if (typeof window !== 'undefined') {
+              localStorage.removeItem(ONBOARDING_DRAFT_KEY);
+            }
+            return;
+          }
+        } catch {
+          throw authErr;
+        }
+      }
+
+      try {
+        if (cred.user.displayName !== cleanName) {
+          await updateProfile(cred.user, { displayName: cleanName });
+        }
+        await cred.user.getIdToken(true);
+
+        const onboardingPayload = {
           ownerUid: cred.user.uid,
-          ownerName: params.fullName.trim(),
-          ownerEmail: params.email.trim(),
+          ownerName: cleanName,
+          ownerEmail: cleanEmail,
           ownerPhone: normalizedPhone,
-          businessName: params.businessName.trim(),
+          businessName: cleanBizName,
           businessType: params.businessType,
           location: 'Kenya',
           kraPin: '',
           logoUrl: '',
           branchName: 'Main',
-        });
+        };
+
+        let result: { businessId: string; branchId: string } | null = null;
+        let onboardingErr: unknown;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            result = await createBusinessOnboarding(onboardingPayload);
+            break;
+          } catch (err) {
+            onboardingErr = err;
+            const parsed = parseFirestoreErrorInfo(err);
+            const code = parsed?.code || extractFirestoreErrorCode(err);
+            const transient =
+              code === 'permission-denied' ||
+              code === 'unavailable' ||
+              code === 'aborted' ||
+              String(err).toLowerCase().includes('deadline');
+            if (transient && attempt === 0) {
+              await new Promise((r) => setTimeout(r, 500));
+              await cred.user.getIdToken(true);
+              continue;
+            }
+            throw err;
+          }
+        }
+
+        if (!result) {
+          throw onboardingErr || new Error('Could not launch business workspace');
+        }
+
+        // Eagerly hydrate userProfile so AppRouter enters Dashboard directly without flashing onboarding
+        try {
+          const createdUserSnap = await getDoc(doc(db, 'users', cred.user.uid));
+          if (createdUserSnap.exists()) {
+            const createdProfile = createdUserSnap.data() as UserProfile;
+            setUserProfile(createdProfile);
+            if (createdProfile.activeBranchId) {
+              setActiveBranchState(createdProfile.activeBranchId);
+            }
+          }
+        } catch {
+          // onSnapshot listener will populate userProfile
+        }
+
         if (typeof window !== 'undefined') {
           localStorage.removeItem(ONBOARDING_DRAFT_KEY);
         }
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err || '');
+        const parsed = parseFirestoreErrorInfo(err);
+        const rawMsg = parsed?.error || (err instanceof Error ? err.message : String(err || ''));
+        const errCode = parsed?.code || extractFirestoreErrorCode(err);
         const safeUid = cred.user.uid.replace(/[^a-zA-Z0-9_-]/g, '');
         const candidateBizId = `biz_${safeUid.slice(0, 28)}`;
+        const refCode = (parsed?.refCode || generateShortErrorCode()).toUpperCase();
+
         void recordClientErrorLog({
           uid: cred.user.uid,
           role: 'owner',
           businessId: candidateBizId,
-          businessName: params.businessName.trim(),
+          businessName: cleanBizName,
           route: 'owner-signup-onboarding',
-          message: msg,
-          errorCode: extractFirestoreErrorCode(err),
+          message: rawMsg,
+          errorCode: errCode,
           operationType: OperationType.CREATE,
           path: `businesses/${candidateBizId}`,
+          shortRefCode: refCode,
         });
+
+        const isDuplicatePhone = rawMsg.toLowerCase().includes('already registered');
+        const recoveryError = isDuplicatePhone
+          ? {
+              kind: 'validation' as const,
+              message: 'This phone number is already registered. Enter a different phone number and tap Launch Business.',
+            }
+          : errCode === 'unavailable' || rawMsg.toLowerCase().includes('offline')
+          ? {
+              kind: 'offline' as const,
+              message: 'Connection issue or offline. Your information is still here — tap Launch Business to retry.',
+            }
+          : {
+              kind: 'system' as const,
+              refCode,
+              message: buildRetryMessage(refCode),
+            };
+
         if (typeof window !== 'undefined') {
           try {
             localStorage.setItem(
               ONBOARDING_DRAFT_KEY,
               JSON.stringify({
-                fullName: params.fullName.trim(),
-                businessName: params.businessName.trim(),
+                fullName: cleanName,
+                businessName: cleanBizName,
                 businessType: params.businessType,
                 phone: normalizedPhone,
-                recoveryReason: msg.includes('already registered')
+                recoveryReason: isDuplicatePhone
                   ? 'This phone number is already registered. Enter a different phone number below to launch your business.'
                   : 'Your login was created! Tap Launch Business below to finish setting up your workspace.',
+                recoveryError,
               })
             );
           } catch {
@@ -733,8 +840,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         try {
           await upsertUserProfile({
             uid: cred.user.uid,
-            email: normalizeEmail(params.email),
-            name: params.fullName.trim(),
+            email: normalizeEmail(cleanEmail),
+            name: cleanName,
             phone: normalizedPhone,
           });
         } catch {
@@ -811,6 +918,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const reloadContext = async () => {
     if (auth.currentUser) {
       await loadUserAndAdminState(auth.currentUser);
+      try {
+        const snap = await getDoc(doc(db, 'users', auth.currentUser.uid));
+        if (snap.exists()) {
+          const data = snap.data() as UserProfile;
+          setUserProfile(data);
+          if (data.activeBranchId) {
+            setActiveBranchState(data.activeBranchId);
+          }
+        }
+      } catch {
+        // onSnapshot will still sync
+      }
     }
   };
 

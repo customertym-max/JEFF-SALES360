@@ -75,6 +75,20 @@ describe('subscription evaluation & Phase C lock helpers', () => {
     expect(trialEval.effectiveStatus).toBe('trial');
     expect(trialEval.isTrial).toBe(true);
     expect(trialEval.daysLeft).toBe(5);
+
+    const freshOnboardingTrial = evaluateSubscriptionState({
+      subscription: makeSub({
+        status: 'trial',
+        trialEndsAt: ts(NOW + 7 * DAY_MS - 120_000),
+        currentPeriodEnd: ts(NOW + 7 * DAY_MS - 120_000),
+      }),
+      nowMs: NOW,
+      isOnline: true,
+      offlineGraceHours: 48,
+    });
+    expect(freshOnboardingTrial.isLocked).toBe(false);
+    expect(freshOnboardingTrial.effectiveStatus).toBe('trial');
+    expect(freshOnboardingTrial.daysLeft).toBe(7);
   });
 
   it('locks immediately at exact expiry boundary (nowMs === expiryMs) when online', () => {

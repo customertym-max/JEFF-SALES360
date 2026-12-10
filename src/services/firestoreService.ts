@@ -609,39 +609,49 @@ export async function createBusinessOnboarding(params: {
   const safeUid = params.ownerUid.replace(/[^a-zA-Z0-9_-]/g, '');
   const businessId = `biz_${safeUid.slice(0, 28)}`;
   const branchId = `br_${safeUid.slice(0, 16)}_main`;
+  const cleanEmail = normalizeEmail(params.ownerEmail).slice(0, 200);
+  const cleanOwnerName = (params.ownerName.trim() || 'Owner').slice(0, 120);
+  const cleanBusinessName = params.businessName.trim().slice(0, 150);
+  const cleanLocation = (params.location.trim() || 'Kenya').slice(0, 200);
+  const cleanBranchName = (params.branchName.trim() || 'Main').slice(0, 120);
 
-  // Idempotent recovery: if business already exists for this owner, ensure user profile points to it cleanly
+  // Idempotent recovery: check membership doc first (members/{uid} get rule never denies on missing doc)
   try {
-    const existingBizSnap = await getDoc(doc(db, 'businesses', businessId));
-    if (existingBizSnap.exists() && existingBizSnap.data()?.ownerUid === params.ownerUid) {
-      const branchesSnap = await getDocs(
-        query(collection(db, 'businesses', businessId, 'branches'), limit(1))
-      );
-      const existingBranchId = branchesSnap.docs[0]?.id || branchId;
-      await upsertUserProfile({
-        uid: params.ownerUid,
-        email: normalizeEmail(params.ownerEmail),
-        name: params.ownerName,
-        phone: normalizedPhone,
-        businessId,
-        activeBranchId: existingBranchId,
-      });
-      return { businessId, branchId: existingBranchId };
+    const existingMemberSnap = await getDoc(doc(db, 'businesses', businessId, 'members', params.ownerUid));
+    if (existingMemberSnap.exists()) {
+      const existingBizSnap = await getDoc(doc(db, 'businesses', businessId));
+      if (existingBizSnap.exists() && existingBizSnap.data()?.ownerUid === params.ownerUid) {
+        const branchesSnap = await getDocs(
+          query(collection(db, 'businesses', businessId, 'branches'), limit(1))
+        );
+        const existingBranchId = branchesSnap.docs[0]?.id || branchId;
+        await upsertUserProfile({
+          uid: params.ownerUid,
+          email: cleanEmail,
+          name: cleanOwnerName,
+          phone: normalizedPhone,
+          businessId,
+          activeBranchId: existingBranchId,
+        });
+        return { businessId, branchId: existingBranchId };
+      }
     }
   } catch {
     // Proceed to standard creation path if check failed
   }
 
-  // Enforce unique phone across DIFFERENT accounts; allow same-UID retry
+  // Enforce unique phone across DIFFERENT accounts; allow same-UID retry without redundant overwrite
   const phoneRef = doc(db, 'phoneIndex', normalizedPhone);
   const existingPhone = await getDoc(phoneRef);
   if (existingPhone.exists() && existingPhone.data()?.uid !== params.ownerUid) {
     throw new Error('This phone number is already registered');
   }
+  const phoneAlreadyClaimedByOwner =
+    existingPhone.exists() && existingPhone.data()?.uid === params.ownerUid;
 
   const serverNowMs = await estimateServerNowMs();
-  // Subtract 30s buffer so client clock skew never exceeds server request.time + 7 days
-  const trialEndMs = serverNowMs + 7 * 24 * 60 * 60 * 1000 - 30000;
+  // Subtract 2-minute buffer so minor client/server clock skew never exceeds request.time + 7d while keeping daysLeft = 7
+  const trialEndMs = serverNowMs + 7 * 24 * 60 * 60 * 1000 - 120000;
   const trialEndsAt = Timestamp.fromMillis(trialEndMs);
   const nowTs = Timestamp.fromMillis(serverNowMs);
 
@@ -650,17 +660,17 @@ export async function createBusinessOnboarding(params: {
   const memberRef = doc(db, 'businesses', businessId, 'members', params.ownerUid);
   const branchRef = doc(db, 'businesses', businessId, 'branches', branchId);
   const userRef = doc(db, 'users', params.ownerUid);
-  const userSnap = await getDoc(userRef);
 
   const commitOnboardingBatch = async () => {
+    const userSnap = await getDoc(userRef);
     const batch = writeBatch(db);
     batch.set(businessRef, {
       id: businessId,
-      name: params.businessName.slice(0, 150),
+      name: cleanBusinessName,
       type: params.businessType,
-      location: (params.location || 'Kenya').slice(0, 200),
+      location: cleanLocation,
       phone: normalizedPhone,
-      email: normalizeEmail(params.ownerEmail).slice(0, 200),
+      email: cleanEmail,
       kraPin: (params.kraPin || '').slice(0, 30),
       logoUrl: (params.logoUrl || '').slice(0, 150000),
       ownerUid: params.ownerUid,
@@ -684,8 +694,8 @@ export async function createBusinessOnboarding(params: {
     batch.set(memberRef, {
       uid: params.ownerUid,
       businessId,
-      name: params.ownerName.slice(0, 120),
-      email: normalizeEmail(params.ownerEmail).slice(0, 200),
+      name: cleanOwnerName,
+      email: cleanEmail,
       phone: normalizedPhone,
       role: 'owner',
       active: true,
@@ -698,8 +708,8 @@ export async function createBusinessOnboarding(params: {
     batch.set(branchRef, {
       id: branchId,
       businessId,
-      name: (params.branchName || 'Main').slice(0, 120),
-      location: (params.location || 'Kenya').slice(0, 200),
+      name: cleanBranchName,
+      location: cleanLocation,
       phone: normalizedPhone,
       isMain: true,
       active: true,
@@ -707,18 +717,20 @@ export async function createBusinessOnboarding(params: {
       updatedAt: serverTimestamp(),
     });
 
-    batch.set(phoneRef, {
-      phone: normalizedPhone,
-      businessId,
-      uid: params.ownerUid,
-      createdAt: serverTimestamp(),
-    });
+    if (!phoneAlreadyClaimedByOwner) {
+      batch.set(phoneRef, {
+        phone: normalizedPhone,
+        businessId,
+        uid: params.ownerUid,
+        createdAt: serverTimestamp(),
+      });
+    }
 
     if (!userSnap.exists()) {
       batch.set(userRef, {
         uid: params.ownerUid,
-        email: normalizeEmail(params.ownerEmail).slice(0, 200),
-        name: params.ownerName.slice(0, 120),
+        email: cleanEmail,
+        name: cleanOwnerName,
         phone: normalizedPhone,
         businessId,
         activeBranchId: branchId,
@@ -728,7 +740,7 @@ export async function createBusinessOnboarding(params: {
       });
     } else {
       batch.update(userRef, {
-        name: params.ownerName.slice(0, 120),
+        name: cleanOwnerName,
         phone: normalizedPhone,
         businessId,
         activeBranchId: branchId,
