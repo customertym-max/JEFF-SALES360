@@ -113,7 +113,13 @@ export const AuthScreen: React.FC<{
             password: parsed.data.password,
           });
           resetRateLimit(rateKey);
-          showToast('Business created! Your 7-day free trial is now active.', 'success');
+          const pendingDraft =
+            typeof window !== 'undefined' ? localStorage.getItem(ONBOARDING_DRAFT_KEY) : null;
+          if (pendingDraft) {
+            showToast('Login created! Tap Launch Business below to finish setup.', 'info');
+          } else {
+            showToast('Business created! Your 7-day free trial is now active.', 'success');
+          }
         } else {
           const parsed = staffSignupSchema.safeParse({
             fullName,

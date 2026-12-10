@@ -112,6 +112,7 @@ export const DashboardPage: React.FC<{
     daysLeft,
     isTrial,
     permissions,
+    isReadOnlyInspect,
     adminViewBusinessId,
   } = useAuth();
   const { showToast } = useToast();
@@ -368,7 +369,7 @@ export const DashboardPage: React.FC<{
   ]);
 
   const handleDismissChecklist = async () => {
-    if (!business || !user || dismissingChecklist) return;
+    if (!business || !user || dismissingChecklist || isReadOnlyInspect) return;
     setDismissingChecklist(true);
     setSaveError(null);
     setLastRetryAction('dismiss');
@@ -404,7 +405,7 @@ export const DashboardPage: React.FC<{
   };
 
   const handleClockToggle = async () => {
-    if (!business || !user || !activeBranchId || clocking) return;
+    if (!business || !user || !activeBranchId || clocking || isReadOnlyInspect) return;
     setClocking(true);
     setSaveError(null);
     setLastRetryAction('clock');
@@ -530,27 +531,29 @@ export const DashboardPage: React.FC<{
             </div>
           )}
 
-          <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 flex flex-col justify-between">
-            <div className="flex items-center justify-between text-xs font-medium text-slate-500">
-              <span>Attendance Clock</span>
-              <Clock className="w-4 h-4 text-green-600" />
+          {!isReadOnlyInspect && (
+            <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 flex flex-col justify-between">
+              <div className="flex items-center justify-between text-xs font-medium text-slate-500">
+                <span>Attendance Clock</span>
+                <Clock className="w-4 h-4 text-green-600" />
+              </div>
+              <div className="mt-3">
+                <button
+                  type="button"
+                  onClick={() => void handleClockToggle()}
+                  disabled={clocking}
+                  className={`w-full inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-2.5 text-xs font-semibold min-h-[42px] disabled:opacity-60 ${
+                    myOpenAttendance
+                      ? 'bg-amber-600 hover:bg-amber-700 text-white'
+                      : 'bg-green-600 hover:bg-green-700 text-white'
+                  }`}
+                >
+                  {clocking ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Clock className="w-3.5 h-3.5" />}
+                  {myOpenAttendance ? 'Clock Out Attendance' : 'Clock In Today'}
+                </button>
+              </div>
             </div>
-            <div className="mt-3">
-              <button
-                type="button"
-                onClick={() => void handleClockToggle()}
-                disabled={clocking}
-                className={`w-full inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-2.5 text-xs font-semibold min-h-[42px] disabled:opacity-60 ${
-                  myOpenAttendance
-                    ? 'bg-amber-600 hover:bg-amber-700 text-white'
-                    : 'bg-green-600 hover:bg-green-700 text-white'
-                }`}
-              >
-                {clocking ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Clock className="w-3.5 h-3.5" />}
-                {myOpenAttendance ? 'Clock Out Attendance' : 'Clock In Today'}
-              </button>
-            </div>
-          </div>
+          )}
         </div>
 
         {/* Attendant Permissions List */}
@@ -1172,18 +1175,20 @@ export const DashboardPage: React.FC<{
               </span>
               <ArrowUpRight className="w-4 h-4 text-slate-400" />
             </button>
-            <button
-              type="button"
-              onClick={() => void handleClockToggle()}
-              disabled={clocking}
-              className="flex items-center justify-between rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-3 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 min-h-[44px]"
-            >
-              <span className="inline-flex items-center gap-2">
-                <Clock className="w-4 h-4 text-green-600" />
-                {myOpenAttendance ? 'Clock Out My Attendance' : 'Clock In Today'}
-              </span>
-              {clocking ? <Loader2 className="w-4 h-4 animate-spin" /> : <ArrowUpRight className="w-4 h-4 text-slate-400" />}
-            </button>
+            {!isReadOnlyInspect && (
+              <button
+                type="button"
+                onClick={() => void handleClockToggle()}
+                disabled={clocking}
+                className="flex items-center justify-between rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-3 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 min-h-[44px]"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Clock className="w-4 h-4 text-green-600" />
+                  {myOpenAttendance ? 'Clock Out My Attendance' : 'Clock In Today'}
+                </span>
+                {clocking ? <Loader2 className="w-4 h-4 animate-spin" /> : <ArrowUpRight className="w-4 h-4 text-slate-400" />}
+              </button>
+            )}
             {onOpenReport && (
               <button
                 type="button"

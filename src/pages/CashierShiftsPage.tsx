@@ -23,7 +23,7 @@ export const CashierShiftsPage: React.FC<{
   shifts: CashierShift[];
   sales: Sale[];
 }> = ({ shifts, sales }) => {
-  const { business, activeBranchId, user, member, adminViewBusinessId } = useAuth();
+  const { business, activeBranchId, user, member, adminViewBusinessId, isReadOnlyInspect } = useAuth();
   const { showToast } = useToast();
 
   const [openModal, setOpenModal] = useState(false);
@@ -104,7 +104,7 @@ export const CashierShiftsPage: React.FC<{
 
   const handleOpenShift = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!business || !user || !activeBranchId || saving) return;
+    if (isReadOnlyInspect || !business || !user || !activeBranchId || saving) return;
     setOpenError(null);
     const parsed = cashierShiftOpenSchema.safeParse({
       openingFloat,
@@ -149,7 +149,7 @@ export const CashierShiftsPage: React.FC<{
 
   const handleCloseShift = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!business || !closeModalShift || saving) return;
+    if (isReadOnlyInspect || !business || !closeModalShift || saving) return;
     setCloseError(null);
     const parsed = cashierShiftCloseSchema.safeParse({
       closingCashCount: closingCash,
@@ -220,7 +220,7 @@ export const CashierShiftsPage: React.FC<{
           </p>
         </div>
 
-        {!myOpenShift && (
+        {!myOpenShift && !isReadOnlyInspect && (
           <button
             type="button"
             onClick={() => setOpenModal(true)}
@@ -250,18 +250,20 @@ export const CashierShiftsPage: React.FC<{
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={() => {
-                setCloseModalShift(myOpenShift);
-                setClosingCash(String(myLive.expectedCash));
-                setCloseNotes('');
-              }}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-blue-900 hover:bg-blue-800 text-white px-4 py-2.5 text-xs font-semibold min-h-[42px]"
-            >
-              <Lock className="w-4 h-4" />
-              Close Shift & Count Cash
-            </button>
+            {!isReadOnlyInspect && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCloseModalShift(myOpenShift);
+                  setClosingCash(String(myLive.expectedCash));
+                  setCloseNotes('');
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-blue-900 hover:bg-blue-800 text-white px-4 py-2.5 text-xs font-semibold min-h-[42px]"
+              >
+                <Lock className="w-4 h-4" />
+                Close Shift & Count Cash
+              </button>
+            )}
           </div>
 
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
@@ -307,14 +309,16 @@ export const CashierShiftsPage: React.FC<{
               Start a shift with your opening drawer float to automatically reconcile cash sales and variance at the end of the day.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => setOpenModal(true)}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-green-600 hover:bg-green-700 text-white px-4 py-2.5 text-xs font-semibold min-h-[42px]"
-          >
-            <PlayCircle className="w-4 h-4" />
-            Open First Cashier Shift
-          </button>
+          {!isReadOnlyInspect && (
+            <button
+              type="button"
+              onClick={() => setOpenModal(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-green-600 hover:bg-green-700 text-white px-4 py-2.5 text-xs font-semibold min-h-[42px]"
+            >
+              <PlayCircle className="w-4 h-4" />
+              Open First Cashier Shift
+            </button>
+          )}
         </div>
       ) : (
         <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
@@ -390,7 +394,7 @@ export const CashierShiftsPage: React.FC<{
                         )}
                       </td>
                       <td className="py-3 px-4 text-right">
-                        {s.status === 'open' && (s.cashierUid === user?.uid || isManagerOrOwner) && (
+                        {s.status === 'open' && !isReadOnlyInspect && (s.cashierUid === user?.uid || isManagerOrOwner) && (
                           <button
                             type="button"
                             onClick={() => {

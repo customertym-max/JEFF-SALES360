@@ -39,7 +39,7 @@ const KINYOZI_SERVICE_CATEGORIES = [
 export const KinyoziServicesPage: React.FC<{
   services: KinyoziService[];
 }> = ({ services }) => {
-  const { business, user, member, permissions, adminViewBusinessId } = useAuth();
+  const { business, user, member, permissions, isReadOnlyInspect } = useAuth();
   const { showToast } = useToast();
 
   const [search, setSearch] = useState('');
@@ -78,10 +78,10 @@ export const KinyoziServicesPage: React.FC<{
   const [archiveError, setArchiveError] = useState<SaveErrorState | null>(null);
 
   const canManage =
-    member?.role === 'owner' ||
-    member?.role === 'manager' ||
-    Boolean(permissions.manageServices) ||
-    !!adminViewBusinessId;
+    !isReadOnlyInspect &&
+    (member?.role === 'owner' ||
+      member?.role === 'manager' ||
+      Boolean(permissions.manageServices));
 
   const activeServices = useMemo(() => services.filter((s) => s.active), [services]);
   const archivedCount = useMemo(() => services.filter((s) => !s.active).length, [services]);
@@ -116,6 +116,7 @@ export const KinyoziServicesPage: React.FC<{
   }, [activeServices]);
 
   const openNew = () => {
+    if (!canManage) return;
     setEditing(null);
     setName('');
     setCategory('Haircuts');
@@ -133,6 +134,7 @@ export const KinyoziServicesPage: React.FC<{
   };
 
   const openEdit = (srv: KinyoziService) => {
+    if (!canManage) return;
     setEditing(srv);
     setName(srv.name);
     setCategory(srv.category);
@@ -194,7 +196,7 @@ export const KinyoziServicesPage: React.FC<{
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!business || !user || saving) return;
+    if (!business || !user || saving || !canManage) return;
     const parsed = kinyoziServiceSchema.safeParse({
       name,
       category,
@@ -253,7 +255,7 @@ export const KinyoziServicesPage: React.FC<{
   };
 
   const handleConfirmArchive = async () => {
-    if (!business || !user || !archiveTarget || archiving) return;
+    if (!business || !user || !archiveTarget || archiving || !canManage) return;
     setArchiving(true);
     setArchiveError(null);
     try {
@@ -328,7 +330,7 @@ export const KinyoziServicesPage: React.FC<{
   };
 
   const handleSeedDefaults = async () => {
-    if (!business || !user || seeding) return;
+    if (!business || !user || seeding || !canManage) return;
     setSeeding(true);
     setSeedError(null);
     try {

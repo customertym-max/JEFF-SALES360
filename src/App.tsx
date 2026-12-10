@@ -100,15 +100,8 @@ const AppRouter: React.FC = () => {
     }
   }
 
-  // Explicit /admin route for verified super admin
-  if (adminRoute && !adminViewBusinessId) {
-    if (isSuperAdmin) {
-      return (
-        <Suspense fallback={<AdminLoader />}>
-          <LazySuperAdminPage onBackToApp={() => navigateAdmin(false)} />
-        </Suspense>
-      );
-    }
+  // Explicit /admin route for verified super admin only
+  if (adminRoute && !adminViewBusinessId && isSuperAdmin) {
     return (
       <Suspense fallback={<AdminLoader />}>
         <LazySuperAdminPage onBackToApp={() => navigateAdmin(false)} />

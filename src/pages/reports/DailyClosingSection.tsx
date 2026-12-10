@@ -28,8 +28,11 @@ export const DailyClosingSection: React.FC<{
   expenses: Expense[];
   debtPayments: DebtPayment[];
 }> = ({ ctx, products, expenses, debtPayments }) => {
-  const { user, member, permissions, adminViewBusinessId } = useAuth();
+  const { user, member, permissions, isReadOnlyInspect } = useAuth();
   const { showToast } = useToast();
+  const canSaveClosing =
+    !isReadOnlyInspect &&
+    (member?.role === 'owner' || member?.role === 'manager' || permissions.viewReports);
 
   const defaultBranchId =
     ctx.selectedBranchId !== 'ALL'
@@ -228,7 +231,7 @@ export const DailyClosingSection: React.FC<{
   });
 
   const handleSaveClosing = async () => {
-    if (!user || !closingBranchId || saving) return;
+    if (!user || !closingBranchId || saving || !canSaveClosing) return;
     setSaving(true);
     setSaveError(null);
     const reportId = `${closingBranchId}_${closingDate.replace(/-/g, '')}`;
@@ -243,11 +246,7 @@ export const DailyClosingSection: React.FC<{
     } catch (err) {
       const errState = await handleSaveFailure({
         err,
-        uiAllowed:
-          member?.role === 'owner' ||
-          member?.role === 'manager' ||
-          !!adminViewBusinessId ||
-          permissions.viewReports,
+        uiAllowed: canSaveClosing,
         actionLabel: 'save daily closing reports',
         requiredPermission: 'viewReports',
         route: 'reports-daily-closing',
@@ -464,15 +463,17 @@ export const DailyClosingSection: React.FC<{
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 pt-2">
-                  <button
-                    type="button"
-                    disabled={saving || !closingBranchId}
-                    onClick={() => void handleSaveClosing()}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-blue-900 hover:bg-blue-800 text-white px-4 py-2.5 text-xs font-semibold min-h-[42px] disabled:opacity-60"
-                  >
-                    {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
-                    {existingReport ? 'Update Closing Report' : 'Save Closing Report'}
-                  </button>
+                  {canSaveClosing && (
+                    <button
+                      type="button"
+                      disabled={saving || !closingBranchId}
+                      onClick={() => void handleSaveClosing()}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-blue-900 hover:bg-blue-800 text-white px-4 py-2.5 text-xs font-semibold min-h-[42px] disabled:opacity-60"
+                    >
+                      {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
+                      {existingReport ? 'Update Closing Report' : 'Save Closing Report'}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => exportDailyClosingReportPDF(buildReportObject(), ctx.business)}

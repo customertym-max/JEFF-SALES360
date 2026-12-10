@@ -22,9 +22,16 @@ import { submitMpesaPayment } from '../services/firestoreService';
 import { formatKES, MONTHLY_PRICE_KES, MPESA_PAY_NUMBER, SubscriptionPayment } from '../types';
 
 export const SubscriptionPayScreen: React.FC<{ fullScreenLock?: boolean }> = ({ fullScreenLock = false }) => {
-  const { user, business, subscription, lockReason, logout, daysLeft, isTrial } = useAuth();
+  const { user, business, member, subscription, lockReason, lockType, supportPhone, isReadOnlyInspect, logout, daysLeft, isTrial } = useAuth();
   const { isOnline } = useOnlineStatus();
   const { showToast } = useToast();
+
+  const isManagerOrOwner = member?.role === 'owner' || member?.role === 'manager';
+  const contactNumber = supportPhone || MPESA_PAY_NUMBER;
+  const expiredDateText =
+    (isTrial ? subscription?.trialEndsAt : subscription?.currentPeriodEnd)
+      ?.toDate?.()
+      .toLocaleDateString('en-KE') || '';
 
   const [mpesaCode, setMpesaCode] = useState('');
   const [phoneUsed, setPhoneUsed] = useState(business?.phone || '');
@@ -119,6 +126,7 @@ export const SubscriptionPayScreen: React.FC<{ fullScreenLock?: boolean }> = ({ 
   };
 
   const pendingPayment = payments.find((p) => p.status === 'pending');
+  const isManualSuspended = fullScreenLock && lockType === 'manual';
 
   return (
     <div className={fullScreenLock ? 'min-h-screen bg-slate-100 dark:bg-slate-950 py-8 px-4 sm:px-6' : 'space-y-6'}>
@@ -130,12 +138,24 @@ export const SubscriptionPayScreen: React.FC<{ fullScreenLock?: boolean }> = ({ 
                 <Lock className="w-6 h-6" />
               </div>
               <div>
-                <h1 className="text-xl font-bold">Subscription Expired — Account Locked</h1>
+                <h1 className="text-xl font-bold">
+                  {isManualSuspended ? 'Account Suspended' : 'Subscription Expired — Account Locked'}
+                </h1>
                 <p className="text-sm text-red-100 mt-1">
-                  {lockReason || 'Your business subscription has expired. Pay KES 1,000 via M-Pesa to unlock immediately upon approval.'}
+                  {isManualSuspended
+                    ? `Your account has been suspended. Please contact support on ${contactNumber}.`
+                    : !isManagerOrOwner
+                    ? `Your business subscription has expired. Ask the owner to pay KES 1,000 to ${MPESA_PAY_NUMBER} and submit the M-Pesa code.`
+                    : lockReason || 'Your business subscription has expired. Pay KES 1,000 via M-Pesa to unlock immediately upon approval.'}
                 </p>
+                {isManualSuspended && subscription?.lockReason && (
+                  <p className="text-xs text-red-100 mt-1.5">
+                    Reason: <strong>{subscription.lockReason}</strong>
+                  </p>
+                )}
                 <p className="text-xs text-red-200 mt-2">
-                  Business: <strong>{business?.name}</strong> · All your business records are safely preserved.
+                  Business: <strong>{business?.name}</strong>
+                  {!isManualSuspended && expiredDateText ? ` · Expired: ${expiredDateText}` : ''} · All your business records are safely preserved.
                 </p>
               </div>
             </div>
@@ -149,6 +169,36 @@ export const SubscriptionPayScreen: React.FC<{ fullScreenLock?: boolean }> = ({ 
           </div>
         )}
 
+        {isManualSuspended ? (
+          <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-3">
+            <h2 className="text-base font-bold text-slate-900 dark:text-white">Support Contact</h2>
+            <p className="text-sm text-slate-600 dark:text-slate-300">
+              Your account has been suspended. Please contact support on{' '}
+              <strong className="font-mono text-slate-900 dark:text-white">{contactNumber}</strong>.
+            </p>
+            <p className="text-xs text-slate-500">
+              Your business records remain safe and will be restored immediately once support unlocks your workspace.
+            </p>
+          </div>
+        ) : fullScreenLock && !isManagerOrOwner ? (
+          <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+            <h2 className="text-base font-bold text-slate-900 dark:text-white">Subscription Renewal Required</h2>
+            <p className="text-sm text-slate-600 dark:text-slate-300">
+              Your business subscription has expired. Ask the owner to pay KES 1,000 to{' '}
+              <strong className="font-mono">{MPESA_PAY_NUMBER}</strong> and submit the M-Pesa code.
+            </p>
+            {pendingPayment && (
+              <div className="rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 p-3.5 flex items-start gap-3">
+                <Clock className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                <div className="text-xs text-amber-900 dark:text-amber-200">
+                  <strong>Pending Verification:</strong> Code{' '}
+                  <span className="font-mono font-bold">{pendingPayment.mpesaTransactionCode}</span> (
+                  {formatKES(pendingPayment.amount)}) has been submitted and is awaiting approval.
+                </div>
+              </div>
+            )}
+          </div>
+        ) : (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           {/* M-Pesa Instructions & Current Status */}
           <div className="lg:col-span-5 space-y-4">
@@ -289,11 +339,11 @@ export const SubscriptionPayScreen: React.FC<{ fullScreenLock?: boolean }> = ({ 
 
                 <button
                   type="submit"
-                  disabled={submitting || !isOnline}
+                  disabled={submitting || !isOnline || isReadOnlyInspect}
                   className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl bg-green-600 hover:bg-green-700 text-white px-6 py-3 text-sm font-semibold min-h-[46px] disabled:opacity-60"
                 >
                   {submitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
-                  {submitting ? 'Submitting...' : 'Submit M-Pesa Code'}
+                  {isReadOnlyInspect ? 'Read-Only Support View' : submitting ? 'Submitting...' : 'Submit M-Pesa Code'}
                 </button>
               </form>
             </div>
@@ -344,6 +394,7 @@ export const SubscriptionPayScreen: React.FC<{ fullScreenLock?: boolean }> = ({ 
             </div>
           </div>
         </div>
+        )}
       </div>
     </div>
   );

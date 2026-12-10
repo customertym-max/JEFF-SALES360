@@ -1634,7 +1634,10 @@ service cloud.firestore {
     // MULTI-TENANT BUSINESSES & SUBCOLLECTIONS
     // =========================================================================
     match /businesses/{businessId} {
-      allow get: if isSuperAdmin() || (isValidId(businessId) && isBusinessMember(businessId));
+      allow get: if isSuperAdmin() || (isValidId(businessId) && (
+        isBusinessMember(businessId) ||
+        (isSignedIn() && resource != null && existing().ownerUid == request.auth.uid)
+      ));
       allow list: if isSuperAdmin() || (isSignedIn() && existing().ownerUid == request.auth.uid);
       allow create: if isSignedIn() && isValidId(businessId) && isValidBusiness(incoming()) &&
         incoming().id == businessId &&
@@ -1699,8 +1702,7 @@ service cloud.firestore {
               incoming().manualLocked == false &&
               incoming().updatedBy == request.auth.uid &&
               incoming().currentPeriodEnd == incoming().trialEndsAt &&
-              incoming().trialEndsAt <= request.time + duration.value(7, 'd') + duration.value(15, 'm') &&
-              incoming().trialEndsAt >= request.time + duration.value(6, 'd') - duration.value(15, 'm')
+              incoming().trialEndsAt <= request.time + duration.value(7, 'd') + duration.value(15, 'm')
             )
           );
         allow update: if isSuperAdmin() && isValidId(subId) && subId == 'current' &&

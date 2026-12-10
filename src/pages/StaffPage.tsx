@@ -99,12 +99,23 @@ export const StaffPage: React.FC<{
   branchSchedules = [],
   payrollNotes = [],
 }) => {
-  const { business, branches, activeBranchId, user, member, permissions } = useAuth();
+  const {
+    business,
+    branches,
+    activeBranchId,
+    user,
+    member,
+    permissions,
+    isReadOnlyInspect,
+    adminViewBusinessId,
+  } = useAuth();
   const { showToast } = useToast();
 
-  const isOwner = member?.role === 'owner';
-  const isManagerOrOwner = isOwner || member?.role === 'manager';
-  const canManageStaff = isManagerOrOwner || Boolean(permissions.manageStaff);
+  const isOwner = member?.role === 'owner' && !isReadOnlyInspect;
+  const isManagerOrOwner = isOwner || member?.role === 'manager' || !!adminViewBusinessId;
+  const canManageStaff =
+    !isReadOnlyInspect &&
+    (member?.role === 'owner' || member?.role === 'manager' || Boolean(permissions.manageStaff));
 
   const [tab, setTab] = useState<StaffTab>('staff');
 
@@ -190,6 +201,7 @@ export const StaffPage: React.FC<{
   };
 
   const openNewInvite = () => {
+    if (!canManageStaff) return;
     setEditing(null);
     setName('');
     setEmail('');
@@ -209,6 +221,7 @@ export const StaffPage: React.FC<{
   };
 
   const openEditStaff = (m: BusinessMember) => {
+    if (!canManageStaff) return;
     const hr = hrMap.get(m.uid);
     const resolved = resolvePermissions(m);
     const normalizedRole = m.role === 'manager' ? 'manager' : 'attendant';
@@ -352,7 +365,7 @@ export const StaffPage: React.FC<{
   };
 
   const handleConfirmToggleActive = async () => {
-    if (!business || !user || !deactivateTarget) return;
+    if (!business || !user || !deactivateTarget || !canManageStaff) return;
     const nextActive = !deactivateTarget.active;
     const uiAllowed = canManageStaff && (isOwner || deactivateTarget.role === 'attendant');
     try {
@@ -397,7 +410,7 @@ export const StaffPage: React.FC<{
   };
 
   const handleRevokeInvite = async (inv: StaffInvite) => {
-    if (!business || !user) return;
+    if (!business || !user || !canManageStaff) return;
     try {
       await revokeStaffInvite({
         businessId: business.id,
@@ -425,7 +438,7 @@ export const StaffPage: React.FC<{
   };
 
   const handleArchiveMember = async (m: BusinessMember) => {
-    if (!business || !user || m.role === 'owner' || m.uid === user.uid) return;
+    if (!business || !user || !isOwner || m.role === 'owner' || m.uid === user.uid) return;
     try {
       await removeStaffMember({
         businessId: business.id,
@@ -457,7 +470,7 @@ export const StaffPage: React.FC<{
   const myOpenShift = attendance.find((a) => a.uid === user?.uid && !a.clockOut && a.date === today);
 
   const handleClockToggle = async () => {
-    if (!business || !user || !activeBranchId) return;
+    if (!business || !user || !activeBranchId || isReadOnlyInspect) return;
     try {
       if (myOpenShift) {
         await clockOutStaff(business.id, myOpenShift.id);
@@ -489,7 +502,7 @@ export const StaffPage: React.FC<{
   };
 
   const submitCorrection = async () => {
-    if (!business || !user || !correctTarget) return;
+    if (!business || !user || !correctTarget || !canManageStaff) return;
     setCorrectionError(null);
     const isoIn = corrIn ? new Date(corrIn).toISOString() : '';
     const isoOut = corrOut ? new Date(corrOut).toISOString() : '';
@@ -587,7 +600,7 @@ export const StaffPage: React.FC<{
   }, [scheduleDraft, currentBranchScheduleDoc, members, scheduleBranchId]);
 
   const handleSaveSchedule = async () => {
-    if (!business || !user || !scheduleBranchId) return;
+    if (!business || !user || !scheduleBranchId || !canManageStaff) return;
     setSavingSchedule(true);
     try {
       await saveBranchSchedule({
@@ -656,7 +669,7 @@ export const StaffPage: React.FC<{
   }, [members, hrMap, attendance, payrollMonth, payrollNotes]);
 
   const submitPayrollNote = async () => {
-    if (!business || !user || !noteTarget) return;
+    if (!business || !user || !noteTarget || !canManageStaff) return;
     setNoteError(null);
     const parsed = payrollNoteSchema.safeParse({
       type: noteType,
@@ -709,7 +722,7 @@ export const StaffPage: React.FC<{
   };
 
   const handleConfirmPaySalary = async () => {
-    if (!business || !user || !paySalaryTarget) return;
+    if (!business || !user || !paySalaryTarget || !canManageStaff) return;
     try {
       await markPayrollPaid({
         businessId: business.id,
@@ -809,17 +822,19 @@ export const StaffPage: React.FC<{
         </div>
 
         <div className="flex items-center gap-2">
-          <button
-            onClick={() => void handleClockToggle()}
-            className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold min-h-[40px] ${
-              myOpenShift
-                ? 'bg-amber-600 hover:bg-amber-700 text-white'
-                : 'bg-green-600 hover:bg-green-700 text-white'
-            }`}
-          >
-            <Clock className="w-4 h-4" />
-            {myOpenShift ? 'Clock Out' : 'Clock In Shift'}
-          </button>
+          {!isReadOnlyInspect && (
+            <button
+              onClick={() => void handleClockToggle()}
+              className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold min-h-[40px] ${
+                myOpenShift
+                  ? 'bg-amber-600 hover:bg-amber-700 text-white'
+                  : 'bg-green-600 hover:bg-green-700 text-white'
+              }`}
+            >
+              <Clock className="w-4 h-4" />
+              {myOpenShift ? 'Clock Out' : 'Clock In Shift'}
+            </button>
+          )}
           {canManageStaff && (
             <button
               onClick={openNewInvite}
@@ -985,7 +1000,7 @@ export const StaffPage: React.FC<{
                           </span>
                         </td>
                         <td className="py-3 px-4 text-right">
-                          {inv.status === 'pending' && (
+                          {canManageStaff && inv.status === 'pending' && (
                             <button
                               onClick={() => void handleRevokeInvite(inv)}
                               className="inline-flex items-center gap-1 rounded-lg border border-red-200 dark:border-red-900 text-red-600 px-2.5 py-1.5 font-semibold"
@@ -1263,9 +1278,10 @@ export const StaffPage: React.FC<{
                               .map((n) => (
                                 <div key={n.id} className="inline-flex items-center gap-1.5 mr-2 text-[10px] text-slate-500">
                                   <span className="uppercase font-semibold">{n.type}:</span> {formatKES(n.amount)}
-                                  {!row.paidNote && business && user && (
+                                  {canManageStaff && !row.paidNote && business && user && (
                                     <button
                                       onClick={() => {
+                                        if (!canManageStaff) return;
                                         void deletePayrollNote(business.id, n.id).catch(async (err) => {
                                           const errState = await handleSaveFailure({
                                             err,
@@ -1307,7 +1323,7 @@ export const StaffPage: React.FC<{
                           <span className="inline-flex items-center gap-1 text-green-600 font-semibold">
                             <CheckCircle2 className="w-3.5 h-3.5" /> Paid ({formatKES(row.paidNote.amount)})
                           </span>
-                        ) : (
+                        ) : canManageStaff ? (
                           <div className="inline-flex items-center gap-1.5">
                             <button
                               onClick={() => {
@@ -1329,6 +1345,8 @@ export const StaffPage: React.FC<{
                               </button>
                             )}
                           </div>
+                        ) : (
+                          <span className="text-slate-400">Pending</span>
                         )}
                       </td>
                     </tr>

@@ -139,8 +139,16 @@ export const CyberStationsPage: React.FC<{
   vouchers,
   onNavigate,
 }) => {
-  const { business, branches, activeBranchId, user, member, permissions, adminViewBusinessId } =
-    useAuth();
+  const {
+    business,
+    branches,
+    activeBranchId,
+    user,
+    member,
+    permissions,
+    adminViewBusinessId,
+    isReadOnlyInspect,
+  } = useAuth();
   const { isSupported: wakeSupported, isActive: wakeActive, toggle: toggleWake } =
     useWakeLock('cyber-stations');
   const { showToast } = useToast();
@@ -236,12 +244,19 @@ export const CyberStationsPage: React.FC<{
 
   const isManagerOrOwner =
     member?.role === 'owner' || member?.role === 'manager' || !!adminViewBusinessId;
-  const canManageCyber = isManagerOrOwner || Boolean(permissions.manageCyber);
+  const isPrivilegedRole = member?.role === 'owner' || member?.role === 'manager';
+  const canViewManageStations = isManagerOrOwner || Boolean(permissions.manageCyber);
+  const canManageCyber =
+    !isReadOnlyInspect && (isPrivilegedRole || Boolean(permissions.manageCyber));
   const canRunSessions =
-    isManagerOrOwner || Boolean(permissions.runSessions) || Boolean(permissions.makeSales);
-  const canGiveDiscounts = isManagerOrOwner || Boolean(permissions.giveDiscounts);
-  const canVoid = isManagerOrOwner || Boolean(permissions.voidSales);
-  const canCollectMoney = isManagerOrOwner || Boolean(permissions.makeSales);
+    !isReadOnlyInspect &&
+    (isPrivilegedRole || Boolean(permissions.runSessions) || Boolean(permissions.makeSales));
+  const canGiveDiscounts =
+    !isReadOnlyInspect && (isPrivilegedRole || Boolean(permissions.giveDiscounts));
+  const canVoid =
+    !isReadOnlyInspect && (isPrivilegedRole || Boolean(permissions.voidSales));
+  const canCollectMoney =
+    !isReadOnlyInspect && (isPrivilegedRole || Boolean(permissions.makeSales));
   const walletEnabled = Boolean(business?.settings.cyberWalletEnabled);
 
   useEffect(() => {
@@ -386,6 +401,7 @@ export const CyberStationsPage: React.FC<{
   }, [customers, startCustSearch]);
 
   const openStartModal = (st: CyberStation) => {
+    if (!canRunSessions) return;
     setStartStation(st);
     setStartBillingMode('per_hour');
     setStartCustId('');
@@ -398,7 +414,7 @@ export const CyberStationsPage: React.FC<{
 
   const handleStartSession = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!business || !user || !startStation || starting) return;
+    if (!business || !user || !startStation || starting || !canRunSessions) return;
 
     let prepaidMinutes = 0;
     let prepaidAmount = 0;
@@ -541,7 +557,7 @@ export const CyberStationsPage: React.FC<{
   };
 
   const handlePause = async (session: CyberSession) => {
-    if (!business) return;
+    if (!business || !canRunSessions) return;
     setPageError(null);
     try {
       await pauseCyberSession({ businessId: business.id, session });
@@ -565,7 +581,7 @@ export const CyberStationsPage: React.FC<{
   };
 
   const handleResume = async (session: CyberSession) => {
-    if (!business) return;
+    if (!business || !canRunSessions) return;
     setPageError(null);
     try {
       await resumeCyberSession({ businessId: business.id, session });
@@ -592,7 +608,7 @@ export const CyberStationsPage: React.FC<{
     station: CyberStation,
     nextStatus: CyberStationStatus
   ) => {
-    if (!business) return;
+    if (!business || (!canRunSessions && !canManageCyber)) return;
     setPageError(null);
     try {
       await setCyberStationStatus({
@@ -626,7 +642,7 @@ export const CyberStationsPage: React.FC<{
   );
 
   const handleAddServiceToSession = async (srv: CyberService) => {
-    if (!business || !extrasSession || extrasSaving) return;
+    if (!business || !extrasSession || extrasSaving || !canRunSessions) return;
     const prevServices: CyberSessionServiceItem[] = [...(extrasSession.services || [])];
     const idx = prevServices.findIndex((x) => x.serviceId === srv.id);
     if (idx >= 0) {
@@ -687,7 +703,7 @@ export const CyberStationsPage: React.FC<{
   };
 
   const handleAddProductToSession = async (prod: Product) => {
-    if (!business || !extrasSession || extrasSaving) return;
+    if (!business || !extrasSession || extrasSaving || !canRunSessions) return;
     const prevItems: SaleLineItem[] = [...(extrasSession.items || [])];
     const idx = prevItems.findIndex((x) => x.productId === prod.id);
     const currentQty = idx >= 0 ? prevItems[idx].qty : 0;
@@ -757,7 +773,7 @@ export const CyberStationsPage: React.FC<{
   };
 
   const handleRemoveExtra = async (kind: 'service' | 'item', index: number) => {
-    if (!business || !extrasSession || extrasSaving) return;
+    if (!business || !extrasSession || extrasSaving || !canRunSessions) return;
     const nextServices =
       kind === 'service'
         ? (extrasSession.services || []).filter((_, i) => i !== index)
@@ -811,7 +827,7 @@ export const CyberStationsPage: React.FC<{
 
   const handleConfirmTransfer = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!business || !transferSession || !transferTargetId || transferring) return;
+    if (!business || !transferSession || !transferTargetId || transferring || !canRunSessions) return;
     const target = freeTransferStations.find((st) => st.id === transferTargetId);
     if (!target) {
       showToast('Select a free station to transfer to.', 'error');
@@ -850,6 +866,7 @@ export const CyberStationsPage: React.FC<{
   };
 
   const openAdjustModal = (session: CyberSession) => {
+    if (!canGiveDiscounts) return;
     const m = computeSessionMetrics(session, business?.settings, nowMs);
     setAdjustTarget(session);
     setAdjTimeCost(String(m.timeCost));
@@ -860,7 +877,7 @@ export const CyberStationsPage: React.FC<{
 
   const handleSaveAdjust = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!business || !user || !adjustTarget || adjusting) return;
+    if (!business || !user || !adjustTarget || adjusting || !canGiveDiscounts) return;
     const parsed = sessionAdjustmentSchema.safeParse({ reason: adjReason });
     if (!parsed.success) {
       showToast(parsed.error.issues[0]?.message || 'Reason is required.', 'error');
@@ -902,6 +919,7 @@ export const CyberStationsPage: React.FC<{
   };
 
   const openStopSettlement = (session: CyberSession, isPendingSettle: boolean) => {
+    if (isPendingSettle ? !canCollectMoney : !canRunSessions) return;
     const m = computeSessionMetrics(session, business?.settings, nowMs);
     const total = isPendingSettle ? Number(session.totalCost || 0) : m.totalCost;
     setStopTarget({ session, isPendingSettle });
@@ -952,6 +970,7 @@ export const CyberStationsPage: React.FC<{
 
   const handleFinalizeSession = async (mode: 'paid' | 'pending_payment') => {
     if (!business || !user || !stopTarget || !stopMetrics || settling) return;
+    if (mode === 'pending_payment' && !canRunSessions) return;
     const { session, isPendingSettle } = stopTarget;
     const customer = payCustomerId ? customersMap.get(payCustomerId) || null : null;
 
@@ -1125,7 +1144,7 @@ export const CyberStationsPage: React.FC<{
 
   const handleConfirmVoid = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!business || !user || !voidTarget || voiding) return;
+    if (!business || !user || !voidTarget || voiding || !canVoid) return;
     if (voidReason.trim().length < 3) {
       showToast('Enter a clear reason for voiding this session.', 'error');
       return;
@@ -1167,6 +1186,7 @@ export const CyberStationsPage: React.FC<{
 
   // Manage Stations CRUD handlers
   const openAddStation = () => {
+    if (!canManageCyber) return;
     setEditingStation(null);
     setStName(`PC ${branchStations.length + 1}`);
     setStType('PC');
@@ -1179,6 +1199,7 @@ export const CyberStationsPage: React.FC<{
   };
 
   const openEditStation = (st: CyberStation) => {
+    if (!canManageCyber) return;
     setEditingStation(st);
     setStName(st.name);
     setStType(st.type || 'PC');
@@ -1192,7 +1213,7 @@ export const CyberStationsPage: React.FC<{
 
   const handleSaveStation = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!business || !activeBranchId || stSaving) return;
+    if (!business || !activeBranchId || stSaving || !canManageCyber) return;
     const parsed = cyberStationSchema.safeParse({
       name: stName,
       type: stType,
@@ -1248,7 +1269,7 @@ export const CyberStationsPage: React.FC<{
   };
 
   const handleToggleStationActive = async (st: CyberStation) => {
-    if (!business) return;
+    if (!business || !canManageCyber) return;
     if (st.status === 'in_use' || st.status === 'paused') {
       showToast('Stop or transfer the active session before deactivating.', 'error');
       return;
@@ -1283,7 +1304,7 @@ export const CyberStationsPage: React.FC<{
   };
 
   const handleMoveStation = async (index: number, dir: -1 | 1) => {
-    if (!business) return;
+    if (!business || !canManageCyber) return;
     const targetIdx = index + dir;
     if (targetIdx < 0 || targetIdx >= branchStations.length) return;
     const copy = [...branchStations];
@@ -1315,7 +1336,7 @@ export const CyberStationsPage: React.FC<{
 
   const handleBulkAddStations = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!business || !activeBranchId || bulkSaving) return;
+    if (!business || !activeBranchId || bulkSaving || !canManageCyber) return;
     const parsed = bulkCyberStationsSchema.safeParse({
       prefix: bulkPrefix,
       startNum: bulkStart,
@@ -1406,7 +1427,7 @@ export const CyberStationsPage: React.FC<{
               </span>
             )}
           </button>
-          {canManageCyber && (
+          {canViewManageStations && (
             <button
               type="button"
               onClick={() => setTab('manage')}
@@ -1678,7 +1699,7 @@ export const CyberStationsPage: React.FC<{
                             type="button"
                             disabled={!canRunSessions}
                             onClick={() => void handlePause(session)}
-                            className="inline-flex items-center justify-center gap-1 rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300 px-2.5 py-2 text-xs font-semibold min-h-[40px]"
+                            className="inline-flex items-center justify-center gap-1 rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300 px-2.5 py-2 text-xs font-semibold min-h-[40px] disabled:opacity-50"
                           >
                             <Pause className="w-3.5 h-3.5" /> Pause
                           </button>
@@ -1687,7 +1708,7 @@ export const CyberStationsPage: React.FC<{
                             type="button"
                             disabled={!canRunSessions}
                             onClick={() => void handleResume(session)}
-                            className="inline-flex items-center justify-center gap-1 rounded-xl bg-green-600 hover:bg-green-700 text-white px-2.5 py-2 text-xs font-semibold min-h-[40px]"
+                            className="inline-flex items-center justify-center gap-1 rounded-xl bg-green-600 hover:bg-green-700 text-white px-2.5 py-2 text-xs font-semibold min-h-[40px] disabled:opacity-50"
                           >
                             <Play className="w-3.5 h-3.5" /> Resume
                           </button>
@@ -1696,7 +1717,7 @@ export const CyberStationsPage: React.FC<{
                           type="button"
                           disabled={!canRunSessions}
                           onClick={() => openStopSettlement(session, false)}
-                          className="inline-flex items-center justify-center gap-1 rounded-xl bg-blue-900 hover:bg-blue-800 text-white px-2.5 py-2 text-xs font-semibold min-h-[40px]"
+                          className="inline-flex items-center justify-center gap-1 rounded-xl bg-blue-900 hover:bg-blue-800 text-white px-2.5 py-2 text-xs font-semibold min-h-[40px] disabled:opacity-50"
                         >
                           <Square className="w-3.5 h-3.5" /> Stop &amp; Pay
                         </button>
@@ -1704,10 +1725,11 @@ export const CyberStationsPage: React.FC<{
                           type="button"
                           disabled={!canRunSessions}
                           onClick={() => {
+                            if (!canRunSessions) return;
                             setExtrasSession(session);
                             setExtrasSearch('');
                           }}
-                          className="inline-flex items-center justify-center gap-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2 text-xs font-semibold min-h-[38px]"
+                          className="inline-flex items-center justify-center gap-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2 text-xs font-semibold min-h-[38px] disabled:opacity-50"
                         >
                           <ShoppingBag className="w-3.5 h-3.5 text-green-600" /> Add Item
                         </button>
@@ -1715,10 +1737,11 @@ export const CyberStationsPage: React.FC<{
                           type="button"
                           disabled={!canRunSessions}
                           onClick={() => {
+                            if (!canRunSessions) return;
                             setTransferSession(session);
                             setTransferTargetId('');
                           }}
-                          className="inline-flex items-center justify-center gap-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2 text-xs font-semibold min-h-[38px]"
+                          className="inline-flex items-center justify-center gap-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2 text-xs font-semibold min-h-[38px] disabled:opacity-50"
                         >
                           <ArrowRightLeft className="w-3.5 h-3.5 text-blue-900 dark:text-blue-400" /> Transfer
                         </button>
@@ -1744,35 +1767,37 @@ export const CyberStationsPage: React.FC<{
                             <Play className="w-4 h-4" /> Start Session
                           </button>
                         )}
-                        <div className="flex items-center gap-1.5">
-                          {st.status === 'free' && (
-                            <>
+                        {(canRunSessions || canManageCyber) && (
+                          <div className="flex items-center gap-1.5">
+                            {st.status === 'free' && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleToggleStationReserveOrOffline(st, 'reserved')}
+                                  className="flex-1 rounded-lg border border-slate-200 dark:border-slate-700 py-1.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300"
+                                >
+                                  Reserve
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleToggleStationReserveOrOffline(st, 'offline')}
+                                  className="flex-1 rounded-lg border border-slate-200 dark:border-slate-700 py-1.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300"
+                                >
+                                  Mark Offline
+                                </button>
+                              </>
+                            )}
+                            {(st.status === 'reserved' || st.status === 'offline') && (
                               <button
                                 type="button"
-                                onClick={() => void handleToggleStationReserveOrOffline(st, 'reserved')}
-                                className="flex-1 rounded-lg border border-slate-200 dark:border-slate-700 py-1.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300"
+                                onClick={() => void handleToggleStationReserveOrOffline(st, 'free')}
+                                className="flex-1 rounded-lg border border-green-200 dark:border-green-800 bg-green-50 dark:bg-green-950/30 py-1.5 text-[11px] font-semibold text-green-700 dark:text-green-300"
                               >
-                                Reserve
+                                Mark Free / Online
                               </button>
-                              <button
-                                type="button"
-                                onClick={() => void handleToggleStationReserveOrOffline(st, 'offline')}
-                                className="flex-1 rounded-lg border border-slate-200 dark:border-slate-700 py-1.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300"
-                              >
-                                Mark Offline
-                              </button>
-                            </>
-                          )}
-                          {(st.status === 'reserved' || st.status === 'offline') && (
-                            <button
-                              type="button"
-                              onClick={() => void handleToggleStationReserveOrOffline(st, 'free')}
-                              className="flex-1 rounded-lg border border-green-200 dark:border-green-800 bg-green-50 dark:bg-green-950/30 py-1.5 text-[11px] font-semibold text-green-700 dark:text-green-300"
-                            >
-                              Mark Free / Online
-                            </button>
-                          )}
-                        </div>
+                            )}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -1928,7 +1953,7 @@ export const CyberStationsPage: React.FC<{
       )}
 
       {/* MANAGE STATIONS TAB */}
-      {tab === 'manage' && canManageCyber && (
+      {tab === 'manage' && canViewManageStations && (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label className="inline-flex items-center gap-2 text-xs font-semibold">
@@ -1939,22 +1964,24 @@ export const CyberStationsPage: React.FC<{
               />
               Show deactivated stations
             </label>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setBulkOpen(true)}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-xs font-semibold min-h-[40px]"
-              >
-                <Layers className="w-4 h-4 text-green-600" /> Bulk Add (PC 1 – PC 20)
-              </button>
-              <button
-                type="button"
-                onClick={openAddStation}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-blue-900 text-white px-4 py-2 text-xs font-semibold min-h-[40px]"
-              >
-                <Plus className="w-4 h-4" /> Add Station
-              </button>
-            </div>
+            {canManageCyber && (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setBulkOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-xs font-semibold min-h-[40px]"
+                >
+                  <Layers className="w-4 h-4 text-green-600" /> Bulk Add (PC 1 – PC 20)
+                </button>
+                <button
+                  type="button"
+                  onClick={openAddStation}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-blue-900 text-white px-4 py-2 text-xs font-semibold min-h-[40px]"
+                >
+                  <Plus className="w-4 h-4" /> Add Station
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
@@ -1962,63 +1989,67 @@ export const CyberStationsPage: React.FC<{
               <table className="w-full text-left text-xs">
                 <thead className="bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-slate-500 uppercase">
                   <tr>
-                    <th className="py-3 px-4">Order</th>
+                    {canManageCyber && <th className="py-3 px-4">Order</th>}
                     <th className="py-3 px-4">Station</th>
                     <th className="py-3 px-4">Type</th>
                     <th className="py-3 px-4 text-right">Rate/Hr</th>
                     <th className="py-3 px-4 text-right">Min Charge</th>
                     <th className="py-3 px-4">Status</th>
-                    <th className="py-3 px-4 text-right">Actions</th>
+                    {canManageCyber && <th className="py-3 px-4 text-right">Actions</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                   {branchStations.map((st, idx) => (
                     <tr key={st.id} className={st.active === false ? 'opacity-60' : ''}>
-                      <td className="py-2.5 px-4">
-                        <div className="inline-flex items-center gap-1">
-                          <button
-                            type="button"
-                            disabled={idx === 0}
-                            onClick={() => void handleMoveStation(idx, -1)}
-                            className="p-1 rounded border border-slate-200 dark:border-slate-700 disabled:opacity-40"
-                            aria-label="Move up"
-                          >
-                            <ArrowUp className="w-3 h-3" />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={idx === branchStations.length - 1}
-                            onClick={() => void handleMoveStation(idx, 1)}
-                            className="p-1 rounded border border-slate-200 dark:border-slate-700 disabled:opacity-40"
-                            aria-label="Move down"
-                          >
-                            <ArrowDown className="w-3 h-3" />
-                          </button>
-                        </div>
-                      </td>
+                      {canManageCyber && (
+                        <td className="py-2.5 px-4">
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={idx === 0}
+                              onClick={() => void handleMoveStation(idx, -1)}
+                              className="p-1 rounded border border-slate-200 dark:border-slate-700 disabled:opacity-40"
+                              aria-label="Move up"
+                            >
+                              <ArrowUp className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={idx === branchStations.length - 1}
+                              onClick={() => void handleMoveStation(idx, 1)}
+                              className="p-1 rounded border border-slate-200 dark:border-slate-700 disabled:opacity-40"
+                              aria-label="Move down"
+                            >
+                              <ArrowDown className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </td>
+                      )}
                       <td className="py-2.5 px-4 font-bold">{st.name}</td>
                       <td className="py-2.5 px-4">{st.type || 'PC'}</td>
                       <td className="py-2.5 px-4 text-right font-mono">{formatKES(st.ratePerHour)}</td>
                       <td className="py-2.5 px-4 text-right font-mono">{formatKES(st.minCharge)}</td>
                       <td className="py-2.5 px-4 uppercase font-mono text-[11px]">{st.status}</td>
-                      <td className="py-2.5 px-4 text-right">
-                        <div className="inline-flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => openEditStation(st)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1 font-semibold"
-                          >
-                            <Settings2 className="w-3 h-3" /> Edit
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleToggleStationActive(st)}
-                            className="rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1 font-semibold"
-                          >
-                            {st.active === false ? 'Reactivate' : 'Deactivate'}
-                          </button>
-                        </div>
-                      </td>
+                      {canManageCyber && (
+                        <td className="py-2.5 px-4 text-right">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => openEditStation(st)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1 font-semibold"
+                            >
+                              <Settings2 className="w-3 h-3" /> Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleToggleStationActive(st)}
+                              className="rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1 font-semibold"
+                            >
+                              {st.active === false ? 'Reactivate' : 'Deactivate'}
+                            </button>
+                          </div>
+                        </td>
+                      )}
                     </tr>
                   ))}
                 </tbody>

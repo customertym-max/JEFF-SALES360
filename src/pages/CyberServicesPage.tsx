@@ -33,7 +33,7 @@ export const CyberServicesPage: React.FC<{
   services: CyberService[];
   onQuickBill?: () => void;
 }> = ({ services, onQuickBill }) => {
-  const { user, business, member, permissions, adminViewBusinessId } = useAuth();
+  const { user, business, member, permissions, isReadOnlyInspect } = useAuth();
   const { showToast } = useToast();
 
   const [search, setSearch] = useState('');
@@ -52,10 +52,8 @@ export const CyberServicesPage: React.FC<{
   const [modalError, setModalError] = useState<SaveErrorState | null>(null);
 
   const canManage =
-    member?.role === 'owner' ||
-    member?.role === 'manager' ||
-    Boolean(permissions.manageCyber) ||
-    !!adminViewBusinessId;
+    !isReadOnlyInspect &&
+    (member?.role === 'owner' || member?.role === 'manager' || Boolean(permissions.manageCyber));
 
   const categories = useMemo(() => {
     const set = new Set<string>(['All']);
@@ -96,7 +94,7 @@ export const CyberServicesPage: React.FC<{
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!business || saving) return;
+    if (isReadOnlyInspect || !business || saving) return;
     const parsed = cyberServiceSchema.safeParse({
       name,
       category,
@@ -181,7 +179,7 @@ export const CyberServicesPage: React.FC<{
   };
 
   const handleLoadKenyanDefaults = async () => {
-    if (!business || seeding) return;
+    if (isReadOnlyInspect || !business || seeding) return;
     setSeeding(true);
     setPageError(null);
     try {

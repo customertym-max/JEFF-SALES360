@@ -23,7 +23,7 @@ export const SalesHistoryPage: React.FC<{
   customers?: Customer[];
   onGoToPOS?: () => void;
 }> = ({ sales, products, customers = [], onGoToPOS }) => {
-  const { business, branches, activeBranchId, user, member, permissions, adminViewBusinessId } = useAuth();
+  const { business, branches, activeBranchId, user, member, permissions, adminViewBusinessId, isReadOnlyInspect } = useAuth();
   const { showToast } = useToast();
 
   const [search, setSearch] = useState('');
@@ -100,7 +100,7 @@ export const SalesHistoryPage: React.FC<{
 
   const handleConfirmVoid = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!business || !user || !voidModalSale || voiding) return;
+    if (isReadOnlyInspect || !business || !user || !voidModalSale || voiding) return;
     setVoidError(null);
     if (!voidReason.trim()) {
       showToast('Enter a reason for voiding this receipt.', 'error');
@@ -325,7 +325,7 @@ export const SalesHistoryPage: React.FC<{
                         >
                           <Receipt className="w-3.5 h-3.5" /> Reprint
                         </button>
-                        {s.status === 'completed' && permissions.voidSales && (
+                        {s.status === 'completed' && permissions.voidSales && !isReadOnlyInspect && (
                           <button
                             type="button"
                             onClick={() => {

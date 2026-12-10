@@ -22,7 +22,9 @@ import {
 import {
   db,
   extractFirestoreErrorCode,
+  fetchServerTimeOffsetMs,
   generateShortErrorCode,
+  getServerAdjustedNowMs,
   handleFirestoreError,
   OperationType,
   sanitizeErrorMessage,
@@ -37,6 +39,7 @@ import {
   Branch,
   BranchSchedule,
   Business,
+  BusinessActivity,
   BusinessMember,
   BusinessSettings,
   BusinessType,
@@ -70,6 +73,7 @@ import {
   KinyoziServiceAddon,
   KinyoziWorkingHours,
   MONTHLY_PRICE_KES,
+  MPESA_PAY_NUMBER,
   normalizeEmail,
   PayrollNote,
   PlatformConfig,
@@ -89,6 +93,7 @@ import {
   SubscriptionPayment,
   Supplier,
   SupplierPayment,
+  SupportAccessLog,
   UserProfile,
   WalletTransaction,
 } from '../types';
@@ -102,6 +107,7 @@ import {
   splitSaleRevenueCategories,
   toCompactDateKey,
 } from '../utils/reporting';
+import { computeRenewalPeriod, computeUnlockStatusRestore } from '../utils/subscription';
 
 function isBusinessValidationError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
@@ -552,26 +558,35 @@ export async function isPhoneAlreadyRegistered(phone: string): Promise<boolean> 
 
 async function estimateServerNowMs(): Promise<number> {
   if (typeof window === 'undefined' || (typeof navigator !== 'undefined' && !navigator.onLine)) {
-    return Date.now();
+    return getServerAdjustedNowMs();
   }
   try {
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), 1200) : null;
-    const res = await fetch('/manifest.webmanifest', {
-      method: 'HEAD',
-      cache: 'no-store',
-      signal: controller?.signal,
-    });
-    if (timer) clearTimeout(timer);
-    const dateHeader = res.headers.get('date');
-    if (dateHeader) {
-      const serverMs = new Date(dateHeader).getTime();
-      if (Number.isFinite(serverMs)) return serverMs;
-    }
+    await fetchServerTimeOffsetMs(true);
   } catch {
-    // fall back to local clock
+    // fall back to cached offset / local clock
   }
-  return Date.now();
+  return getServerAdjustedNowMs();
+}
+
+export async function recordBusinessActivity(
+  businessId: string,
+  field: 'lastLoginAt' | 'lastSaleAt' | 'lastExpenseAt' | 'lastActiveAt'
+): Promise<void> {
+  if (!businessId) return;
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+  try {
+    const payload: Record<string, unknown> = {
+      businessId,
+      lastActiveAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (field !== 'lastActiveAt') {
+      payload[field] = serverTimestamp();
+    }
+    await setDoc(doc(db, 'businessActivity', businessId), payload, { merge: true });
+  } catch {
+    // Non-critical activity telemetry must never block user actions
+  }
 }
 
 export async function createBusinessOnboarding(params: {
@@ -1535,6 +1550,7 @@ export async function createSaleTransaction(params: {
 
     // Non-critical metadata update isolated from the atomic sale commit so legacy business doc validation never aborts a sale.
     if (isCompleted) {
+      void recordBusinessActivity(params.businessId, 'lastSaleAt');
       void updateDoc(doc(db, 'businesses', params.businessId), {
         lastSaleAt: new Date().toISOString(),
         updatedAt: serverTimestamp(),
@@ -2449,6 +2465,7 @@ export async function saveExpense(
         `Edited expense: ${expense.category} ${formatKES(nextAmount)} (${expense.date})`
       ).catch(() => {});
     }
+    void recordBusinessActivity(businessId, 'lastExpenseAt');
     return id;
   } catch (err) {
     if (isBusinessValidationError(err)) {
@@ -4402,37 +4419,73 @@ export async function adminApprovePayment(params: {
   adminName: string;
   notes?: string;
 }): Promise<void> {
+  const payRef = doc(db, 'payments', params.payment.id);
   const subRef = doc(db, 'businesses', params.payment.businessId, 'subscription', 'current');
-  const subSnap = await getDoc(subRef);
-  const nowMs = Date.now();
-  let baseStartMs = nowMs;
-  if (subSnap.exists()) {
-    const subData = subSnap.data() as SubscriptionDoc;
-    const prevEndMs = subData.currentPeriodEnd?.toMillis?.() ?? 0;
-    if (subData.status === 'active' && prevEndMs > nowMs) {
-      baseStartMs = prevEndMs;
-    }
-  }
-  const newEndMs = baseStartMs + 30 * 24 * 60 * 60 * 1000;
-
-  const batch = writeBatch(db);
-  batch.update(doc(db, 'payments', params.payment.id), {
-    status: 'approved',
-    approvedBy: params.adminUid,
-    approvedAt: new Date().toISOString(),
-    notes: (params.notes ?? params.payment.notes ?? '').slice(0, 300),
-  });
-  batch.update(subRef, {
-    status: 'active',
-    currentPeriodStart: Timestamp.fromMillis(nowMs),
-    currentPeriodEnd: Timestamp.fromMillis(newEndMs),
-    manualLocked: false,
-    updatedAt: serverTimestamp(),
-    updatedBy: params.adminUid,
-  });
+  await fetchServerTimeOffsetMs(false).catch(() => 0);
+  const approvalMs = getServerAdjustedNowMs();
 
   try {
-    await batch.commit();
+    await runTransaction(db, async (tx) => {
+      const paySnap = await tx.get(payRef);
+      if (!paySnap.exists()) {
+        throw new Error('Payment submission was not found.');
+      }
+      const existingPay = paySnap.data() as SubscriptionPayment;
+      if (existingPay.status !== 'pending') {
+        throw new Error(`This payment was already ${existingPay.status}.`);
+      }
+
+      const subSnap = await tx.get(subRef);
+      const currentSub = subSnap.exists() ? (subSnap.data() as SubscriptionDoc) : null;
+      const { newStartMs, newEndMs } = computeRenewalPeriod({
+        currentSub,
+        approvalMs,
+        durationDays: 30,
+      });
+
+      tx.update(payRef, {
+        status: 'approved',
+        approvedBy: params.adminUid,
+        approvedAt: new Date(approvalMs).toISOString(),
+        notes: (params.notes ?? existingPay.notes ?? '').slice(0, 300),
+      });
+
+      if (subSnap.exists()) {
+        tx.update(subRef, {
+          status: 'active',
+          currentPeriodStart: Timestamp.fromMillis(newStartMs),
+          currentPeriodEnd: Timestamp.fromMillis(newEndMs),
+          manualLocked: false,
+          lockedByAdmin: false,
+          lockReason: '',
+          lockedByUid: '',
+          lockedByName: '',
+          lockedAt: '',
+          statusBeforeLock: 'active',
+          updatedAt: serverTimestamp(),
+          updatedBy: params.adminUid,
+        });
+      } else {
+        tx.set(subRef, {
+          businessId: params.payment.businessId,
+          status: 'active',
+          trialEndsAt: Timestamp.fromMillis(newStartMs),
+          currentPeriodStart: Timestamp.fromMillis(newStartMs),
+          currentPeriodEnd: Timestamp.fromMillis(newEndMs),
+          manualLocked: false,
+          lockedByAdmin: false,
+          lockReason: '',
+          lockedByUid: '',
+          lockedByName: '',
+          lockedAt: '',
+          statusBeforeLock: 'active',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+          updatedBy: params.adminUid,
+        });
+      }
+    });
+
     await logAudit(
       params.payment.businessId,
       params.adminUid,
@@ -4451,6 +4504,9 @@ export async function adminApprovePayment(params: {
       details: `Approved M-Pesa ${params.payment.mpesaTransactionCode} (${formatKES(params.payment.amount)})`,
     });
   } catch (err) {
+    if (err instanceof Error && (err.message.includes('already') || err.message.includes('not found'))) {
+      throw err;
+    }
     handleFirestoreError(err, OperationType.UPDATE, `payments/${params.payment.id}`);
   }
 }
@@ -4490,12 +4546,145 @@ export async function adminRejectPayment(params: {
   }
 }
 
+export async function adminLockBusiness(params: {
+  businessId: string;
+  businessName: string;
+  adminUid: string;
+  adminName: string;
+  reason: string;
+}): Promise<void> {
+  const cleanReason = params.reason.trim().slice(0, 300);
+  if (!cleanReason) {
+    throw new Error('Please enter a reason before suspending this business.');
+  }
+  const subRef = doc(db, 'businesses', params.businessId, 'subscription', 'current');
+  const nowIso = new Date().toISOString();
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(subRef);
+      if (!snap.exists()) {
+        throw new Error('Subscription document does not exist for this business.');
+      }
+      const existing = snap.data() as SubscriptionDoc;
+      const statusBeforeLock =
+        existing.status !== 'locked'
+          ? existing.status
+          : existing.statusBeforeLock && existing.statusBeforeLock !== 'locked'
+          ? existing.statusBeforeLock
+          : 'expired';
+
+      tx.update(subRef, {
+        status: 'locked',
+        manualLocked: true,
+        lockedByAdmin: true,
+        lockReason: cleanReason,
+        lockedByUid: params.adminUid,
+        lockedByName: (params.adminName || 'Super Admin').slice(0, 120),
+        lockedAt: nowIso,
+        statusBeforeLock,
+        updatedAt: serverTimestamp(),
+        updatedBy: params.adminUid,
+      });
+    });
+
+    await logAudit(
+      params.businessId,
+      params.adminUid,
+      params.adminName,
+      'ADMIN_LOCK',
+      'subscription',
+      'current',
+      `Suspended ${params.businessName}: ${cleanReason}`
+    );
+    await logAdminAudit({
+      actorUid: params.adminUid,
+      actorName: params.adminName,
+      action: 'ADMIN_LOCK',
+      targetBusinessId: params.businessId,
+      targetBusinessName: params.businessName,
+      details: `Suspended ${params.businessName}: ${cleanReason}`,
+    });
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('reason')) throw err;
+    handleFirestoreError(err, OperationType.UPDATE, `businesses/${params.businessId}/subscription/current`);
+  }
+}
+
+export async function adminUnlockBusiness(params: {
+  businessId: string;
+  businessName: string;
+  adminUid: string;
+  adminName: string;
+}): Promise<void> {
+  const subRef = doc(db, 'businesses', params.businessId, 'subscription', 'current');
+  await fetchServerTimeOffsetMs(false).catch(() => 0);
+  const nowMs = getServerAdjustedNowMs();
+  let restoredStatus = 'active';
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(subRef);
+      if (!snap.exists()) {
+        throw new Error('Subscription document does not exist for this business.');
+      }
+      const existing = snap.data() as SubscriptionDoc;
+      restoredStatus = computeUnlockStatusRestore(existing, nowMs);
+      tx.update(subRef, {
+        status: restoredStatus,
+        manualLocked: false,
+        lockedByAdmin: false,
+        lockReason: '',
+        lockedByUid: '',
+        lockedByName: '',
+        lockedAt: '',
+        statusBeforeLock: restoredStatus,
+        updatedAt: serverTimestamp(),
+        updatedBy: params.adminUid,
+      });
+    });
+
+    await logAudit(
+      params.businessId,
+      params.adminUid,
+      params.adminName,
+      'ADMIN_UNLOCK',
+      'subscription',
+      'current',
+      `Unlocked ${params.businessName} (restored status: ${restoredStatus})`
+    );
+    await logAdminAudit({
+      actorUid: params.adminUid,
+      actorName: params.adminName,
+      action: 'ADMIN_UNLOCK',
+      targetBusinessId: params.businessId,
+      targetBusinessName: params.businessName,
+      details: `Unlocked ${params.businessName} (restored status: ${restoredStatus})`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `businesses/${params.businessId}/subscription/current`);
+  }
+}
+
 export async function adminUpdateSubscription(params: {
   businessId: string;
   businessName?: string;
   adminUid: string;
   adminName: string;
-  updates: Partial<Pick<SubscriptionDoc, 'status' | 'trialEndsAt' | 'currentPeriodStart' | 'currentPeriodEnd' | 'manualLocked'>>;
+  updates: Partial<
+    Pick<
+      SubscriptionDoc,
+      | 'status'
+      | 'trialEndsAt'
+      | 'currentPeriodStart'
+      | 'currentPeriodEnd'
+      | 'manualLocked'
+      | 'lockedByAdmin'
+      | 'lockReason'
+      | 'lockedByUid'
+      | 'lockedByName'
+      | 'lockedAt'
+      | 'statusBeforeLock'
+    >
+  >;
   auditAction: string;
   auditDetails: string;
 }): Promise<void> {
@@ -4527,29 +4716,142 @@ export async function adminUpdateSubscription(params: {
   }
 }
 
+export async function logSupportAccess(params: {
+  businessId: string;
+  adminUid: string;
+  adminEmail: string;
+  adminName: string;
+  action: SupportAccessLog['action'];
+  section: string;
+  targetId?: string;
+  reason?: string;
+}): Promise<void> {
+  if (!params.businessId || !params.adminUid) return;
+  const id = generateId('sup');
+  const payload: Record<string, unknown> = {
+    id,
+    businessId: params.businessId,
+    adminUid: params.adminUid,
+    adminEmail: (params.adminEmail || 'admin@jeffsales360.local').slice(0, 200),
+    adminName: (params.adminName || 'Super Admin').slice(0, 120),
+    action: params.action,
+    section: (params.section || 'dashboard').slice(0, 80),
+    createdAt: serverTimestamp(),
+  };
+  if (params.targetId) {
+    payload.targetId = params.targetId.slice(0, 128);
+  }
+  if (params.reason) {
+    payload.reason = params.reason.slice(0, 300);
+  }
+  try {
+    await setDoc(doc(db, 'businesses', params.businessId, 'supportAccessLogs', id), payload);
+  } catch {
+    // Non-fatal support audit logging
+  }
+}
+
+export async function fetchSupportAccessLogs(
+  businessId: string,
+  limitCount = 80
+): Promise<SupportAccessLog[]> {
+  if (!businessId) return [];
+  try {
+    const snap = await getDocs(
+      query(
+        collection(db, 'businesses', businessId, 'supportAccessLogs'),
+        orderBy('createdAt', 'desc'),
+        limit(limitCount)
+      )
+    );
+    return snap.docs.map((d) => d.data() as SupportAccessLog);
+  } catch {
+    return [];
+  }
+}
+
 function formatKES(n: number): string {
   return `KES ${n.toLocaleString('en-KE')}`;
 }
 
-export async function fetchAllBusinessesForAdmin(): Promise<
-  Array<{ business: Business; subscription: SubscriptionDoc | null }>
-> {
+export interface AdminBusinessOverview {
+  business: Business;
+  subscription: SubscriptionDoc | null;
+  activity: BusinessActivity | null;
+  ownerName: string;
+  staffCount: number;
+  errorCount: number;
+}
+
+export async function fetchAllBusinessesForAdmin(): Promise<AdminBusinessOverview[]> {
   try {
-    const bizSnap = await getDocs(query(collection(db, 'businesses'), limit(200)));
-    const results: Array<{ business: Business; subscription: SubscriptionDoc | null }> = [];
-    for (const bDoc of bizSnap.docs) {
-      const business = bDoc.data() as Business;
-      let subscription: SubscriptionDoc | null = null;
-      try {
-        const subSnap = await getDoc(doc(db, 'businesses', business.id, 'subscription', 'current'));
-        if (subSnap.exists()) {
-          subscription = subSnap.data() as SubscriptionDoc;
-        }
-      } catch {
-        // ignore missing sub
+    const [bizSnap, activitySnap, errsSnap] = await Promise.all([
+      getDocs(query(collection(db, 'businesses'), limit(200))),
+      getDocs(query(collection(db, 'businessActivity'), limit(200))).catch(() => null),
+      getDocs(query(collection(db, 'errorLogs'), orderBy('createdAt', 'desc'), limit(200))).catch(() => null),
+    ]);
+
+    const activityMap = new Map<string, BusinessActivity>();
+    if (activitySnap) {
+      for (const aDoc of activitySnap.docs) {
+        const act = aDoc.data() as BusinessActivity;
+        activityMap.set(act.businessId || aDoc.id, act);
       }
-      results.push({ business, subscription });
     }
+
+    const errorCountMap = new Map<string, number>();
+    if (errsSnap) {
+      for (const eDoc of errsSnap.docs) {
+        const entry = eDoc.data() as ErrorLogEntry;
+        if (entry.businessId) {
+          errorCountMap.set(entry.businessId, (errorCountMap.get(entry.businessId) || 0) + 1);
+        }
+      }
+    }
+
+    const businessesList = bizSnap.docs.map((d) => d.data() as Business);
+    const results: AdminBusinessOverview[] = [];
+    const chunkSize = 20;
+
+    for (let i = 0; i < businessesList.length; i += chunkSize) {
+      const slice = businessesList.slice(i, i + chunkSize);
+      const batchRows = await Promise.all(
+        slice.map(async (business) => {
+          let subscription: SubscriptionDoc | null = null;
+          let ownerName = '';
+          let staffCount = 0;
+
+          const [subRes, membersRes] = await Promise.allSettled([
+            getDoc(doc(db, 'businesses', business.id, 'subscription', 'current')),
+            getDocs(query(collection(db, 'businesses', business.id, 'members'), limit(100))),
+          ]);
+
+          if (subRes.status === 'fulfilled' && subRes.value.exists()) {
+            subscription = subRes.value.data() as SubscriptionDoc;
+          }
+
+          if (membersRes.status === 'fulfilled') {
+            const membersDocs = membersRes.value.docs.map((m) => m.data() as BusinessMember);
+            staffCount = membersDocs.filter((m) => m.active !== false).length;
+            const ownerMember =
+              membersDocs.find((m) => m.role === 'owner' || m.uid === business.ownerUid) ||
+              membersDocs[0];
+            ownerName = ownerMember?.name || '';
+          }
+
+          return {
+            business,
+            subscription,
+            activity: activityMap.get(business.id) || null,
+            ownerName: ownerName || business.name,
+            staffCount,
+            errorCount: errorCountMap.get(business.id) || 0,
+          };
+        })
+      );
+      results.push(...batchRows);
+    }
+
     return results;
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, 'businesses');
@@ -6695,7 +6997,11 @@ export async function fetchPlatformConfig(): Promise<PlatformConfig> {
   try {
     const snap = await getDoc(doc(db, 'platform', 'config'));
     if (snap.exists()) {
-      return snap.data() as PlatformConfig;
+      const data = snap.data() as PlatformConfig;
+      return {
+        ...data,
+        supportPhone: data.supportPhone || MPESA_PAY_NUMBER,
+      };
     }
   } catch {
     // fallback default
@@ -6703,6 +7009,7 @@ export async function fetchPlatformConfig(): Promise<PlatformConfig> {
   return {
     id: 'config',
     offlineGraceHours: 48,
+    supportPhone: MPESA_PAY_NUMBER,
     updatedAt: null,
     updatedBy: 'system',
   };
@@ -6710,14 +7017,17 @@ export async function fetchPlatformConfig(): Promise<PlatformConfig> {
 
 export async function savePlatformConfig(params: {
   offlineGraceHours: number;
+  supportPhone?: string;
   adminUid: string;
   adminName: string;
 }): Promise<void> {
   const safeHours = Math.max(0, Math.min(168, Math.round(params.offlineGraceHours)));
+  const cleanSupportPhone = (params.supportPhone || MPESA_PAY_NUMBER).trim().slice(0, 30) || MPESA_PAY_NUMBER;
   try {
     await setDoc(doc(db, 'platform', 'config'), {
       id: 'config',
       offlineGraceHours: safeHours,
+      supportPhone: cleanSupportPhone,
       updatedAt: serverTimestamp(),
       updatedBy: params.adminUid,
     });
@@ -6725,7 +7035,7 @@ export async function savePlatformConfig(params: {
       actorUid: params.adminUid,
       actorName: params.adminName,
       action: 'UPDATE_PLATFORM_CONFIG',
-      details: `Set offline subscription grace period to ${safeHours} hour(s)`,
+      details: `Set offline grace period to ${safeHours}h, support phone ${cleanSupportPhone}`,
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, 'platform/config');
@@ -6841,6 +7151,11 @@ export async function confirmBusinessClosure(params: {
   batch.update(doc(db, 'businesses', params.request.businessId, 'subscription', 'current'), {
     status: 'locked',
     manualLocked: true,
+    lockedByAdmin: true,
+    lockReason: 'Account closure confirmed by owner request',
+    lockedByUid: params.adminUid,
+    lockedByName: (params.adminName || 'Super Admin').slice(0, 120),
+    lockedAt: closedAt,
     updatedAt: serverTimestamp(),
     updatedBy: params.adminUid,
   });

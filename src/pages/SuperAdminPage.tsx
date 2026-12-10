@@ -21,13 +21,23 @@ import {
   XCircle,
 } from 'lucide-react';
 import { collection, limit, onSnapshot, orderBy, query, Timestamp } from 'firebase/firestore';
-import { db, handleFirestoreError, measureServerPingMs, OperationType } from '../lib/firebase';
+import {
+  db,
+  fetchServerTimeOffsetMs,
+  getServerAdjustedNowMs,
+  handleFirestoreError,
+  measureServerPingMs,
+  OperationType,
+} from '../lib/firebase';
 import { useAuth } from '../contexts/AuthContext';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { useToast } from '../components/Toast';
 import {
+  AdminBusinessOverview,
   adminApprovePayment,
+  adminLockBusiness,
   adminRejectPayment,
+  adminUnlockBusiness,
   adminUpdateSubscription,
   confirmBusinessClosure,
   ensureSuperAdminRecord,
@@ -39,6 +49,11 @@ import {
   savePlatformConfig,
 } from '../services/firestoreService';
 import { exportCSV, exportTableReportPDF } from '../utils/pdfExport';
+import {
+  buildLockPreviewRow,
+  evaluateSubscriptionState,
+  parseTimestampMs,
+} from '../utils/subscription';
 import {
   AdminAuditLog,
   AdminUser,
@@ -57,11 +72,20 @@ import {
 type AdminTab = 'payments' | 'businesses' | 'admins' | 'audit' | 'health';
 type BizQuickFilter = 'all' | 'active' | 'trial' | 'locked' | 'expiring_7d' | 'inactive_14d' | 'closures';
 
-function formatShortDate(iso?: string): string {
-  if (!iso) return 'Never';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return 'Never';
+function formatShortDate(isoOrMs?: string | number | null): string {
+  if (!isoOrMs) return 'Never';
+  const d = typeof isoOrMs === 'number' ? new Date(isoOrMs) : new Date(isoOrMs);
+  if (Number.isNaN(d.getTime()) || d.getTime() <= 0) return 'Never';
   return d.toLocaleDateString('en-KE', { month: 'short', day: 'numeric', year: '2-digit' });
+}
+
+function getLatestTimestampMs(...vals: unknown[]): number {
+  let max = 0;
+  for (const v of vals) {
+    const ms = parseTimestampMs(v);
+    if (ms && ms > max) max = ms;
+  }
+  return max;
 }
 
 export const SuperAdminPage: React.FC<{
@@ -74,9 +98,7 @@ export const SuperAdminPage: React.FC<{
   const [tab, setTab] = useState<AdminTab>('payments');
   const [payments, setPayments] = useState<SubscriptionPayment[]>([]);
   const [loadingPayments, setLoadingPayments] = useState(true);
-  const [businesses, setBusinesses] = useState<
-    Array<{ business: Business; subscription: SubscriptionDoc | null }>
-  >([]);
+  const [businesses, setBusinesses] = useState<AdminBusinessOverview[]>([]);
   const [admins, setAdmins] = useState<AdminUser[]>([]);
   const [loadingBiz, setLoadingBiz] = useState(false);
 
@@ -86,9 +108,24 @@ export const SuperAdminPage: React.FC<{
   const [actionNotes, setActionNotes] = useState<Record<string, string>>({});
   const [busyKey, setBusyKey] = useState<string>('');
 
-  // Reject payment modal state (no window.prompt in iframe)
+  // Reject & Warning Approval modal states (no window.prompt / window.confirm in iframe)
   const [rejectTarget, setRejectTarget] = useState<SubscriptionPayment | null>(null);
   const [rejectReason, setRejectReason] = useState('');
+  const [approveConfirmTarget, setApproveConfirmTarget] = useState<{
+    payment: SubscriptionPayment;
+    warnings: string[];
+  } | null>(null);
+
+  // Lock / Unlock confirmation modal
+  const [lockModalTarget, setLockModalTarget] = useState<{
+    business: Business;
+    subscription: SubscriptionDoc | null;
+    mode: 'lock' | 'unlock';
+  } | null>(null);
+  const [lockReasonInput, setLockReasonInput] = useState('');
+
+  // Lock Preview modal (Safety Rule 2)
+  const [lockPreviewOpen, setLockPreviewOpen] = useState(false);
 
   // Manual subscription control modal
   const [controlBiz, setControlBiz] = useState<{
@@ -104,13 +141,15 @@ export const SuperAdminPage: React.FC<{
   const [seedName, setSeedName] = useState('');
   const [seedingAdmin, setSeedingAdmin] = useState(false);
 
-  // Stage 5: Platform config, closures, audit trail & health check
+  // Platform config, closures, audit trail & health check
   const [graceHoursInput, setGraceHoursInput] = useState('48');
+  const [supportPhoneInput, setSupportPhoneInput] = useState(MPESA_PAY_NUMBER);
   const [savingGrace, setSavingGrace] = useState(false);
   const [closureRequests, setClosureRequests] = useState<ClosureRequest[]>([]);
   const [adminAudits, setAdminAudits] = useState<AdminAuditLog[]>([]);
   const [loadingAudits, setLoadingAudits] = useState(false);
   const [errorLogs, setErrorLogs] = useState<ErrorLogEntry[]>([]);
+  const [healthBizFilter, setHealthBizFilter] = useState<string>('');
   const [pingMs, setPingMs] = useState<number | null>(null);
   const [checkingHealth, setCheckingHealth] = useState(false);
 
@@ -118,6 +157,7 @@ export const SuperAdminPage: React.FC<{
     if (!isSuperAdmin) return;
     setLoadingBiz(true);
     try {
+      await fetchServerTimeOffsetMs(false).catch(() => 0);
       const [list, closures] = await Promise.all([
         fetchAllBusinessesForAdmin(),
         fetchAllClosureRequests().catch(() => [] as ClosureRequest[]),
@@ -139,11 +179,12 @@ export const SuperAdminPage: React.FC<{
       const [cfg, audits, errs, ping] = await Promise.all([
         fetchPlatformConfig().catch(() => null),
         fetchAdminAuditLogs(100).catch(() => [] as AdminAuditLog[]),
-        fetchRecentErrorLogs(40).catch(() => [] as ErrorLogEntry[]),
+        fetchRecentErrorLogs(80).catch(() => [] as ErrorLogEntry[]),
         measureServerPingMs().catch(() => null),
       ]);
       if (cfg) {
         setGraceHoursInput(String(cfg.offlineGraceHours ?? 48));
+        setSupportPhoneInput(cfg.supportPhone || MPESA_PAY_NUMBER);
       }
       setAdminAudits(audits);
       setErrorLogs(errs);
@@ -210,23 +251,35 @@ export const SuperAdminPage: React.FC<{
     [closureRequests]
   );
 
+  const serverNowMs = getServerAdjustedNowMs();
+
+  const lockPreviewRows = useMemo(
+    () =>
+      businesses.map(({ business, subscription }) =>
+        buildLockPreviewRow(business, subscription, serverNowMs)
+      ),
+    [businesses, serverNowMs]
+  );
+
   const metrics = useMemo(() => {
-    const now = Date.now();
+    const now = serverNowMs;
     let active = 0;
     let trial = 0;
     let locked = 0;
     for (const item of businesses) {
-      const s = item.subscription;
-      if (!s || s.manualLocked || s.status === 'locked') {
+      const evalState = evaluateSubscriptionState({
+        subscription: item.subscription,
+        nowMs: now,
+        isOnline: true,
+        offlineGraceHours: 48,
+        hasLoaded: true,
+      });
+      if (evalState.isLocked) {
         locked += 1;
-      } else if (s.status === 'trial') {
-        if ((s.trialEndsAt?.toMillis?.() ?? 0) > now) trial += 1;
-        else locked += 1;
-      } else if (s.status === 'active') {
-        if ((s.currentPeriodEnd?.toMillis?.() ?? 0) > now) active += 1;
-        else locked += 1;
+      } else if (evalState.isTrial) {
+        trial += 1;
       } else {
-        locked += 1;
+        active += 1;
       }
     }
 
@@ -245,43 +298,41 @@ export const SuperAdminPage: React.FC<{
       revenueThisMonth,
       pendingCount,
     };
-  }, [businesses, payments]);
+  }, [businesses, payments, serverNowMs]);
 
   const filteredBusinesses = useMemo(() => {
     const q = bizSearch.trim().toLowerCase();
-    const now = Date.now();
+    const now = serverNowMs;
     const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
     const fourteenDaysMs = 14 * 24 * 60 * 60 * 1000;
 
-    return businesses.filter(({ business, subscription }) => {
+    return businesses.filter(({ business, subscription, activity, ownerName }) => {
       if (bizTypeFilter !== 'all' && business.type !== bizTypeFilter) return false;
 
-      let effectiveStatus: 'active' | 'trial' | 'locked' = 'locked';
-      let endMs = 0;
-      if (subscription && !subscription.manualLocked && subscription.status !== 'locked') {
-        if (subscription.status === 'trial') {
-          endMs = subscription.trialEndsAt?.toMillis?.() ?? 0;
-          if (endMs > now) effectiveStatus = 'trial';
-        } else if (subscription.status === 'active') {
-          endMs = subscription.currentPeriodEnd?.toMillis?.() ?? 0;
-          if (endMs > now) effectiveStatus = 'active';
-        }
-      }
+      const evalState = evaluateSubscriptionState({
+        subscription,
+        nowMs: now,
+        isOnline: true,
+        offlineGraceHours: 48,
+        hasLoaded: true,
+      });
 
-      if (bizStatusFilter === 'active' && effectiveStatus !== 'active') return false;
-      if (bizStatusFilter === 'trial' && effectiveStatus !== 'trial') return false;
-      if (bizStatusFilter === 'locked' && effectiveStatus !== 'locked') return false;
+      if (bizStatusFilter === 'active' && (evalState.isLocked || evalState.isTrial)) return false;
+      if (bizStatusFilter === 'trial' && (evalState.isLocked || !evalState.isTrial)) return false;
+      if (bizStatusFilter === 'locked' && !evalState.isLocked) return false;
       if (bizStatusFilter === 'expiring_7d') {
-        if (effectiveStatus === 'locked' || endMs <= now || endMs - now > sevenDaysMs) {
+        if (evalState.isLocked || evalState.expiryMs <= now || evalState.expiryMs - now > sevenDaysMs) {
           return false;
         }
       }
       if (bizStatusFilter === 'inactive_14d') {
-        const lastLoginMs = business.lastLoginAt ? new Date(business.lastLoginAt).getTime() : 0;
-        const lastSaleMs = business.lastSaleAt ? new Date(business.lastSaleAt).getTime() : 0;
-        const createdMs = business.createdAt?.toMillis?.() ?? 0;
-        const lastActivityMs = Math.max(lastLoginMs || 0, lastSaleMs || 0, createdMs || 0);
-        if (lastActivityMs > 0 && now - lastActivityMs < fourteenDaysMs) {
+        const lastLoginMs = getLatestTimestampMs(activity?.lastLoginAt, business.lastLoginAt);
+        const lastSaleMs = getLatestTimestampMs(activity?.lastSaleAt, business.lastSaleAt);
+        const lastExpenseMs = getLatestTimestampMs(activity?.lastExpenseAt);
+        const lastActiveMs = getLatestTimestampMs(activity?.lastActiveAt);
+        const createdMs = parseTimestampMs(business.createdAt) ?? 0;
+        const latestActivityMs = Math.max(lastLoginMs, lastSaleMs, lastExpenseMs, lastActiveMs, createdMs);
+        if (latestActivityMs > 0 && now - latestActivityMs < fourteenDaysMs) {
           return false;
         }
       }
@@ -292,12 +343,13 @@ export const SuperAdminPage: React.FC<{
       if (!q) return true;
       return (
         business.name.toLowerCase().includes(q) ||
+        ownerName.toLowerCase().includes(q) ||
         business.email.toLowerCase().includes(q) ||
         business.phone.toLowerCase().includes(q) ||
         business.location.toLowerCase().includes(q)
       );
     });
-  }, [businesses, bizSearch, bizStatusFilter, bizTypeFilter, closureMap]);
+  }, [businesses, bizSearch, bizStatusFilter, bizTypeFilter, closureMap, serverNowMs]);
 
   if (!isSuperAdmin) {
     return (
@@ -327,7 +379,7 @@ export const SuperAdminPage: React.FC<{
     return true;
   };
 
-  const handleApprove = async (p: SubscriptionPayment) => {
+  const executeApprove = async (p: SubscriptionPayment) => {
     if (!user || busyKey || !requireOnline()) return;
     setBusyKey(`pay_${p.id}`);
     try {
@@ -338,6 +390,7 @@ export const SuperAdminPage: React.FC<{
         notes: actionNotes[p.id] || 'Approved via Admin Console',
       });
       showToast(`Approved ${p.mpesaTransactionCode} for ${p.businessName}`, 'success');
+      setApproveConfirmTarget(null);
       void loadBusinesses();
       void loadAdminExtras();
     } catch (err) {
@@ -345,6 +398,27 @@ export const SuperAdminPage: React.FC<{
     } finally {
       setBusyKey('');
     }
+  };
+
+  const handleApprove = async (p: SubscriptionPayment) => {
+    if (!user || busyKey || !requireOnline()) return;
+    const normalizedCode = (p.mpesaTransactionCode || '').trim().toUpperCase();
+    const isDuplicateCode = (mpesaCodeCounts.get(normalizedCode) || 0) > 1;
+    const isWrongAmount = Number(p.amount) !== MONTHLY_PRICE_KES;
+
+    if (isDuplicateCode || isWrongAmount) {
+      const warnings: string[] = [];
+      if (isDuplicateCode) {
+        warnings.push(`M-Pesa code ${normalizedCode} appears more than once in payment submissions.`);
+      }
+      if (isWrongAmount) {
+        warnings.push(`Amount is ${formatKES(p.amount)} (expected ${formatKES(MONTHLY_PRICE_KES)}).`);
+      }
+      setApproveConfirmTarget({ payment: p, warnings });
+      return;
+    }
+
+    await executeApprove(p);
   };
 
   const openRejectModal = (p: SubscriptionPayment) => {
@@ -375,23 +449,46 @@ export const SuperAdminPage: React.FC<{
     }
   };
 
-  const handleManualLockToggle = async (biz: Business, sub: SubscriptionDoc | null) => {
-    if (!user || busyKey || !requireOnline()) return;
-    const lockNow = !(sub?.manualLocked || sub?.status === 'locked');
+  const openLockModal = (biz: Business, sub: SubscriptionDoc | null) => {
+    const isCurrentlyLocked = Boolean(sub?.lockedByAdmin || sub?.manualLocked || sub?.status === 'locked');
+    setLockReasonInput('');
+    setLockModalTarget({
+      business: biz,
+      subscription: sub,
+      mode: isCurrentlyLocked ? 'unlock' : 'lock',
+    });
+  };
+
+  const handleConfirmLockAction = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !lockModalTarget || busyKey || !requireOnline()) return;
+    const { business: biz, mode } = lockModalTarget;
+    if (mode === 'lock' && !lockReasonInput.trim()) {
+      showToast('Enter a reason before suspending this business.', 'error');
+      return;
+    }
     setBusyKey(`lock_${biz.id}`);
     try {
-      await adminUpdateSubscription({
-        businessId: biz.id,
-        adminUid: user.uid,
-        adminName: user.email || 'Super Admin',
-        updates: {
-          manualLocked: lockNow,
-          status: lockNow ? 'locked' : 'active',
-        },
-        auditAction: lockNow ? 'ADMIN_LOCK' : 'ADMIN_UNLOCK',
-        auditDetails: `${lockNow ? 'Locked' : 'Unlocked'} ${biz.name}`,
-      });
-      showToast(`${biz.name} ${lockNow ? 'locked' : 'unlocked'}`, 'success');
+      if (mode === 'lock') {
+        await adminLockBusiness({
+          businessId: biz.id,
+          businessName: biz.name,
+          adminUid: user.uid,
+          adminName: user.displayName || user.email || 'Super Admin',
+          reason: lockReasonInput.trim(),
+        });
+        showToast(`${biz.name} suspended`, 'success');
+      } else {
+        await adminUnlockBusiness({
+          businessId: biz.id,
+          businessName: biz.name,
+          adminUid: user.uid,
+          adminName: user.displayName || user.email || 'Super Admin',
+        });
+        showToast(`${biz.name} unlocked`, 'success');
+      }
+      setLockModalTarget(null);
+      setLockReasonInput('');
       void loadBusinesses();
       void loadAdminExtras();
     } catch (err) {
@@ -406,19 +503,38 @@ export const SuperAdminPage: React.FC<{
     const days = Math.max(1, Number(extendDays) || 30);
     const sub = controlBiz.subscription;
     const baseMs = Math.max(
-      Date.now(),
-      (isTrialBonus ? sub?.trialEndsAt?.toMillis?.() : sub?.currentPeriodEnd?.toMillis?.()) ?? Date.now()
+      serverNowMs,
+      (isTrialBonus ? sub?.trialEndsAt?.toMillis?.() : sub?.currentPeriodEnd?.toMillis?.()) ?? serverNowMs
     );
     const newEnd = Timestamp.fromMillis(baseMs + days * 24 * 60 * 60 * 1000);
     setBusyKey(`ext_${controlBiz.business.id}`);
     try {
       await adminUpdateSubscription({
         businessId: controlBiz.business.id,
+        businessName: controlBiz.business.name,
         adminUid: user.uid,
         adminName: user.email || 'Super Admin',
         updates: isTrialBonus
-          ? { status: 'trial', trialEndsAt: newEnd, manualLocked: false }
-          : { status: 'active', currentPeriodEnd: newEnd, manualLocked: false },
+          ? {
+              status: 'trial',
+              trialEndsAt: newEnd,
+              manualLocked: false,
+              lockedByAdmin: false,
+              lockReason: '',
+              lockedByUid: '',
+              lockedByName: '',
+              lockedAt: '',
+            }
+          : {
+              status: 'active',
+              currentPeriodEnd: newEnd,
+              manualLocked: false,
+              lockedByAdmin: false,
+              lockReason: '',
+              lockedByUid: '',
+              lockedByName: '',
+              lockedAt: '',
+            },
         auditAction: isTrialBonus ? 'ADMIN_EXTEND_TRIAL' : 'ADMIN_EXTEND_DAYS',
         auditDetails: `Granted +${days} days (${isTrialBonus ? 'trial' : 'active'})`,
       });
@@ -440,12 +556,18 @@ export const SuperAdminPage: React.FC<{
     try {
       await adminUpdateSubscription({
         businessId: controlBiz.business.id,
+        businessName: controlBiz.business.name,
         adminUid: user.uid,
         adminName: user.email || 'Super Admin',
         updates: {
           status: 'active',
           currentPeriodEnd: ts,
           manualLocked: false,
+          lockedByAdmin: false,
+          lockReason: '',
+          lockedByUid: '',
+          lockedByName: '',
+          lockedAt: '',
         },
         auditAction: 'ADMIN_SET_EXPIRY',
         auditDetails: `Set expiry date to ${customExpiryDate}`,
@@ -495,16 +617,19 @@ export const SuperAdminPage: React.FC<{
   const handleSaveGraceHours = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user || savingGrace || !requireOnline()) return;
-    const hrs = Math.min(336, Math.max(1, Number(graceHoursInput) || 48));
+    const hrs = Math.min(168, Math.max(0, Number(graceHoursInput) || 48));
+    const cleanPhone = supportPhoneInput.trim() || MPESA_PAY_NUMBER;
     setSavingGrace(true);
     try {
       await savePlatformConfig({
         offlineGraceHours: hrs,
+        supportPhone: cleanPhone,
         adminUid: user.uid,
         adminName: user.displayName || user.email || SUPER_ADMIN_BOOT_EMAIL,
       });
       setGraceHoursInput(String(hrs));
-      showToast(`Offline subscription grace set to ${hrs} hours`, 'success');
+      setSupportPhoneInput(cleanPhone);
+      showToast(`Platform config updated (${hrs}h grace, support ${cleanPhone})`, 'success');
       void loadAdminExtras();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to save platform config', 'error');
@@ -695,6 +820,13 @@ export const SuperAdminPage: React.FC<{
             {tab === 'businesses' && (
               <>
                 <button
+                  type="button"
+                  onClick={() => setLockPreviewOpen(true)}
+                  className="inline-flex items-center gap-1 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 px-3 py-2 text-xs font-semibold"
+                >
+                  <ShieldAlert className="w-3.5 h-3.5" /> Lock Preview
+                </button>
+                <button
                   onClick={() => void loadBusinesses()}
                   disabled={loadingBiz}
                   className="inline-flex items-center gap-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold disabled:opacity-60"
@@ -705,17 +837,30 @@ export const SuperAdminPage: React.FC<{
                   onClick={() =>
                     exportCSV(
                       'sales360_businesses.csv',
-                      ['Business', 'Type', 'Location', 'Phone', 'Email', 'Status', 'Last Login', 'Last Sale'],
-                      filteredBusinesses.map(({ business, subscription }) => [
-                        business.name,
-                        business.type,
-                        business.location,
-                        business.phone,
-                        business.email,
-                        subscription?.status || 'unknown',
-                        business.lastLoginAt || '',
-                        business.lastSaleAt || '',
-                      ])
+                      ['Business', 'Owner', 'Type', 'Location', 'Phone', 'Email', 'Staff', 'Status', 'Last Login', 'Last Sale'],
+                      filteredBusinesses.map(({ business, subscription, activity, ownerName, staffCount }) => {
+                        const ev = evaluateSubscriptionState({
+                          subscription,
+                          nowMs: serverNowMs,
+                          isOnline: true,
+                          offlineGraceHours: 48,
+                          hasLoaded: true,
+                        });
+                        const loginMs = getLatestTimestampMs(activity?.lastLoginAt, business.lastLoginAt);
+                        const saleMs = getLatestTimestampMs(activity?.lastSaleAt, business.lastSaleAt);
+                        return [
+                          business.name,
+                          ownerName,
+                          business.type,
+                          business.location,
+                          business.phone,
+                          business.email,
+                          staffCount,
+                          ev.effectiveStatus,
+                          loginMs ? new Date(loginMs).toISOString() : '',
+                          saleMs ? new Date(saleMs).toISOString() : '',
+                        ];
+                      })
                     )
                   }
                   className="inline-flex items-center gap-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold"
@@ -728,14 +873,23 @@ export const SuperAdminPage: React.FC<{
                       title: 'Registered Businesses Directory',
                       subtitle: 'JEFF SALES360 Tenants',
                       businessName: 'JEFF SALES360 Admin',
-                      columns: ['Business', 'Type', 'Location', 'Phone', 'Status'],
-                      rows: filteredBusinesses.map(({ business, subscription }) => [
-                        business.name,
-                        business.type.toUpperCase(),
-                        business.location,
-                        business.phone,
-                        (subscription?.manualLocked ? 'LOCKED' : subscription?.status || 'UNKNOWN').toUpperCase(),
-                      ]),
+                      columns: ['Business', 'Owner', 'Type', 'Phone', 'Status'],
+                      rows: filteredBusinesses.map(({ business, subscription, ownerName }) => {
+                        const ev = evaluateSubscriptionState({
+                          subscription,
+                          nowMs: serverNowMs,
+                          isOnline: true,
+                          offlineGraceHours: 48,
+                          hasLoaded: true,
+                        });
+                        return [
+                          business.name,
+                          ownerName,
+                          business.type.toUpperCase(),
+                          business.phone,
+                          ev.effectiveStatus.toUpperCase(),
+                        ];
+                      }),
                       filename: 'sales360_businesses.pdf',
                     })
                   }
@@ -991,23 +1145,34 @@ export const SuperAdminPage: React.FC<{
                         </td>
                       </tr>
                     ) : (
-                      filteredBusinesses.map(({ business, subscription }) => {
-                        const now = Date.now();
-                        const isLockedFlag = subscription?.manualLocked || subscription?.status === 'locked';
-                        const endTs =
-                          subscription?.status === 'trial'
-                            ? subscription.trialEndsAt
-                            : subscription?.currentPeriodEnd;
-                        const endMs = endTs?.toMillis?.() ?? 0;
-                        const isExpired = !isLockedFlag && endMs > 0 && now >= endMs;
-                        const daysLeft = endMs > now ? Math.ceil((endMs - now) / (24 * 60 * 60 * 1000)) : 0;
+                      filteredBusinesses.map(({ business, subscription, activity, ownerName, staffCount, errorCount }) => {
+                        const evalState = evaluateSubscriptionState({
+                          subscription,
+                          nowMs: serverNowMs,
+                          isOnline: true,
+                          offlineGraceHours: 48,
+                          hasLoaded: true,
+                        });
+                        const isManualLocked = evalState.lockType === 'manual';
                         const lockBusy = busyKey === `lock_${business.id}`;
                         const closure = closureMap.get(business.id);
+                        const lastLoginMs = getLatestTimestampMs(activity?.lastLoginAt, business.lastLoginAt);
+                        const lastSaleMs = getLatestTimestampMs(activity?.lastSaleAt, business.lastSaleAt);
+                        const statusLabel =
+                          evalState.effectiveStatus === 'manual_locked'
+                            ? 'MANUALLY LOCKED'
+                            : evalState.effectiveStatus === 'expired' || evalState.effectiveStatus === 'missing'
+                            ? 'EXPIRED'
+                            : evalState.effectiveStatus === 'expiring_soon'
+                            ? 'EXPIRING IN 7D'
+                            : evalState.effectiveStatus === 'trial'
+                            ? 'TRIAL'
+                            : 'ACTIVE';
 
                         return (
                           <tr key={business.id}>
                             <td className="py-3 px-4">
-                              <div className="font-bold flex items-center gap-1.5">
+                              <div className="font-bold flex flex-wrap items-center gap-1.5">
                                 <Building2 className="w-3.5 h-3.5 text-blue-900 dark:text-blue-400" />
                                 {business.name}
                                 {closure && (
@@ -1015,35 +1180,60 @@ export const SuperAdminPage: React.FC<{
                                     Closure: {closure.status}
                                   </span>
                                 )}
+                                {errorCount > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setHealthBizFilter(business.id);
+                                      setTab('health');
+                                    }}
+                                    className="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 font-semibold hover:underline"
+                                  >
+                                    {errorCount} error{errorCount === 1 ? '' : 's'}
+                                  </button>
+                                )}
                               </div>
                               <div className="text-[11px] font-mono text-slate-500">
-                                Login: {formatShortDate(business.lastLoginAt)} · Sale: {formatShortDate(business.lastSaleAt)}
+                                Login: {formatShortDate(lastLoginMs)} · Sale: {formatShortDate(lastSaleMs)}
                               </div>
                             </td>
                             <td className="py-3 px-4">
                               <div className="uppercase font-semibold">{business.type}</div>
-                              <div className="text-[11px] text-slate-500">{business.location}</div>
+                              <div className="text-[11px] text-slate-500">
+                                {business.location} · {staffCount} staff
+                              </div>
                             </td>
                             <td className="py-3 px-4">
-                              <div className="font-mono">{business.phone}</div>
+                              <div className="font-semibold text-slate-900 dark:text-white">{ownerName}</div>
+                              <div className="font-mono text-[11px]">{business.phone}</div>
                               <div className="text-[11px] text-slate-500">{business.email}</div>
                             </td>
                             <td className="py-3 px-4 font-mono">
                               <div
                                 className={`uppercase font-bold ${
-                                  isLockedFlag || isExpired
+                                  evalState.isLocked
                                     ? 'text-red-600'
-                                    : subscription?.status === 'active'
-                                    ? 'text-green-600'
-                                    : 'text-blue-900 dark:text-blue-400'
+                                    : evalState.effectiveStatus === 'expiring_soon'
+                                    ? 'text-amber-600'
+                                    : evalState.isTrial
+                                    ? 'text-blue-900 dark:text-blue-400'
+                                    : 'text-green-600'
                                 }`}
                               >
-                                {isLockedFlag ? 'LOCKED' : isExpired ? 'EXPIRED' : subscription?.status || 'none'}
-                                {!isLockedFlag && !isExpired ? ` (${daysLeft}d left)` : ''}
+                                {statusLabel}
+                                {!evalState.isLocked ? ` (${evalState.daysLeft}d left)` : ''}
                               </div>
                               <div className="text-[11px] text-slate-500">
-                                Ends: {endTs?.toDate?.().toLocaleDateString('en-KE') || '-'}
+                                Ends:{' '}
+                                {evalState.expiryMs > 0
+                                  ? new Date(evalState.expiryMs).toLocaleDateString('en-KE')
+                                  : '-'}
                               </div>
+                              {isManualLocked && subscription?.lockReason && (
+                                <div className="text-[10px] font-sans text-red-600 truncate max-w-[200px]">
+                                  {subscription.lockReason}
+                                </div>
+                              )}
                             </td>
                             <td className="py-3 px-4 text-right">
                               <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
@@ -1063,20 +1253,20 @@ export const SuperAdminPage: React.FC<{
                                   <Calendar className="w-3.5 h-3.5" /> Extend
                                 </button>
                                 <button
-                                  onClick={() => void handleManualLockToggle(business, subscription)}
+                                  onClick={() => openLockModal(business, subscription)}
                                   disabled={!!busyKey || !isOnline}
                                   className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 font-semibold text-white disabled:opacity-60 ${
-                                    isLockedFlag ? 'bg-green-600' : 'bg-red-600'
+                                    isManualLocked ? 'bg-green-600' : 'bg-red-600'
                                   }`}
                                 >
                                   {lockBusy ? (
                                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                  ) : isLockedFlag ? (
+                                  ) : isManualLocked ? (
                                     <Unlock className="w-3.5 h-3.5" />
                                   ) : (
                                     <Lock className="w-3.5 h-3.5" />
                                   )}
-                                  {isLockedFlag ? 'Unlock' : 'Lock'}
+                                  {isManualLocked ? 'Unlock' : 'Lock'}
                                 </button>
                                 <button
                                   onClick={() => {
@@ -1105,26 +1295,41 @@ export const SuperAdminPage: React.FC<{
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <div className="space-y-6">
               <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-3">
-                <h3 className="text-sm font-bold">Offline Subscription Grace Period</h3>
+                <h3 className="text-sm font-bold">Platform Subscription &amp; Support Config</h3>
                 <p className="text-xs text-slate-500">
-                  Controls how many hours past subscription expiry a business can keep working while offline before re-checking server status.
+                  Configure offline grace hours past expiry and the support phone number displayed on manually suspended accounts.
                 </p>
-                <form onSubmit={handleSaveGraceHours} className="flex items-center gap-2">
-                  <input
-                    type="number"
-                    min={1}
-                    max={336}
-                    value={graceHoursInput}
-                    onChange={(e) => setGraceHoursInput(e.target.value)}
-                    className="w-28 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono"
-                  />
-                  <span className="text-xs text-slate-500">hours (default 48h)</span>
+                <form onSubmit={handleSaveGraceHours} className="space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold mb-1">Offline Grace (hours, 0-168)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={168}
+                        value={graceHoursInput}
+                        onChange={(e) => setGraceHoursInput(e.target.value)}
+                        className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold mb-1">Support Contact Phone</label>
+                      <input
+                        type="text"
+                        required
+                        value={supportPhoneInput}
+                        onChange={(e) => setSupportPhoneInput(e.target.value)}
+                        placeholder={MPESA_PAY_NUMBER}
+                        className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono"
+                      />
+                    </div>
+                  </div>
                   <button
                     type="submit"
                     disabled={savingGrace || !isOnline}
-                    className="ml-auto rounded-xl bg-green-600 hover:bg-green-700 text-white px-4 py-2 text-xs font-semibold disabled:opacity-60"
+                    className="rounded-xl bg-green-600 hover:bg-green-700 text-white px-4 py-2 text-xs font-semibold disabled:opacity-60"
                   >
-                    {savingGrace ? 'Saving...' : 'Save Grace Period'}
+                    {savingGrace ? 'Saving...' : 'Save Platform Config'}
                   </button>
                 </form>
               </div>
@@ -1281,11 +1486,22 @@ export const SuperAdminPage: React.FC<{
             </div>
 
             <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
-              <div className="px-5 py-4 border-b border-slate-100 dark:border-slate-800">
-                <h3 className="text-sm font-bold">Recent Errors &amp; Sanitized Client Log (No PII)</h3>
-                <p className="text-xs text-slate-500">
-                  Captures failed writes and unhandled UI exceptions without exposing customer names, emails, or phone numbers.
-                </p>
+              <div className="px-5 py-4 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold">Recent Errors &amp; Sanitized Client Log (No PII)</h3>
+                  <p className="text-xs text-slate-500">
+                    Captures failed writes and unhandled UI exceptions without exposing customer names, emails, or phone numbers.
+                  </p>
+                </div>
+                {healthBizFilter && (
+                  <button
+                    type="button"
+                    onClick={() => setHealthBizFilter('')}
+                    className="rounded-lg bg-amber-100 dark:bg-amber-950 text-amber-900 dark:text-amber-200 px-3 py-1 text-xs font-semibold"
+                  >
+                    Showing business {healthBizFilter} · Clear filter
+                  </button>
+                )}
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
@@ -1301,14 +1517,16 @@ export const SuperAdminPage: React.FC<{
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {errorLogs.length === 0 ? (
+                    {errorLogs.filter((e) => !healthBizFilter || e.businessId === healthBizFilter).length === 0 ? (
                       <tr>
                         <td colSpan={7} className="py-10 text-center text-slate-500">
                           No recent client errors logged.
                         </td>
                       </tr>
                     ) : (
-                      errorLogs.map((e) => (
+                      errorLogs
+                        .filter((e) => !healthBizFilter || e.businessId === healthBizFilter)
+                        .map((e) => (
                         <tr key={e.id}>
                           <td className="py-2.5 px-4 font-mono whitespace-nowrap">
                             {e.createdAt?.toDate?.().toLocaleString('en-KE') || '-'}
@@ -1454,6 +1672,202 @@ export const SuperAdminPage: React.FC<{
               <button onClick={() => setControlBiz(null)} className="text-xs text-slate-500">
                 Close
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Payment Warning Confirmation Modal (Duplicate M-Pesa Code / Non-1000 Amount) */}
+      {approveConfirmTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-4">
+            <h3 className="text-base font-bold text-amber-600 flex items-center gap-2">
+              <AlertTriangle className="w-5 h-5" /> Verify Payment Before Approving
+            </h3>
+            <p className="text-xs text-slate-600 dark:text-slate-300">
+              Business: <strong>{approveConfirmTarget.payment.businessName}</strong> · Code{' '}
+              <span className="font-mono font-bold">{approveConfirmTarget.payment.mpesaTransactionCode}</span>
+            </p>
+            <ul className="list-disc list-inside text-xs text-red-700 dark:text-red-300 space-y-1">
+              {approveConfirmTarget.warnings.map((w) => (
+                <li key={w}>{w}</li>
+              ))}
+            </ul>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setApproveConfirmTarget(null)}
+                className="px-3 py-2 text-xs font-medium text-slate-600 dark:text-slate-400"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={!!busyKey || !isOnline}
+                onClick={() => void executeApprove(approveConfirmTarget.payment)}
+                className="rounded-xl bg-green-600 hover:bg-green-700 text-white px-4 py-2 text-xs font-semibold disabled:opacity-60"
+              >
+                {busyKey === `pay_${approveConfirmTarget.payment.id}` ? 'Approving...' : 'Approve (+30d)'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Manual Lock / Unlock Confirmation Modal */}
+      {lockModalTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-4">
+            <h3 className={`text-base font-bold ${lockModalTarget.mode === 'lock' ? 'text-red-600' : 'text-green-600'}`}>
+              {lockModalTarget.mode === 'lock'
+                ? `Suspend Business · ${lockModalTarget.business.name}`
+                : `Unlock Business · ${lockModalTarget.business.name}`}
+            </h3>
+            <form onSubmit={handleConfirmLockAction} className="space-y-3">
+              {lockModalTarget.mode === 'lock' ? (
+                <>
+                  <p className="text-xs text-slate-600 dark:text-slate-300">
+                    Suspending locks the owner, all staff, and any queue display immediately until you unlock it.
+                  </p>
+                  <div>
+                    <label className="block text-xs font-semibold mb-1">Suspension Reason *</label>
+                    <input
+                      type="text"
+                      required
+                      value={lockReasonInput}
+                      onChange={(e) => setLockReasonInput(e.target.value)}
+                      placeholder="e.g. Unpaid balance or support hold"
+                      className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs"
+                    />
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {['Subscription unpaid', 'Support verification hold', 'Requested by owner'].map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setLockReasonInput(preset)}
+                        className="rounded-lg border border-slate-200 dark:border-slate-700 px-2 py-1 text-[11px] hover:bg-slate-50 dark:hover:bg-slate-800"
+                      >
+                        {preset}
+                      </button>
+                    ))}
+                  </div>
+                </>
+              ) : (
+                <div className="rounded-xl bg-slate-50 dark:bg-slate-950 p-3 text-xs space-y-1">
+                  <div>
+                    Lock reason: <strong>{lockModalTarget.subscription?.lockReason || 'Manual suspension'}</strong>
+                  </div>
+                  <div className="text-slate-500">
+                    Unlocking restores this account&apos;s prior status based on its trial/active end date.
+                  </div>
+                </div>
+              )}
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setLockModalTarget(null)}
+                  className="px-3 py-2 text-xs font-medium text-slate-600 dark:text-slate-400"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={!!busyKey || !isOnline}
+                  className={`rounded-xl text-white px-4 py-2 text-xs font-semibold disabled:opacity-60 ${
+                    lockModalTarget.mode === 'lock' ? 'bg-red-600' : 'bg-green-600'
+                  }`}
+                >
+                  {busyKey === `lock_${lockModalTarget.business.id}`
+                    ? 'Saving...'
+                    : lockModalTarget.mode === 'lock'
+                    ? 'Confirm Suspend'
+                    : 'Confirm Unlock'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Lock Preview Modal (Read-only Expiry Computation Verification) */}
+      {lockPreviewOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-4xl rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-4 max-h-[85vh] flex flex-col">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h3 className="text-base font-bold">Subscription Lock Preview (Read-Only Dry Run)</h3>
+                <p className="text-xs text-slate-500">
+                  Shows exactly what the date-based lock logic computes for every existing business before deploying rules.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLockPreviewOpen(false)}
+                className="rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-semibold"
+              >
+                Close
+              </button>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+              <div className="rounded-xl bg-green-50 dark:bg-green-950/30 p-3">
+                <div className="text-slate-500">Unlocked (Active/Trial)</div>
+                <div className="font-mono font-bold text-green-700 dark:text-green-300 text-base">
+                  {lockPreviewRows.filter((r) => !r.wouldLock).length}
+                </div>
+              </div>
+              <div className="rounded-xl bg-red-50 dark:bg-red-950/30 p-3">
+                <div className="text-slate-500">Expired (Would Lock)</div>
+                <div className="font-mono font-bold text-red-700 dark:text-red-300 text-base">
+                  {lockPreviewRows.filter((r) => r.lockCategory === 'expired').length}
+                </div>
+              </div>
+              <div className="rounded-xl bg-amber-50 dark:bg-amber-950/30 p-3">
+                <div className="text-slate-500">Manually Locked</div>
+                <div className="font-mono font-bold text-amber-700 dark:text-amber-300 text-base">
+                  {lockPreviewRows.filter((r) => r.lockCategory === 'manual_locked').length}
+                </div>
+              </div>
+              <div className="rounded-xl bg-slate-100 dark:bg-slate-800 p-3">
+                <div className="text-slate-500">Malformed / Missing</div>
+                <div className="font-mono font-bold text-slate-900 dark:text-white text-base">
+                  {lockPreviewRows.filter((r) => r.lockCategory === 'malformed_or_missing').length}
+                </div>
+              </div>
+            </div>
+            <div className="overflow-auto flex-1 rounded-xl border border-slate-200 dark:border-slate-800">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-slate-500 uppercase">
+                  <tr>
+                    <th className="py-2.5 px-3">Business</th>
+                    <th className="py-2.5 px-3">Type</th>
+                    <th className="py-2.5 px-3">Raw / Computed</th>
+                    <th className="py-2.5 px-3">End Date</th>
+                    <th className="py-2.5 px-3 text-right">Days Left</th>
+                    <th className="py-2.5 px-3">Would Lock?</th>
+                    <th className="py-2.5 px-3">Notes / Warning</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {lockPreviewRows.map((row) => (
+                    <tr key={row.businessId}>
+                      <td className="py-2 px-3 font-semibold">{row.businessName}</td>
+                      <td className="py-2 px-3 uppercase">{row.type}</td>
+                      <td className="py-2 px-3 font-mono">
+                        {row.rawStatus} &rarr; {row.computedStatus}
+                      </td>
+                      <td className="py-2 px-3 font-mono">{row.endDateISO}</td>
+                      <td className="py-2 px-3 text-right font-mono">{row.daysLeft}d</td>
+                      <td className="py-2 px-3 font-bold">
+                        <span className={row.wouldLock ? 'text-red-600' : 'text-green-600'}>
+                          {row.wouldLock ? 'LOCKED' : 'UNLOCKED'}
+                        </span>
+                      </td>
+                      <td className="py-2 px-3 text-amber-700 dark:text-amber-300">{row.warning || '-'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           </div>
         </div>

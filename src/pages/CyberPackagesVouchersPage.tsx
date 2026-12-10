@@ -64,24 +64,25 @@ export const CyberPackagesVouchersPage: React.FC<{
     activeBranchId,
     member,
     permissions,
-    adminViewBusinessId,
+    isReadOnlyInspect,
   } = useAuth();
   const { showToast } = useToast();
 
-  const isManagerOrOwner =
-    member?.role === 'owner' || member?.role === 'manager' || !!adminViewBusinessId;
   const activeBranch = useMemo(
     () => branches.find((b) => b.id === activeBranchId) || branches[0],
     [branches, activeBranchId]
   );
 
-  const canManageCyber = isManagerOrOwner || Boolean(permissions.manageCyber);
-  const canSell = isManagerOrOwner || permissions.makeSales;
+  const isPrivilegedRole = member?.role === 'owner' || member?.role === 'manager';
+  const canManageCyber =
+    !isReadOnlyInspect && (isPrivilegedRole || Boolean(permissions.manageCyber));
+  const canSell = !isReadOnlyInspect && (isPrivilegedRole || permissions.makeSales);
   const canWalletTopUp =
-    isManagerOrOwner ||
-    permissions.manageCustomers ||
-    permissions.makeSales ||
-    Boolean(permissions.runSessions);
+    !isReadOnlyInspect &&
+    (isPrivilegedRole ||
+      permissions.manageCustomers ||
+      permissions.makeSales ||
+      Boolean(permissions.runSessions));
   const walletEnabled = Boolean(business?.settings.cyberWalletEnabled);
 
   const [tab, setTab] = useState<'packages' | 'vouchers' | 'wallet'>('packages');
@@ -197,6 +198,7 @@ export const CyberPackagesVouchersPage: React.FC<{
   }, [activeCustomers, walletSearch]);
 
   const openNewPkg = () => {
+    if (!canManageCyber) return;
     setEditingPkg(null);
     setPkgName('');
     setPkgMinutes('60');
@@ -209,6 +211,7 @@ export const CyberPackagesVouchersPage: React.FC<{
   };
 
   const openEditPkg = (pkg: CyberPackage) => {
+    if (!canManageCyber) return;
     setEditingPkg(pkg);
     setPkgName(pkg.name);
     setPkgMinutes(String(pkg.minutes));
@@ -228,7 +231,7 @@ export const CyberPackagesVouchersPage: React.FC<{
 
   const handleSavePkg = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!business || savingPkg) return;
+    if (!business || savingPkg || !canManageCyber) return;
     const parsed = cyberPackageSchema.safeParse({
       name: pkgName,
       minutes: pkgMinutes,
@@ -318,6 +321,7 @@ export const CyberPackagesVouchersPage: React.FC<{
   };
 
   const openBatchGenerator = () => {
+    if (!canManageCyber) return;
     const firstActive = packages.find((p) => p.active !== false) || packages[0];
     setBatchPkgId(firstActive?.id || '');
     setBatchQty('10');
@@ -327,7 +331,7 @@ export const CyberPackagesVouchersPage: React.FC<{
 
   const handleGenerateBatch = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!business || !activeBranch || !user || generatingBatch) return;
+    if (!business || !activeBranch || !user || generatingBatch || !canManageCyber) return;
     const parsed = cyberVoucherBatchSchema.safeParse({
       packageId: batchPkgId,
       quantity: batchQty,
@@ -392,7 +396,7 @@ export const CyberPackagesVouchersPage: React.FC<{
 
   const handleSellSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!business || !activeBranch || !user || !sellPkg || selling) return;
+    if (!business || !activeBranch || !user || !sellPkg || selling || !canSell) return;
 
     const selectedCust = customers.find((c) => c.id === sellCustomerId) || null;
     if (sellPaymentMethod === 'mpesa' && !sellMpesaRef.trim()) {
@@ -487,7 +491,7 @@ export const CyberPackagesVouchersPage: React.FC<{
 
   const handleTopUpSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!business || !activeBranch || !user || !topUpModalCustomer || savingTopUp) return;
+    if (!business || !activeBranch || !user || !topUpModalCustomer || savingTopUp || !canWalletTopUp) return;
     const parsed = walletTopUpSchema.safeParse({
       amount: topUpAmount,
       method: topUpMethod,

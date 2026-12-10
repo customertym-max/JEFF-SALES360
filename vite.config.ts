@@ -90,8 +90,8 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
-          type: 'module',
+          // Disabled in dev because vite-plugin-pwa calls import.meta.hot.send before/without WS connect in Vite 8 preview.
+          enabled: false,
         },
       }),
       // Copies src/assets into dist/ so root-relative URLs like

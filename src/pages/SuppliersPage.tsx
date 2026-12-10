@@ -71,12 +71,26 @@ export const SuppliersPage: React.FC<{
   supplierPayments?: SupplierPayment[];
   products: Product[];
 }> = ({ suppliers, purchases, supplierPayments = [], products }) => {
-  const { business, branches, activeBranchId, user, member, permissions } = useAuth();
+  const {
+    business,
+    branches,
+    activeBranchId,
+    user,
+    member,
+    permissions,
+    isReadOnlyInspect,
+    adminViewBusinessId,
+  } = useAuth();
   const { showToast } = useToast();
 
-  const isManagerOrOwner = member?.role === 'owner' || member?.role === 'manager';
-  const canManageSuppliers = Boolean(isManagerOrOwner || permissions.manageSuppliers);
-  const canEditPrices = Boolean(isManagerOrOwner || permissions.editPrices);
+  const isManagerOrOwner =
+    member?.role === 'owner' || member?.role === 'manager' || !!adminViewBusinessId;
+  const canManageSuppliers =
+    !isReadOnlyInspect &&
+    Boolean(member?.role === 'owner' || member?.role === 'manager' || permissions.manageSuppliers);
+  const canEditPrices =
+    !isReadOnlyInspect &&
+    Boolean(member?.role === 'owner' || member?.role === 'manager' || permissions.editPrices);
   const activeBranch = useMemo(
     () => branches.find((b) => b.id === activeBranchId),
     [branches, activeBranchId]
@@ -174,6 +188,7 @@ export const SuppliersPage: React.FC<{
   }, [suppliers, search]);
 
   const openSupModal = (s?: Supplier) => {
+    if (!canManageSuppliers) return;
     setEditing(s || null);
     setName(s?.name || '');
     setContactPerson(s?.contactPerson || '');
@@ -190,7 +205,7 @@ export const SuppliersPage: React.FC<{
 
   const handleSaveSupplier = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!business || savingSup) return;
+    if (!business || savingSup || !canManageSuppliers) return;
     setSupError(null);
     const parsed = supplierSchema.safeParse({
       name,
@@ -276,7 +291,7 @@ export const SuppliersPage: React.FC<{
 
   const handleCreatePO = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!business || !activeBranchId || !user || savingPo) return;
+    if (!business || !activeBranchId || !user || savingPo || !canManageSuppliers) return;
     setPoError(null);
     const sup = suppliers.find((s) => s.id === poSupplierId);
     if (!sup || poItems.length === 0) {
@@ -340,6 +355,7 @@ export const SuppliersPage: React.FC<{
   };
 
   const openReceiveModal = (po: Purchase) => {
+    if (!canManageSuppliers) return;
     setReceivePo(po);
     setReceiveError(null);
     setReceiveLines(
@@ -362,7 +378,7 @@ export const SuppliersPage: React.FC<{
 
   const handleConfirmReceive = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!business || !user || !receivePo || receivingSaving) return;
+    if (!business || !user || !receivePo || receivingSaving || !canManageSuppliers) return;
     setReceiveError(null);
     if (receiveLines.every((l) => l.receiveNowQty <= 0)) {
       showToast('Enter at least 1 unit to receive', 'error');
@@ -406,7 +422,7 @@ export const SuppliersPage: React.FC<{
   };
 
   const handleMarkSent = async (po: Purchase) => {
-    if (!business || !user) return;
+    if (!business || !user || !canManageSuppliers) return;
     setPageError(null);
     try {
       await updatePurchaseOrderStatus({
@@ -435,7 +451,7 @@ export const SuppliersPage: React.FC<{
   };
 
   const handleConfirmCancelPo = async () => {
-    if (!business || !user || !cancelPoTarget) return;
+    if (!business || !user || !cancelPoTarget || !canManageSuppliers) return;
     setPageError(null);
     try {
       await updatePurchaseOrderStatus({
@@ -466,7 +482,7 @@ export const SuppliersPage: React.FC<{
 
   const handleRecordSupplierPayment = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!business || !user || !paySupplier || payingSaving) return;
+    if (!business || !user || !paySupplier || payingSaving || !canManageSuppliers) return;
     setPayError(null);
     const parsed = supplierPaymentSchema.safeParse({
       amount: Number(payAmount || 0),
@@ -557,24 +573,26 @@ export const SuppliersPage: React.FC<{
           </button>
         </div>
 
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => openSupModal()}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-xs font-semibold min-h-[40px]"
-          >
-            <Plus className="w-4 h-4" /> Add Supplier
-          </button>
-          <button
-            onClick={() => {
-              setPoItems([]);
-              setPoError(null);
-              setPoModal(true);
-            }}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-blue-900 hover:bg-blue-800 text-white px-4 py-2 text-xs font-semibold min-h-[40px]"
-          >
-            <ClipboardList className="w-4 h-4" /> New Purchase / PO
-          </button>
-        </div>
+        {canManageSuppliers && (
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => openSupModal()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-xs font-semibold min-h-[40px]"
+            >
+              <Plus className="w-4 h-4" /> Add Supplier
+            </button>
+            <button
+              onClick={() => {
+                setPoItems([]);
+                setPoError(null);
+                setPoModal(true);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-blue-900 hover:bg-blue-800 text-white px-4 py-2 text-xs font-semibold min-h-[40px]"
+            >
+              <ClipboardList className="w-4 h-4" /> New Purchase / PO
+            </button>
+          </div>
+        )}
       </div>
 
       <SaveErrorBanner error={pageError} onDismiss={() => setPageError(null)} />
@@ -611,12 +629,14 @@ export const SuppliersPage: React.FC<{
                         {suppliers.length === 0 ? (
                           <div className="space-y-3">
                             <p>No suppliers registered yet.</p>
-                            <button
-                              onClick={() => openSupModal()}
-                              className="inline-flex items-center gap-1.5 rounded-xl bg-blue-900 text-white px-4 py-2 text-xs font-semibold"
-                            >
-                              <Plus className="w-4 h-4" /> Add your first supplier
-                            </button>
+                            {canManageSuppliers && (
+                              <button
+                                onClick={() => openSupModal()}
+                                className="inline-flex items-center gap-1.5 rounded-xl bg-blue-900 text-white px-4 py-2 text-xs font-semibold"
+                              >
+                                <Plus className="w-4 h-4" /> Add your first supplier
+                              </button>
+                            )}
                           </div>
                         ) : (
                           'No suppliers match your search.'
@@ -651,7 +671,7 @@ export const SuppliersPage: React.FC<{
                         </td>
                         <td className="py-3 px-4 text-right">
                           <div className="inline-flex items-center gap-1.5">
-                            {Number(s.balanceOwed || 0) > 0 && (
+                            {canManageSuppliers && Number(s.balanceOwed || 0) > 0 && (
                               <button
                                 onClick={() => {
                                   setPaySupplier(s);
@@ -680,12 +700,14 @@ export const SuppliersPage: React.FC<{
                                 <FileText className="w-3.5 h-3.5" /> Statement
                               </button>
                             )}
-                            <button
-                              onClick={() => openSupModal(s)}
-                              className="rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 font-semibold"
-                            >
-                              Edit
-                            </button>
+                            {canManageSuppliers && (
+                              <button
+                                onClick={() => openSupModal(s)}
+                                className="rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 font-semibold"
+                              >
+                                Edit
+                              </button>
+                            )}
                           </div>
                         </td>
                       </tr>
@@ -766,7 +788,7 @@ export const SuppliersPage: React.FC<{
                                 <Download className="w-3.5 h-3.5" /> PDF
                               </button>
                             )}
-                            {canSend && (
+                            {canManageSuppliers && canSend && (
                               <button
                                 onClick={() => void handleMarkSent(po)}
                                 className="inline-flex items-center gap-1 rounded-lg bg-blue-900 text-white px-2.5 py-1.5 font-semibold"
@@ -774,7 +796,7 @@ export const SuppliersPage: React.FC<{
                                 <Send className="w-3.5 h-3.5" /> Send
                               </button>
                             )}
-                            {canReceive && (
+                            {canManageSuppliers && canReceive && (
                               <button
                                 onClick={() => openReceiveModal(po)}
                                 className="inline-flex items-center gap-1 rounded-lg bg-green-600 text-white px-2.5 py-1.5 font-semibold"
@@ -782,7 +804,7 @@ export const SuppliersPage: React.FC<{
                                 <Truck className="w-3.5 h-3.5" /> Receive
                               </button>
                             )}
-                            {canCancel && (
+                            {canManageSuppliers && canCancel && (
                               <button
                                 onClick={() => setCancelPoTarget(po)}
                                 className="inline-flex items-center gap-1 rounded-lg border border-red-200 dark:border-red-900 text-red-600 px-2 py-1.5 font-semibold"

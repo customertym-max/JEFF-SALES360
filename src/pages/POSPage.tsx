@@ -1,4 +1,4 @@
-import React, { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Award,
@@ -62,10 +62,11 @@ export const POSPage: React.FC<{
   sales: Sale[];
   onNavigate?: (tab: string) => void;
 }> = ({ products, services = [], cashierShifts = [], customers = [], sales, onNavigate }) => {
-  const { business, branches, activeBranchId, user, member, permissions } = useAuth();
+  const { business, branches, activeBranchId, user, member, permissions, isReadOnlyInspect } = useAuth();
   const { setSaleInProgress } = usePWA();
   const { isSupported: wakeSupported, isActive: wakeActive, toggle: toggleWake } = useWakeLock('pos');
   const { showToast } = useToast();
+  const hydratedCartBizRef = useRef<string>('');
 
   const isCyberMode = business?.type === 'cyber' || business?.settings.cyberEnabled;
   const [catalogMode, setCatalogMode] = useState<'services' | 'products'>(
@@ -274,6 +275,7 @@ export const POSPage: React.FC<{
 
   const handleProductTileClick = useCallback(
     (product: Product) => {
+      if (isReadOnlyInspect) return;
       if (!allowNegativeStock && product.stockQty <= 0) {
         showToast(
           `${product.name} is out of stock. Restock in Inventory or allow negative stock in Settings.`,
@@ -288,10 +290,11 @@ export const POSPage: React.FC<{
       }
       commitProductToCart(product, 1);
     },
-    [allowNegativeStock, commitProductToCart, showToast]
+    [isReadOnlyInspect, allowNegativeStock, commitProductToCart, showToast]
   );
 
   const addServiceToCart = useCallback((srv: CyberService) => {
+    if (isReadOnlyInspect) return;
     setCart((prev) => {
       const idx = prev.findIndex((c) => c.productId === srv.id);
       if (idx >= 0) {
@@ -320,7 +323,7 @@ export const POSPage: React.FC<{
         },
       ];
     });
-  }, []);
+  }, [isReadOnlyInspect]);
 
   const handleBarcodeDetected = useCallback(
     (code: string) => {
@@ -467,6 +470,78 @@ export const POSPage: React.FC<{
     setCheckoutError(null);
   }, [cart, paymentMethod, selectedCustomerId, cartDiscount, amountTendered, mpesaRef, splitAmounts]);
 
+  // Hydrate persisted draft cart on mount/unlock (C4)
+  useEffect(() => {
+    if (!business?.id || isReadOnlyInspect) return;
+    if (hydratedCartBizRef.current === business.id) return;
+    hydratedCartBizRef.current = business.id;
+    try {
+      const raw = localStorage.getItem(`sales360_pos_cart_${business.id}`);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as {
+        cart?: SaleLineItem[];
+        cartDiscount?: number;
+        promotionName?: string;
+        selectedCustomerId?: string;
+        walkInCustomerName?: string;
+        redeemPoints?: number;
+        paymentMethod?: PaymentMethod;
+        resumedSaleId?: string;
+      };
+      if (Array.isArray(parsed.cart) && parsed.cart.length > 0) {
+        setCart(parsed.cart);
+        if (typeof parsed.cartDiscount === 'number') setCartDiscount(parsed.cartDiscount);
+        if (typeof parsed.promotionName === 'string') setPromotionName(parsed.promotionName);
+        if (typeof parsed.selectedCustomerId === 'string') setSelectedCustomerId(parsed.selectedCustomerId);
+        if (typeof parsed.walkInCustomerName === 'string') setWalkInCustomerName(parsed.walkInCustomerName);
+        if (typeof parsed.redeemPoints === 'number') setRedeemPoints(parsed.redeemPoints);
+        if (parsed.paymentMethod) setPaymentMethod(parsed.paymentMethod);
+        if (typeof parsed.resumedSaleId === 'string') setResumedSaleId(parsed.resumedSaleId);
+      }
+    } catch {
+      // Ignore corrupt local draft
+    }
+  }, [business?.id, isReadOnlyInspect]);
+
+  // Keep draft cart saved in localStorage so subscription lock never loses an in-progress sale (C4)
+  useEffect(() => {
+    if (!business?.id || isReadOnlyInspect) return;
+    if (hydratedCartBizRef.current !== business.id) return;
+    const key = `sales360_pos_cart_${business.id}`;
+    try {
+      if (cart.length === 0) {
+        localStorage.removeItem(key);
+      } else {
+        localStorage.setItem(
+          key,
+          JSON.stringify({
+            cart,
+            cartDiscount,
+            promotionName,
+            selectedCustomerId,
+            walkInCustomerName,
+            redeemPoints,
+            paymentMethod,
+            resumedSaleId,
+          })
+        );
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [
+    business?.id,
+    isReadOnlyInspect,
+    cart,
+    cartDiscount,
+    promotionName,
+    selectedCustomerId,
+    walkInCustomerName,
+    redeemPoints,
+    paymentMethod,
+    resumedSaleId,
+  ]);
+
   const resetCart = () => {
     setCart([]);
     setCartDiscount(0);
@@ -484,10 +559,17 @@ export const POSPage: React.FC<{
     setCreditOverrideReason('');
     setCreditOverrideInfo(null);
     setCheckoutError(null);
+    if (business?.id) {
+      try {
+        localStorage.removeItem(`sales360_pos_cart_${business.id}`);
+      } catch {
+        // Ignore
+      }
+    }
   };
 
   const handleCheckout = async (status: 'completed' | 'held', overrideReasonArg?: string) => {
-    if (!business || !user || !activeBranchId || submitting) return;
+    if (isReadOnlyInspect || !business || !user || !activeBranchId || submitting) return;
     setCheckoutError(null);
     if (!isManagerOrOwner && !permissions.makeSales) {
       showToast('You do not have permission to process sales.', 'error');
@@ -671,7 +753,7 @@ export const POSPage: React.FC<{
 
   const handleQuickAddCustomer = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!business || !activeBranchId || quickCustSaving) return;
+    if (isReadOnlyInspect || !business || !activeBranchId || quickCustSaving) return;
 
     const parsed = customerSchema.safeParse({
       name: quickCustName.trim(),
@@ -731,6 +813,7 @@ export const POSPage: React.FC<{
   };
 
   const handleResumeHeld = (held: Sale) => {
+    if (isReadOnlyInspect) return;
     setCart(held.items);
     setCartDiscount(held.discountTotal);
     setPromotionName(held.promotionName || '');
@@ -744,7 +827,7 @@ export const POSPage: React.FC<{
 
   const handleConfirmVoid = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!business || !user || !voidModalSale || voiding) return;
+    if (isReadOnlyInspect || !business || !user || !voidModalSale || voiding) return;
     if (!voidReason.trim()) {
       showToast('Enter a reason to void this receipt.', 'error');
       return;
@@ -1141,9 +1224,10 @@ export const POSPage: React.FC<{
               </select>
               <button
                 type="button"
+                disabled={isReadOnlyInspect}
                 onClick={() => setQuickCustOpen(true)}
                 title="Quick-add customer"
-                className="inline-flex items-center gap-1 rounded-lg bg-blue-900 hover:bg-blue-800 text-white px-2.5 py-1.5 text-[11px] font-semibold shrink-0 min-h-[36px]"
+                className="inline-flex items-center gap-1 rounded-lg bg-blue-900 hover:bg-blue-800 text-white px-2.5 py-1.5 text-[11px] font-semibold shrink-0 min-h-[36px] disabled:opacity-50"
               >
                 <UserPlus className="w-3.5 h-3.5" />
                 Quick Add
@@ -1448,7 +1532,7 @@ export const POSPage: React.FC<{
           <div className="grid grid-cols-3 gap-2 pt-1">
             <button
               type="button"
-              disabled={submitting || cart.length === 0}
+              disabled={submitting || cart.length === 0 || isReadOnlyInspect}
               onClick={() => void handleCheckout('held')}
               className="rounded-xl border border-slate-200 dark:border-slate-700 py-3 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 min-h-[48px] disabled:opacity-50"
             >
@@ -1456,12 +1540,12 @@ export const POSPage: React.FC<{
             </button>
             <button
               type="button"
-              disabled={submitting || cart.length === 0}
+              disabled={submitting || cart.length === 0 || isReadOnlyInspect}
               onClick={() => void handleCheckout('completed')}
               className="col-span-2 rounded-xl bg-green-600 hover:bg-green-700 text-white py-3 text-sm font-bold flex items-center justify-center gap-2 min-h-[48px] disabled:opacity-50"
             >
               <CheckCircle2 className="w-4 h-4" />
-              {submitting ? 'Processing...' : `Complete · ${formatKES(totalAmount)}`}
+              {isReadOnlyInspect ? 'Read-Only Support View' : submitting ? 'Processing...' : `Complete · ${formatKES(totalAmount)}`}
             </button>
           </div>
         </div>
@@ -1621,7 +1705,7 @@ export const POSPage: React.FC<{
                       >
                         <Receipt className="w-3.5 h-3.5" /> Receipt
                       </button>
-                      {s.status === 'completed' && permissions.voidSales && (
+                      {s.status === 'completed' && permissions.voidSales && !isReadOnlyInspect && (
                         <button
                           type="button"
                           onClick={() => {

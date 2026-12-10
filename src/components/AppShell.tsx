@@ -41,6 +41,8 @@ import {
 import { collection, limit, onSnapshot, orderBy, query, where } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
+  fetchRecentErrorLogs,
+  logSupportAccess,
   retryPendingExpenseSummaries,
   retryPendingSaleSummaries,
 } from '../services/firestoreService';
@@ -86,6 +88,7 @@ import {
   CyberVoucher,
   DatePresetId,
   DebtPayment,
+  ErrorLogEntry,
   Expense,
   KinyoziBarber,
   KinyoziChair,
@@ -114,6 +117,8 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
     activeBranchId,
     setActiveBranchId,
     isSuperAdmin,
+    isReadOnlyInspect,
+    subscriptionReady,
     isLocked,
     isOfflineGrace,
     graceHoursRemaining,
@@ -178,7 +183,43 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
   const [kinyoziChairs, setKinyoziChairs] = useState<KinyoziChair[]>([]);
   const [kinyoziBarbers, setKinyoziBarbers] = useState<KinyoziBarber[]>([]);
   const [fixingTotals, setFixingTotals] = useState(false);
+  const [inspectErrorsOpen, setInspectErrorsOpen] = useState(false);
+  const [inspectErrors, setInspectErrors] = useState<ErrorLogEntry[]>([]);
+  const [loadingInspectErrors, setLoadingInspectErrors] = useState(false);
   const lastSummaryRetryKeyRef = useRef<string>('');
+  const lastSupportLogRef = useRef<string>('');
+
+  useEffect(() => {
+    if (!isReadOnlyInspect || !business?.id || !user?.uid) {
+      if (!isReadOnlyInspect) lastSupportLogRef.current = '';
+      return;
+    }
+    const key = `${business.id}_${activeTab}`;
+    if (lastSupportLogRef.current === key) return;
+    lastSupportLogRef.current = key;
+    void logSupportAccess({
+      businessId: business.id,
+      adminUid: user.uid,
+      adminEmail: user.email || '',
+      adminName: user.displayName || user.email || 'Super Admin',
+      action: 'INSPECT_SECTION',
+      section: activeTab,
+    });
+  }, [isReadOnlyInspect, business?.id, user?.uid, user?.email, user?.displayName, activeTab]);
+
+  const handleOpenInspectErrors = async () => {
+    if (!isReadOnlyInspect || !business?.id) return;
+    setInspectErrorsOpen(true);
+    setLoadingInspectErrors(true);
+    try {
+      const all = await fetchRecentErrorLogs(120);
+      setInspectErrors(all.filter((e) => e.businessId === business.id));
+    } catch {
+      setInspectErrors([]);
+    } finally {
+      setLoadingInspectErrors(false);
+    }
+  };
 
   const isManagerOrOwner =
     member?.role === 'owner' || member?.role === 'manager' || !!adminViewBusinessId;
@@ -197,9 +238,9 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
     isManagerOrOwner || Boolean(permissions.runSessions) || permissions.makeSales;
   const canManageCyber = isManagerOrOwner || Boolean(permissions.manageCyber);
 
-  // Live Firestore subscriptions gated on auth + unlocked business + rules permissions
+  // Live Firestore subscriptions gated on auth + loaded subscription + unlocked business + rules permissions
   useEffect(() => {
-    if (!user || !business?.id || isLocked) return;
+    if (!user || !business?.id || !subscriptionReady || isLocked) return;
     const bizId = business.id;
     const unsubs: Array<() => void> = [];
 
@@ -224,7 +265,6 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
     };
 
     subscribeCol<Product>('products', setProducts, 300);
-    subscribeCol<CyberService>('services', setServices, 150);
     subscribeCol<Sale>('sales', setSales, 150);
     subscribeCol<CashierShift>('cashierShifts', setCashierShifts, 60);
     subscribeCol<BranchSchedule>('staffSchedules', setBranchSchedules, 40, 'updatedAt');
@@ -292,6 +332,7 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
     }
 
     if (isCyberEnabled) {
+      subscribeCol<CyberService>('services', setServices, 150);
       subscribeCol<CyberStation>('cyberStations', setCyberStations, 100, 'sortOrder');
       subscribeCol<CyberPackage>('cyberPackages', setCyberPackages, 80);
       if (canRunCyberSessions || canManageCyber) {
@@ -319,6 +360,7 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
     user,
     business?.id,
     bizType,
+    subscriptionReady,
     isLocked,
     isManagerOrOwner,
     canManageStaff,
@@ -944,20 +986,29 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
       {/* Main Content Area */}
       <div className="flex-1 lg:pl-64 flex flex-col min-w-0 pb-20 lg:pb-6">
         {adminViewBusinessId && (
-          <div className="bg-amber-600 text-white px-4 py-2 text-xs font-semibold flex items-center justify-between gap-2 no-print">
+          <div className="bg-amber-600 text-white px-4 py-2 text-xs font-semibold flex flex-wrap items-center justify-between gap-2 no-print">
             <span className="inline-flex items-center gap-1.5">
-              <Eye className="w-4 h-4" /> Inspecting {business?.name} as Super Admin
+              <Eye className="w-4 h-4 shrink-0" /> Support view (read-only): {business?.name || adminViewBusinessId}
             </span>
-            <button
-              type="button"
-              onClick={() => {
-                setAdminViewBusinessId(null);
-                onOpenAdmin();
-              }}
-              className="rounded-lg bg-white/20 hover:bg-white/30 px-3 py-1"
-            >
-              Exit to Admin Console
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleOpenInspectErrors()}
+                className="rounded-lg bg-white/15 hover:bg-white/25 px-3 py-1"
+              >
+                Recent Errors
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAdminViewBusinessId(null);
+                  onOpenAdmin();
+                }}
+                className="rounded-lg bg-white/20 hover:bg-white/30 px-3 py-1"
+              >
+                Exit to Admin Console
+              </button>
+            </div>
           </div>
         )}
 
@@ -1117,23 +1168,33 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
           </div>
         )}
 
-        {/* Compact Subscription Banner across Workspace */}
-        {(isTrial || daysLeft <= 7) && activeTab !== 'dashboard' && activeTab !== 'billing' && (
-          <div className="bg-blue-900 text-white px-4 sm:px-6 py-2 text-xs flex items-center justify-between gap-2 no-print">
-            <span>
+        {/* Subscription & Trial Expiry Banners (7d, 3d, 1d + Trial Countdown) */}
+        {isManagerOrOwner && !isReadOnlyInspect && (isTrial || daysLeft <= 7) && activeTab !== 'billing' && (
+          <div
+            className={`px-4 sm:px-6 py-2 text-xs flex items-center justify-between gap-2 no-print ${
+              !isTrial && daysLeft <= 1
+                ? 'bg-red-600 text-white'
+                : !isTrial && daysLeft <= 3
+                ? 'bg-amber-600 text-white'
+                : 'bg-blue-900 text-white'
+            }`}
+          >
+            <span className="font-medium">
               {isTrial
-                ? `7-Day Free Trial · ${daysLeft} day(s) left`
-                : `Subscription expires in ${daysLeft} day(s)`}
+                ? `7-Day Free Trial · ${daysLeft} day${daysLeft === 1 ? '' : 's'} left`
+                : daysLeft <= 1
+                ? 'Urgent: Subscription expires within 1 day — renew to avoid lock'
+                : daysLeft <= 3
+                ? `Subscription expires in ${daysLeft} days — renew soon`
+                : `Subscription expires in ${daysLeft} days`}
             </span>
-            {isManagerOrOwner && (
-              <button
-                type="button"
-                onClick={() => setActiveTab('billing')}
-                className="rounded-lg bg-green-600 hover:bg-green-700 px-3 py-1 font-semibold"
-              >
-                Renew (KES 1,000)
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => setActiveTab('billing')}
+              className="rounded-lg bg-green-600 hover:bg-green-700 text-white px-3 py-1 font-semibold shrink-0"
+            >
+              Renew now
+            </button>
           </div>
         )}
 
@@ -1467,6 +1528,55 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
           setActiveTab('inventory');
         }}
       />
+
+      {/* Support View Recent Errors Modal (Read-only Inspect) */}
+      {inspectErrorsOpen && isReadOnlyInspect && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-2xl rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-4 max-h-[85vh] flex flex-col">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-bold">Recent Errors · {business?.name}</h3>
+                <p className="text-xs text-slate-500">Sanitized client error logs recorded for this workspace.</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setInspectErrorsOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="overflow-y-auto flex-1 divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+              {loadingInspectErrors ? (
+                <div className="py-10 flex items-center justify-center gap-2 text-slate-500">
+                  <Loader2 className="w-4 h-4 animate-spin" /> Loading errors...
+                </div>
+              ) : inspectErrors.length === 0 ? (
+                <div className="py-10 text-center text-slate-500">
+                  No recent errors recorded for this business.
+                </div>
+              ) : (
+                inspectErrors.map((err) => (
+                  <div key={err.id} className="py-3 space-y-1">
+                    <div className="flex items-center justify-between gap-2 font-mono">
+                      <span className="font-bold text-red-600">
+                        {err.errorCode || 'error'} {err.shortRefCode ? `· #${err.shortRefCode}` : ''}
+                      </span>
+                      <span className="text-[11px] text-slate-500">
+                        {err.createdAt?.toDate?.().toLocaleString('en-KE') || '-'}
+                      </span>
+                    </div>
+                    <div className="font-mono text-[11px] text-slate-500">
+                      {err.route} · {err.path || '-'} · Role: {err.role || '-'}
+                    </div>
+                    <div className="text-red-700 dark:text-red-300">{err.message}</div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -42,6 +42,7 @@ export const PrintJobsPage: React.FC<{
     member,
     permissions,
     adminViewBusinessId,
+    isReadOnlyInspect,
   } = useAuth();
   const { showToast } = useToast();
 
@@ -52,7 +53,7 @@ export const PrintJobsPage: React.FC<{
     [branches, activeBranchId]
   );
 
-  const canCollectMoney = isManagerOrOwner || permissions.makeSales;
+  const canCollectMoney = !isReadOnlyInspect && (isManagerOrOwner || permissions.makeSales);
 
   // Quick presets from printing/copy/scan/typing services
   const printPresets = useMemo(() => {
@@ -194,7 +195,7 @@ export const PrintJobsPage: React.FC<{
 
   const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!business || !activeBranch || !user || submitting) return;
+    if (isReadOnlyInspect || !business || !activeBranch || !user || submitting) return;
     setFormError(null);
 
     const parsed = printJobSchema.safeParse({
@@ -301,7 +302,7 @@ export const PrintJobsPage: React.FC<{
 
   const handleSaveEdit = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!business || !user || !editingJob || savingEdit) return;
+    if (isReadOnlyInspect || !business || !user || !editingJob || savingEdit) return;
     setEditError(null);
     const parsed = printJobSchema.safeParse({
       jobType: editJobType,
@@ -620,11 +621,13 @@ export const PrintJobsPage: React.FC<{
 
             <button
               type="submit"
-              disabled={submitting}
+              disabled={submitting || isReadOnlyInspect}
               className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-green-600 hover:bg-green-700 text-white py-3 text-sm font-bold min-h-[46px] disabled:opacity-60"
             >
               {submitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
-              {paymentMethod === 'session'
+              {isReadOnlyInspect
+                ? 'Read-Only Support View'
+                : paymentMethod === 'session'
                 ? 'Add to Session Bill'
                 : paymentMethod === 'pending'
                 ? 'Save Print Job (Pending)'
@@ -740,8 +743,9 @@ export const PrintJobsPage: React.FC<{
                           <td className="py-3 px-3 text-right">
                             <button
                               type="button"
+                              disabled={isReadOnlyInspect}
                               onClick={() => openEditModal(job)}
-                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-[11px] font-semibold hover:bg-slate-100 dark:hover:bg-slate-800"
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-[11px] font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
                             >
                               <Edit3 className="w-3 h-3" />
                               Edit

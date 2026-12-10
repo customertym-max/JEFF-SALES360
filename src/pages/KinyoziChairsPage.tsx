@@ -86,7 +86,7 @@ export const KinyoziChairsPage: React.FC<{
   services: KinyoziService[];
   onNavigate: (tab: string) => void;
 }> = ({ chairs, barbers, services, onNavigate }) => {
-  const { business, activeBranchId, branches, user, member, permissions, adminViewBusinessId } =
+  const { business, activeBranchId, branches, user, member, permissions, isReadOnlyInspect } =
     useAuth();
   const { showToast } = useToast();
 
@@ -134,16 +134,17 @@ export const KinyoziChairsPage: React.FC<{
   }, []);
 
   const canManageStructure =
-    member?.role === 'owner' ||
-    member?.role === 'manager' ||
-    Boolean(permissions.manageBarbers) ||
-    Boolean(permissions.manageServices) ||
-    !!adminViewBusinessId;
+    !isReadOnlyInspect &&
+    (member?.role === 'owner' ||
+      member?.role === 'manager' ||
+      Boolean(permissions.manageBarbers) ||
+      Boolean(permissions.manageServices));
 
   const canUpdateBoard =
-    canManageStructure ||
-    Boolean(permissions.runQueue) ||
-    Boolean(permissions.makeSales);
+    !isReadOnlyInspect &&
+    (canManageStructure ||
+      Boolean(permissions.runQueue) ||
+      Boolean(permissions.makeSales));
 
   const activeBranchName =
     branches.find((b) => b.id === activeBranchId)?.name || 'Main Branch';
@@ -191,6 +192,7 @@ export const KinyoziChairsPage: React.FC<{
   }, [branchChairs, activeBranchChairs, showArchived, statusFilter]);
 
   const openNewChair = () => {
+    if (!canManageStructure) return;
     setEditingChair(null);
     setChairName(`Chair ${activeBranchChairs.length + 1}`);
     setChairType('Barber Chair');
@@ -200,6 +202,7 @@ export const KinyoziChairsPage: React.FC<{
   };
 
   const openEditChair = (c: KinyoziChair) => {
+    if (!canManageStructure) return;
     setEditingChair(c);
     setChairName(c.name);
     setChairType(c.chairType);
@@ -210,7 +213,7 @@ export const KinyoziChairsPage: React.FC<{
 
   const handleSaveChair = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!business || !user || savingChair) return;
+    if (!business || !user || savingChair || !canManageStructure) return;
     const parsed = kinyoziChairSchema.safeParse({
       name: chairName,
       chairType,
@@ -269,7 +272,7 @@ export const KinyoziChairsPage: React.FC<{
 
   const handleBulkAdd = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!business || !user || bulking) return;
+    if (!business || !user || bulking || !canManageStructure) return;
     const parsed = bulkKinyoziChairsSchema.safeParse({
       prefix: bulkPrefix,
       startNum: bulkStart,
@@ -321,6 +324,7 @@ export const KinyoziChairsPage: React.FC<{
   };
 
   const openSeatModal = (chair: KinyoziChair) => {
+    if (!canUpdateBoard) return;
     setSeatTarget(chair);
     const defaultBarber =
       branchBarbers.find((b) => b.id === chair.assignedBarberId) ||
@@ -333,7 +337,7 @@ export const KinyoziChairsPage: React.FC<{
 
   const handleSeatCustomer = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!business || !seatTarget || seating) return;
+    if (!business || !seatTarget || seating || !canUpdateBoard) return;
     const pickedBarber = branchBarbers.find((b) => b.id === seatBarberId);
     setSeating(true);
     setSeatError(null);
@@ -401,7 +405,7 @@ export const KinyoziChairsPage: React.FC<{
   };
 
   const handleConfirmArchive = async () => {
-    if (!business || !user || !archiveTarget || archiving) return;
+    if (!business || !user || !archiveTarget || archiving || !canManageStructure) return;
     setArchiving(true);
     setArchiveError(null);
     try {
@@ -683,7 +687,7 @@ export const KinyoziChairsPage: React.FC<{
                 </div>
 
                 {/* Actions */}
-                {chair.active && (
+                {chair.active && (canUpdateBoard || canManageStructure) && (
                   <div className="pt-2 border-t border-slate-200/70 dark:border-slate-800 flex flex-wrap items-center gap-1.5">
                     {canUpdateBoard && (
                       <>

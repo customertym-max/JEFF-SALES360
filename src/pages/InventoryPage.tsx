@@ -83,7 +83,15 @@ export const InventoryPage: React.FC<{
   openCsvOnMount = false,
   onCsvMounted,
 }) => {
-  const { business, activeBranchId, user, member, permissions } = useAuth();
+  const {
+    business,
+    activeBranchId,
+    user,
+    member,
+    permissions,
+    isReadOnlyInspect,
+    adminViewBusinessId,
+  } = useAuth();
   const { showToast } = useToast();
 
   const [tab, setTab] = useState<InventoryTabId>(initialTab);
@@ -137,20 +145,25 @@ export const InventoryPage: React.FC<{
   const [adjustError, setAdjustError] = useState<SaveErrorState | null>(null);
   const [csvError, setCsvError] = useState<SaveErrorState | null>(null);
 
-  const isManagerOrOwner = member?.role === 'owner' || member?.role === 'manager';
-  const canManageStock = isManagerOrOwner || permissions.manageStock;
-  const canEditPrices = isManagerOrOwner || permissions.editPrices;
+  const isManagerOrOwner =
+    member?.role === 'owner' || member?.role === 'manager' || !!adminViewBusinessId;
+  const canManageStock =
+    !isReadOnlyInspect &&
+    (member?.role === 'owner' || member?.role === 'manager' || permissions.manageStock);
+  const canEditPrices =
+    !isReadOnlyInspect &&
+    (member?.role === 'owner' || member?.role === 'manager' || permissions.editPrices);
 
   useEffect(() => {
     setTab(initialTab);
   }, [initialTab]);
 
   useEffect(() => {
-    if (openCsvOnMount) {
+    if (openCsvOnMount && canManageStock) {
       setCsvModalOpen(true);
       onCsvMounted?.();
     }
-  }, [openCsvOnMount, onCsvMounted]);
+  }, [openCsvOnMount, onCsvMounted, canManageStock]);
 
   const branchAllProducts = useMemo(
     () => products.filter((p) => p.branchId === activeBranchId),
@@ -271,6 +284,7 @@ export const InventoryPage: React.FC<{
   }, [categoriesList, activeProducts]);
 
   const openNewModal = () => {
+    if (!canManageStock) return;
     setEditing(null);
     setName('');
     setSku('');
@@ -288,6 +302,7 @@ export const InventoryPage: React.FC<{
   };
 
   const openEditModal = (p: Product) => {
+    if (!canManageStock) return;
     setEditing(p);
     setName(p.name);
     setSku(p.sku);
@@ -310,6 +325,7 @@ export const InventoryPage: React.FC<{
     defaultQty = '',
     defaultPreset = 'Restock / Delivery'
   ) => {
+    if (!canManageStock) return;
     setAdjustModal(p);
     setAdjType(defaultType);
     setAdjQty(defaultQty);
@@ -319,7 +335,7 @@ export const InventoryPage: React.FC<{
 
   const handleSaveProduct = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!business || !user || !activeBranchId || savingProduct) return;
+    if (!business || !user || !activeBranchId || savingProduct || !canManageStock) return;
 
     const finalBuying = editing && !canEditPrices ? editing.buyingPrice : buyingPrice;
     const finalSelling = editing && !canEditPrices ? editing.sellingPrice : sellingPrice;
@@ -445,7 +461,7 @@ export const InventoryPage: React.FC<{
 
   const handleAdjustSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!business || !user || !activeBranchId || !adjustModal || savingAdj) return;
+    if (!business || !user || !activeBranchId || !adjustModal || savingAdj || !canManageStock) return;
     const val = Number(adjQty);
     if (!Number.isFinite(val)) {
       showToast('Enter a valid quantity.', 'error');
@@ -569,7 +585,7 @@ export const InventoryPage: React.FC<{
   };
 
   const handleConfirmCsvImport = async () => {
-    if (!business || !user || !activeBranchId || csvRows.length === 0 || importingCsv) return;
+    if (!business || !user || !activeBranchId || csvRows.length === 0 || importingCsv || !canManageStock) return;
     setImportingCsv(true);
     setCsvError(null);
     try {
@@ -606,7 +622,7 @@ export const InventoryPage: React.FC<{
 
   const handleAddDepartment = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!business || !user || !newDeptName.trim() || savingDept) return;
+    if (!business || !user || !newDeptName.trim() || savingDept || !canManageStock) return;
     const clean = newDeptName.trim();
     const existing = business.settings.categories || [];
     if (existing.some((c) => c.toLowerCase() === clean.toLowerCase())) {
@@ -788,7 +804,7 @@ export const InventoryPage: React.FC<{
           </button>
         </div>
 
-        {permissions.manageStock && (
+        {(canManageStock || isReadOnlyInspect || isManagerOrOwner || permissions.manageStock) && (
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
@@ -799,26 +815,30 @@ export const InventoryPage: React.FC<{
               <Download className="w-4 h-4" />
               Export CSV
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                setCsvRows([]);
-                setCsvErrors([]);
-                setCsvModalOpen(true);
-              }}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 min-h-[42px]"
-            >
-              <Upload className="w-4 h-4 text-green-600" />
-              Import CSV
-            </button>
-            <button
-              type="button"
-              onClick={openNewModal}
-              className="inline-flex items-center gap-2 rounded-xl bg-blue-900 hover:bg-blue-800 text-white px-4 py-2 text-xs font-semibold min-h-[42px]"
-            >
-              <PackagePlus className="w-4 h-4" />
-              Add Product
-            </button>
+            {canManageStock && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCsvRows([]);
+                    setCsvErrors([]);
+                    setCsvModalOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 min-h-[42px]"
+                >
+                  <Upload className="w-4 h-4 text-green-600" />
+                  Import CSV
+                </button>
+                <button
+                  type="button"
+                  onClick={openNewModal}
+                  className="inline-flex items-center gap-2 rounded-xl bg-blue-900 hover:bg-blue-800 text-white px-4 py-2 text-xs font-semibold min-h-[42px]"
+                >
+                  <PackagePlus className="w-4 h-4" />
+                  Add Product
+                </button>
+              </>
+            )}
           </div>
         )}
       </div>
@@ -893,7 +913,7 @@ export const InventoryPage: React.FC<{
                     : 'Add your first product manually or import an existing catalog using a CSV spreadsheet.'}
                 </p>
               </div>
-              {permissions.manageStock && (
+              {canManageStock && (
                 <div className="flex flex-wrap items-center justify-center gap-2.5">
                   <button
                     type="button"
@@ -1001,7 +1021,7 @@ export const InventoryPage: React.FC<{
                               </span>
                             </td>
                             <td className="py-3 px-4 text-right">
-                              {permissions.manageStock && (
+                              {canManageStock && (
                                 <div className="inline-flex items-center gap-1.5">
                                   <button
                                     type="button"
@@ -1095,7 +1115,7 @@ export const InventoryPage: React.FC<{
       {/* CATEGORIES / DEPARTMENTS TAB */}
       {tab === 'categories' && (
         <div className="space-y-4">
-          {permissions.manageStock && (
+          {canManageStock && (
             <form
               onSubmit={handleAddDepartment}
               className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 flex flex-wrap items-center gap-2.5"
@@ -1218,7 +1238,7 @@ export const InventoryPage: React.FC<{
                             {p.stockQty} {p.unit}
                           </td>
                           <td className="py-3 px-4 text-right">
-                            {permissions.manageStock && p.stockQty > 0 && (
+                            {canManageStock && p.stockQty > 0 && (
                               <button
                                 type="button"
                                 onClick={() =>
@@ -1469,7 +1489,7 @@ export const InventoryPage: React.FC<{
                     min={0}
                     step="0.01"
                     required
-                    disabled={Boolean(editing && !permissions.editPrices)}
+                    disabled={Boolean(editing && !canEditPrices)}
                     value={buyingPrice}
                     onChange={(e) => setBuyingPrice(e.target.value)}
                     className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono disabled:opacity-60"
@@ -1482,14 +1502,14 @@ export const InventoryPage: React.FC<{
                     min={0}
                     step="0.01"
                     required
-                    disabled={Boolean(editing && !permissions.editPrices)}
+                    disabled={Boolean(editing && !canEditPrices)}
                     value={sellingPrice}
                     onChange={(e) => setSellingPrice(e.target.value)}
                     className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono disabled:opacity-60"
                   />
                 </div>
               </div>
-              {editing && !permissions.editPrices && (
+              {editing && !canEditPrices && (
                 <p className="text-[11px] text-amber-600">
                   Editing buying/selling prices requires the Edit Prices permission.
                 </p>

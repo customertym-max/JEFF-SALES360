@@ -7,7 +7,7 @@ import {
   initializeTestEnvironment,
   RulesTestEnvironment,
 } from '@firebase/rules-unit-testing';
-import { deleteDoc, doc, getDoc, serverTimestamp, setDoc, Timestamp, updateDoc } from 'firebase/firestore';
+import { deleteDoc, doc, getDoc, serverTimestamp, setDoc, Timestamp, updateDoc, writeBatch } from 'firebase/firestore';
 
 const EMULATOR_HOST = process.env.FIRESTORE_EMULATOR_HOST || '';
 const PROJECT_ID = 'jeff-sales360-rules-test';
@@ -54,6 +54,15 @@ describe('Firestore Security Rules Invariants (Static & Emulator)', () => {
     expect(rules).toContain("hasPermission(businessId, 'manageStaff')");
     expect(rules).toContain('existing().uid == request.auth.uid');
     expect(rules).toContain("incoming().diff(existing()).affectedKeys().hasOnly(['summaryPending', 'updatedAt'])");
+    expect(rules).toContain('match /businessActivity/{businessId}');
+    expect(rules).toContain('match /supportAccessLogs/{logId}');
+    expect(rules).toContain("(!('lockedByAdmin' in sub) || sub.lockedByAdmin == false)");
+    expect(rules).toContain('request.time < sub.trialEndsAt');
+    expect(rules).toContain('request.time < sub.currentPeriodEnd');
+    expect(rules).toContain('isActivityFieldCreatedNow');
+    expect(rules).toContain('isActivityFieldUnchangedOrNow');
+    expect(rules).toContain("d.action in ['INSPECT_SECTION', 'REVEAL_CUSTOMER_PII', 'VIEW_STYLE_PHOTO']");
+    expect(rules).toContain("duration.value(7, 'd') + duration.value(15, 'm')");
   });
 });
 
@@ -1052,6 +1061,369 @@ describe.runIf(Boolean(EMULATOR_HOST))('Firestore Rules Emulator Suite (@firebas
       })
     );
   });
+
+  it('enforces Phase B businessActivity timestamps, append-only supportAccessLogs, and read-only Super Admin Inspect', async () => {
+    const owner1Db = testEnv.authenticatedContext('owner_1', { email: 'owner1@shop.ke', email_verified: true }).firestore();
+    const owner2Db = testEnv.authenticatedContext('owner_2', { email: 'owner2@cyber.ke', email_verified: true }).firestore();
+    const attDb = testEnv.authenticatedContext('attendant_1', { email: 'cashier1@shop.ke', email_verified: true }).firestore();
+    const superDb = testEnv.authenticatedContext('super_1', { email: 'customertym@gmail.com', email_verified: true }).firestore();
+
+    // 1. businessActivity accepts serverTimestamp creates & updates, rejects backdated timestamps, deletes, and cross-tenant writes
+    await assertSucceeds(
+      setDoc(doc(owner1Db, 'businessActivity', 'biz_1'), {
+        businessId: 'biz_1',
+        lastLoginAt: serverTimestamp(),
+        lastActiveAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+    await assertSucceeds(
+      updateDoc(doc(owner1Db, 'businessActivity', 'biz_1'), {
+        lastSaleAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+    await assertFails(
+      updateDoc(doc(owner1Db, 'businessActivity', 'biz_1'), {
+        lastSaleAt: Timestamp.fromMillis(Date.now() - 120_000),
+        updatedAt: serverTimestamp(),
+      })
+    );
+    await assertFails(deleteDoc(doc(owner1Db, 'businessActivity', 'biz_1')));
+    await assertFails(getDoc(doc(owner2Db, 'businessActivity', 'biz_1')));
+
+    // 2. supportAccessLogs is append-only by Super Admin and readable by Super Admin + Owner/Manager only
+    await assertSucceeds(
+      setDoc(doc(superDb, 'businesses', 'biz_1', 'supportAccessLogs', 'slog_1'), {
+        id: 'slog_1',
+        businessId: 'biz_1',
+        adminUid: 'super_1',
+        adminEmail: 'customertym@gmail.com',
+        adminName: 'Jeff Super Admin',
+        action: 'INSPECT_SECTION',
+        section: 'customers',
+        targetId: '',
+        reason: 'Inspecting workspace',
+        createdAt: serverTimestamp(),
+      })
+    );
+    await assertSucceeds(getDoc(doc(owner1Db, 'businesses', 'biz_1', 'supportAccessLogs', 'slog_1')));
+    await assertFails(getDoc(doc(attDb, 'businesses', 'biz_1', 'supportAccessLogs', 'slog_1')));
+    await assertFails(
+      setDoc(doc(owner1Db, 'businesses', 'biz_1', 'supportAccessLogs', 'slog_fake'), {
+        id: 'slog_fake',
+        businessId: 'biz_1',
+        adminUid: 'owner_1',
+        adminEmail: 'owner1@shop.ke',
+        adminName: 'Owner',
+        action: 'INSPECT_SECTION',
+        section: 'customers',
+        createdAt: serverTimestamp(),
+      })
+    );
+    await assertFails(updateDoc(doc(superDb, 'businesses', 'biz_1', 'supportAccessLogs', 'slog_1'), { section: 'sales' }));
+    await assertFails(deleteDoc(doc(superDb, 'businesses', 'biz_1', 'supportAccessLogs', 'slog_1')));
+
+    // 3. Super Admin can read active & locked businesses (Inspect) but CANNOT write operational business docs
+    await assertSucceeds(getDoc(doc(superDb, 'businesses', 'biz_1', 'products', 'prod_1')));
+    await assertSucceeds(getDoc(doc(superDb, 'businesses', 'biz_1', 'sales', 'sale_1')));
+    await assertSucceeds(getDoc(doc(superDb, 'businesses', 'biz_2')));
+    await assertSucceeds(getDoc(doc(superDb, 'businesses', 'biz_2', 'subscription', 'current')));
+    await assertFails(
+      setDoc(doc(superDb, 'businesses', 'biz_1', 'products', 'prod_super'), {
+        id: 'prod_super',
+        businessId: 'biz_1',
+        branchId: 'branch_1',
+        name: 'Admin Override Item',
+        sku: '',
+        barcode: '',
+        category: 'General',
+        buyingPrice: 10,
+        sellingPrice: 20,
+        stockQty: 5,
+        reorderLevel: 1,
+        unit: 'pcs',
+        supplierId: '',
+        imageUrl: '',
+        expiryDate: '',
+        active: true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+    await assertFails(
+      updateDoc(doc(superDb, 'businesses', 'biz_1', 'sales', 'sale_1'), {
+        status: 'voided',
+        voidReason: 'Admin void test',
+        voidedBy: 'super_1',
+        updatedAt: serverTimestamp(),
+      })
+    );
+  });
+
+  it('enforces Phase C lockedByAdmin and date-expired blocks while allowing billing reads & M-Pesa renewal batch', async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const adminDb = ctx.firestore();
+      const now = Timestamp.now();
+      const future = Timestamp.fromMillis(Date.now() + 20 * 86400_000);
+      const past = Timestamp.fromMillis(Date.now() - 60_000);
+
+      // Admin-locked business with future period end
+      await setDoc(doc(adminDb, 'businesses', 'biz_admin_locked'), {
+        id: 'biz_admin_locked',
+        name: 'Locked Salon',
+        type: 'kinyozi',
+        location: 'Kisumu',
+        phone: '+254755111222',
+        email: 'locked@salon.ke',
+        kraPin: '',
+        logoUrl: '',
+        ownerUid: 'owner_locked',
+        settings: {
+          vatRate: 16,
+          vatEnabled: false,
+          currency: 'KES',
+          receiptFooter: 'Thanks',
+          paperSize: '80mm',
+          cyberEnabled: false,
+          paymentMethods: ['Cash', 'M-Pesa'],
+          units: ['service'],
+        },
+        createdAt: now,
+        updatedAt: now,
+      });
+      await setDoc(doc(adminDb, 'businesses', 'biz_admin_locked', 'subscription', 'current'), {
+        businessId: 'biz_admin_locked',
+        status: 'active',
+        trialEndsAt: future,
+        currentPeriodStart: now,
+        currentPeriodEnd: future,
+        manualLocked: false,
+        lockedByAdmin: true,
+        lockReason: 'Pending billing verification',
+        createdAt: now,
+        updatedAt: now,
+        updatedBy: 'super_1',
+      });
+      await setDoc(doc(adminDb, 'businesses', 'biz_admin_locked', 'members', 'owner_locked'), {
+        uid: 'owner_locked',
+        businessId: 'biz_admin_locked',
+        name: 'Owner Locked',
+        email: 'locked@salon.ke',
+        phone: '+254755111222',
+        role: 'owner',
+        active: true,
+        branchId: 'br_locked',
+        permissions: makeDefaultPermissions({ makeSales: true, manageExpenses: true }),
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      // Date-expired trial business even without status flip
+      await setDoc(doc(adminDb, 'businesses', 'biz_date_expired'), {
+        id: 'biz_date_expired',
+        name: 'Trial Ended Shop',
+        type: 'shop',
+        location: 'Thika',
+        phone: '+254766111222',
+        email: 'expired@shop.ke',
+        kraPin: '',
+        logoUrl: '',
+        ownerUid: 'owner_expired',
+        settings: {
+          vatRate: 16,
+          vatEnabled: false,
+          currency: 'KES',
+          receiptFooter: 'Thanks',
+          paperSize: '80mm',
+          cyberEnabled: false,
+          paymentMethods: ['Cash', 'M-Pesa'],
+          units: ['pcs'],
+        },
+        createdAt: now,
+        updatedAt: now,
+      });
+      await setDoc(doc(adminDb, 'businesses', 'biz_date_expired', 'subscription', 'current'), {
+        businessId: 'biz_date_expired',
+        status: 'trial',
+        trialEndsAt: past,
+        currentPeriodStart: past,
+        currentPeriodEnd: past,
+        manualLocked: false,
+        lockedByAdmin: false,
+        createdAt: now,
+        updatedAt: now,
+        updatedBy: 'owner_expired',
+      });
+      await setDoc(doc(adminDb, 'businesses', 'biz_date_expired', 'members', 'owner_expired'), {
+        uid: 'owner_expired',
+        businessId: 'biz_date_expired',
+        name: 'Owner Expired',
+        email: 'expired@shop.ke',
+        phone: '+254766111222',
+        role: 'owner',
+        active: true,
+        branchId: 'br_expired',
+        permissions: makeDefaultPermissions({ makeSales: true, manageExpenses: true }),
+        createdAt: now,
+        updatedAt: now,
+      });
+    });
+
+    const lockedOwnerDb = testEnv.authenticatedContext('owner_locked', { email: 'locked@salon.ke', email_verified: true }).firestore();
+    const expiredOwnerDb = testEnv.authenticatedContext('owner_expired', { email: 'expired@shop.ke', email_verified: true }).firestore();
+
+    // Operational reads & writes blocked on both
+    await assertFails(getDoc(doc(lockedOwnerDb, 'businesses', 'biz_admin_locked', 'products', 'any')));
+    await assertFails(getDoc(doc(expiredOwnerDb, 'businesses', 'biz_date_expired', 'products', 'any')));
+    await assertFails(
+      setDoc(doc(expiredOwnerDb, 'businesses', 'biz_date_expired', 'expenses', 'exp_blocked'), {
+        id: 'exp_blocked',
+        businessId: 'biz_date_expired',
+        branchId: 'br_expired',
+        category: 'Rent',
+        amount: 1000,
+        date: '2026-12-10',
+        paymentMethod: 'cash',
+        payee: 'Landlord',
+        notes: 'Blocked',
+        receiptUrl: '',
+        recordedBy: 'owner_expired',
+        recordedByName: 'Owner Expired',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    // Billing reads & M-Pesa renewal batch MUST succeed while locked/expired
+    await assertSucceeds(getDoc(doc(lockedOwnerDb, 'businesses', 'biz_admin_locked')));
+    await assertSucceeds(getDoc(doc(lockedOwnerDb, 'businesses', 'biz_admin_locked', 'subscription', 'current')));
+    await assertSucceeds(getDoc(doc(expiredOwnerDb, 'businesses', 'biz_date_expired', 'subscription', 'current')));
+
+    const renewalBatch = writeBatch(expiredOwnerDb);
+    renewalBatch.set(doc(expiredOwnerDb, 'paymentCodes', 'TESTCODE10'), {
+      code: 'TESTCODE10',
+      businessId: 'biz_date_expired',
+      paymentId: 'pay_renewal_1',
+      createdAt: serverTimestamp(),
+    });
+    renewalBatch.set(doc(expiredOwnerDb, 'payments', 'pay_renewal_1'), {
+      id: 'pay_renewal_1',
+      businessId: 'biz_date_expired',
+      businessName: 'Trial Ended Shop',
+      ownerEmail: 'expired@shop.ke',
+      ownerPhone: '+254766111222',
+      amount: 1000,
+      mpesaTransactionCode: 'TESTCODE10',
+      phoneUsed: '+254766111222',
+      submittedAt: serverTimestamp(),
+      submittedBy: 'owner_expired',
+      status: 'pending',
+      approvedBy: '',
+      approvedAt: '',
+      notes: 'Renewal payment',
+    });
+    await assertSucceeds(renewalBatch.commit());
+  });
+
+  it('allows new Kinyozi business sign-up batch with 7-day trial and minor client clock skew', async () => {
+    const newOwnerDb = testEnv
+      .authenticatedContext('new_owner', { email: 'sam@levels.ke', email_verified: false })
+      .firestore();
+    const skewedTrialEnd = Timestamp.fromMillis(Date.now() + 7 * 86400_000 + 5 * 60_000);
+
+    const signupBatch = writeBatch(newOwnerDb);
+    signupBatch.set(doc(newOwnerDb, 'businesses', 'biz_levels'), {
+      id: 'biz_levels',
+      name: 'LEVELS',
+      type: 'kinyozi',
+      location: 'Kenya',
+      phone: '+254704100466',
+      email: 'sam@levels.ke',
+      kraPin: '',
+      logoUrl: '',
+      ownerUid: 'new_owner',
+      settings: {
+        vatRate: 16,
+        vatEnabled: false,
+        currency: 'KES',
+        receiptFooter: 'Asante!',
+        paperSize: '80mm',
+        cyberEnabled: false,
+        paymentMethods: ['Cash', 'M-Pesa'],
+        units: ['service', 'pcs'],
+        kinyoziChairsEnabled: true,
+        kinyoziDefaultPayModel: 'commission',
+        kinyoziDefaultCommissionRate: 40,
+      },
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    signupBatch.set(doc(newOwnerDb, 'businesses', 'biz_levels', 'subscription', 'current'), {
+      businessId: 'biz_levels',
+      status: 'trial',
+      trialEndsAt: skewedTrialEnd,
+      currentPeriodStart: serverTimestamp(),
+      currentPeriodEnd: skewedTrialEnd,
+      manualLocked: false,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      updatedBy: 'new_owner',
+    });
+    signupBatch.set(doc(newOwnerDb, 'businesses', 'biz_levels', 'members', 'new_owner'), {
+      uid: 'new_owner',
+      businessId: 'biz_levels',
+      name: 'SAM MAROA',
+      email: 'sam@levels.ke',
+      phone: '+254704100466',
+      role: 'owner',
+      active: true,
+      branchId: 'br_levels_main',
+      permissions: makeDefaultPermissions({
+        makeSales: true,
+        editPrices: true,
+        giveDiscounts: true,
+        voidSales: true,
+        manageStock: true,
+        viewReports: true,
+        manageExpenses: true,
+        manageCustomers: true,
+        manageSuppliers: true,
+        manageCustomersSuppliers: true,
+        manageStaff: true,
+        manageServices: true,
+        runQueue: true,
+        manageAppointments: true,
+        manageBarbers: true,
+        viewOwnEarnings: true,
+        makeSalesForOthers: true,
+      }),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    signupBatch.set(doc(newOwnerDb, 'businesses', 'biz_levels', 'branches', 'br_levels_main'), {
+      id: 'br_levels_main',
+      businessId: 'biz_levels',
+      name: 'Main',
+      location: 'Kenya',
+      phone: '+254704100466',
+      isMain: true,
+      active: true,
+      receiptSeq: 0,
+      branchCode: 'MAIN',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    signupBatch.set(doc(newOwnerDb, 'phoneIndex', '+254704100466'), {
+      phone: '+254704100466',
+      businessId: 'biz_levels',
+      uid: 'new_owner',
+      createdAt: serverTimestamp(),
+    });
+
+    await assertSucceeds(signupBatch.commit());
+  });
 });
+
 
 

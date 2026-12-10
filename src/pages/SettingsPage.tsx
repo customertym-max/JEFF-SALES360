@@ -9,9 +9,11 @@ import {
   HardDrive,
   Loader2,
   Plus,
+  RefreshCw,
   RotateCcw,
   Save,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Trash2,
 } from 'lucide-react';
@@ -25,6 +27,7 @@ import {
   createBranch,
   exportBusinessSnapshot,
   fetchBusinessClosureRequest,
+  fetchSupportAccessLogs,
   seedSampleBusinessData,
   submitBusinessClosureRequest,
   updateBusinessSettings,
@@ -55,6 +58,7 @@ import {
   Product,
   Sale,
   Supplier,
+  SupportAccessLog,
 } from '../types';
 
 export const SettingsPage: React.FC<{
@@ -76,7 +80,7 @@ export const SettingsPage: React.FC<{
   members = [],
   attendance = [],
 }) => {
-  const { business, branches, activeBranchId, user, member, adminViewBusinessId } = useAuth();
+  const { business, branches, activeBranchId, user, member, adminViewBusinessId, isReadOnlyInspect } = useAuth();
   const {
     isOnline,
     pendingOpsCount,
@@ -87,7 +91,7 @@ export const SettingsPage: React.FC<{
   const { showToast } = useToast();
   const [settingsError, setSettingsError] = useState<SaveErrorState | null>(null);
   const canManageSettings =
-    member?.role === 'owner' || member?.role === 'manager' || Boolean(adminViewBusinessId);
+    !isReadOnlyInspect && (member?.role === 'owner' || member?.role === 'manager');
 
   const [name, setName] = useState(business?.name || '');
   const [type, setType] = useState<BusinessType>(business?.type || 'shop');
@@ -199,6 +203,18 @@ export const SettingsPage: React.FC<{
   const [closureRequest, setClosureRequest] = useState<ClosureRequest | null>(null);
   const [closureReason, setClosureReason] = useState('');
   const [submittingClosure, setSubmittingClosure] = useState(false);
+  const [supportAccessLogs, setSupportAccessLogs] = useState<SupportAccessLog[]>([]);
+  const [loadingSupportLogs, setLoadingSupportLogs] = useState(false);
+
+  const loadSupportLogs = async (bizId: string) => {
+    setLoadingSupportLogs(true);
+    try {
+      const logs = await fetchSupportAccessLogs(bizId, 80);
+      setSupportAccessLogs(logs);
+    } finally {
+      setLoadingSupportLogs(false);
+    }
+  };
 
   useEffect(() => {
     if (!business?.id) return;
@@ -208,6 +224,7 @@ export const SettingsPage: React.FC<{
       .catch(() => {
         // Offline or unavailable; ignore quietly
       });
+    void loadSupportLogs(business.id);
   }, [business?.id]);
 
   if (!business || !user) return null;
@@ -216,7 +233,7 @@ export const SettingsPage: React.FC<{
 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (saving) return;
+    if (isReadOnlyInspect || saving) return;
 
     const normalizedPhone = normalizeKenyanPhone(phone);
     if (!normalizedPhone) {
@@ -324,7 +341,7 @@ export const SettingsPage: React.FC<{
 
   const handleAddBranch = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newBranchName.trim() || addingBranch) return;
+    if (isReadOnlyInspect || !newBranchName.trim() || addingBranch) return;
     setSettingsError(null);
     setAddingBranch(true);
     try {
@@ -355,6 +372,7 @@ export const SettingsPage: React.FC<{
   };
 
   const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (isReadOnlyInspect) return;
     const f = e.target.files?.[0];
     if (!f) return;
     try {
@@ -392,17 +410,19 @@ export const SettingsPage: React.FC<{
       URL.revokeObjectURL(url);
 
       const exportedAt = new Date().toISOString();
-      await updateBusinessSettings(
-        business.id,
-        {
-          settings: {
-            ...business.settings,
-            lastExportedAt: exportedAt,
+      if (!isReadOnlyInspect) {
+        await updateBusinessSettings(
+          business.id,
+          {
+            settings: {
+              ...business.settings,
+              lastExportedAt: exportedAt,
+            },
           },
-        },
-        user.uid,
-        actorName
-      );
+          user.uid,
+          actorName
+        );
+      }
       recordExportHistory(business.id, {
         type: 'full_json',
         label: `Full JSON Backup (${filename})`,
@@ -410,7 +430,7 @@ export const SettingsPage: React.FC<{
         actorName,
       });
       setExportHistory(getExportHistory(business.id));
-      showToast('Full JSON backup exported & recorded', 'success');
+      showToast(isReadOnlyInspect ? 'Full JSON backup downloaded' : 'Full JSON backup exported & recorded', 'success');
     } catch (err) {
       const errState = await handleSaveFailure({
         err,
@@ -448,7 +468,7 @@ export const SettingsPage: React.FC<{
   };
 
   const handleClearLocalCache = async () => {
-    if (clearingCache) return;
+    if (isReadOnlyInspect || clearingCache) return;
     setClearingCache(true);
     try {
       const result = await clearLocalCacheAfterSync();
@@ -460,7 +480,7 @@ export const SettingsPage: React.FC<{
 
   const handleRequestClosure = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (submittingClosure) return;
+    if (isReadOnlyInspect || submittingClosure) return;
     if (!business.settings.lastExportedAt) {
       showToast('Export your full JSON backup first before requesting closure.', 'error');
       return;
@@ -502,7 +522,7 @@ export const SettingsPage: React.FC<{
 
   const handleLoadDemoData = async () => {
     const targetBranch = activeBranchId || branches[0]?.id;
-    if (!targetBranch || seedingDemo) return;
+    if (isReadOnlyInspect || !targetBranch || seedingDemo) return;
     setSeedingDemo(true);
     try {
       await seedSampleBusinessData({
@@ -541,7 +561,7 @@ export const SettingsPage: React.FC<{
   };
 
   const handleClearDemoData = async () => {
-    if (clearingDemo) return;
+    if (isReadOnlyInspect || clearingDemo) return;
     setClearingDemo(true);
     try {
       await clearSampleBusinessData(business.id, user.uid, actorName);
@@ -1040,7 +1060,7 @@ export const SettingsPage: React.FC<{
 
         <button
           type="submit"
-          disabled={saving}
+          disabled={saving || isReadOnlyInspect}
           className="inline-flex items-center gap-2 rounded-xl bg-blue-900 hover:bg-blue-800 text-white px-5 py-2.5 text-xs font-semibold min-h-[42px] disabled:opacity-60"
         >
           {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
@@ -1087,7 +1107,7 @@ export const SettingsPage: React.FC<{
           />
           <button
             type="submit"
-            disabled={addingBranch}
+            disabled={addingBranch || isReadOnlyInspect}
             className="inline-flex items-center gap-1 rounded-xl bg-slate-900 text-white px-4 py-2 text-xs font-semibold min-h-[38px] disabled:opacity-60"
           >
             {addingBranch ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
@@ -1108,7 +1128,7 @@ export const SettingsPage: React.FC<{
         <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
-            disabled={seedingDemo}
+            disabled={seedingDemo || isReadOnlyInspect}
             onClick={() => void handleLoadDemoData()}
             className="inline-flex items-center gap-1.5 rounded-xl bg-green-600 hover:bg-green-700 text-white px-4 py-2.5 text-xs font-semibold min-h-[40px] disabled:opacity-60"
           >
@@ -1119,8 +1139,9 @@ export const SettingsPage: React.FC<{
           {!confirmClearDemo ? (
             <button
               type="button"
+              disabled={isReadOnlyInspect}
               onClick={() => setConfirmClearDemo(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-red-200 dark:border-red-900 text-red-600 px-4 py-2.5 text-xs font-semibold min-h-[40px]"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-red-200 dark:border-red-900 text-red-600 px-4 py-2.5 text-xs font-semibold min-h-[40px] disabled:opacity-50"
             >
               <Trash2 className="w-4 h-4" /> Clear Demo Data
             </button>
@@ -1351,7 +1372,7 @@ export const SettingsPage: React.FC<{
           </div>
           <button
             type="button"
-            disabled={clearingCache}
+            disabled={clearingCache || isReadOnlyInspect}
             onClick={() => void handleClearLocalCache()}
             className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 min-h-[40px]"
           >
@@ -1427,13 +1448,87 @@ export const SettingsPage: React.FC<{
               />
               <button
                 type="submit"
-                disabled={submittingClosure || !business.settings.lastExportedAt || !isOnline}
+                disabled={submittingClosure || !business.settings.lastExportedAt || !isOnline || isReadOnlyInspect}
                 className="rounded-xl bg-red-600 hover:bg-red-700 text-white px-4 py-2 text-xs font-semibold min-h-[40px] disabled:opacity-50"
               >
                 {submittingClosure ? 'Submitting...' : 'Request Account Closure'}
               </button>
             </div>
           </form>
+        )}
+      </div>
+
+      {/* Security & Support Access Log (B2) */}
+      <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="w-5 h-5 text-blue-900 dark:text-blue-400" />
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                Security &amp; Support Access Log
+              </h3>
+              <p className="text-xs text-slate-500">
+                Audit trail of when platform support opened read-only support view or revealed masked customer details.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={loadingSupportLogs}
+            onClick={() => void loadSupportLogs(business.id)}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loadingSupportLogs ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
+        </div>
+
+        {supportAccessLogs.length === 0 ? (
+          <p className="text-xs text-slate-500 py-3">
+            No platform support access has been recorded for this business.
+          </p>
+        ) : (
+          <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-slate-500 uppercase">
+                <tr>
+                  <th className="py-2.5 px-3">Date &amp; Time</th>
+                  <th className="py-2.5 px-3">Support Admin</th>
+                  <th className="py-2.5 px-3">Action</th>
+                  <th className="py-2.5 px-3">Section</th>
+                  <th className="py-2.5 px-3">Reason / Details</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {supportAccessLogs.map((log) => (
+                  <tr key={log.id}>
+                    <td className="py-2 px-3 font-mono text-[11px] text-slate-500 whitespace-nowrap">
+                      {log.createdAt?.toDate?.().toLocaleString('en-KE') || 'Just now'}
+                    </td>
+                    <td className="py-2 px-3 font-medium text-slate-900 dark:text-white">
+                      {log.adminName}
+                      <div className="text-[10px] text-slate-500 font-mono">{log.adminEmail}</div>
+                    </td>
+                    <td className="py-2 px-3">
+                      <span
+                        className={`inline-flex px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                          log.action === 'REVEAL_CUSTOMER_PII'
+                            ? 'bg-amber-100 dark:bg-amber-900/30 text-amber-800 dark:text-amber-300'
+                            : 'bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-300'
+                        }`}
+                      >
+                        {log.action.replace(/_/g, ' ')}
+                      </span>
+                    </td>
+                    <td className="py-2 px-3 capitalize">{log.section}</td>
+                    <td className="py-2 px-3 text-slate-600 dark:text-slate-400">
+                      {log.reason || (log.targetId ? `Record: ${log.targetId}` : 'Read-only inspection')}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </div>
     </div>

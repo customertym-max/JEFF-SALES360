@@ -176,21 +176,63 @@ export async function measureServerPingMs(): Promise<number> {
   return Math.max(1, Math.round(performance.now() - started));
 }
 
+let cachedServerOffsetMs = 0;
+let lastServerOffsetFetchMs = 0;
+
+async function readDateHeaderFromUrl(url: string): Promise<number | null> {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 1500) : null;
+  try {
+    const res = await fetch(url, {
+      method: 'HEAD',
+      cache: 'no-store',
+      signal: controller?.signal,
+    });
+    const dateHeader = res.headers.get('date');
+    if (!dateHeader) return null;
+    const serverMs = new Date(dateHeader).getTime();
+    return Number.isFinite(serverMs) && serverMs > 0 ? serverMs : null;
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function fetchServerTimeOffsetMs(forceRefresh = false): Promise<number> {
+  if (typeof window === 'undefined' || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+    return cachedServerOffsetMs;
+  }
+  const now = Date.now();
+  if (!forceRefresh && lastServerOffsetFetchMs > 0 && now - lastServerOffsetFetchMs < 60_000) {
+    return cachedServerOffsetMs;
+  }
+  const ts = now;
+  const serverMs =
+    (await readDateHeaderFromUrl(`/?_ts=${ts}`)) ??
+    (await readDateHeaderFromUrl(`/manifest.webmanifest?_ts=${ts}`));
+  if (serverMs !== null) {
+    cachedServerOffsetMs = serverMs - Date.now();
+    lastServerOffsetFetchMs = Date.now();
+  }
+  return cachedServerOffsetMs;
+}
+
+export function getServerOffsetMs(): number {
+  return cachedServerOffsetMs;
+}
+
+export function getServerAdjustedNowMs(): number {
+  return Date.now() + cachedServerOffsetMs;
+}
+
 export async function checkServerClockSkewMinutes(): Promise<number> {
   if (typeof window === 'undefined' || (typeof navigator !== 'undefined' && !navigator.onLine)) {
     return 0;
   }
-  try {
-    const res = await fetch('/manifest.webmanifest', { method: 'HEAD', cache: 'no-store' });
-    const dateHeader = res.headers.get('date');
-    if (!dateHeader) return 0;
-    const serverMs = new Date(dateHeader).getTime();
-    if (!Number.isFinite(serverMs)) return 0;
-    const diffMinutes = Math.abs(Date.now() - serverMs) / 60000;
-    return Number.isFinite(diffMinutes) ? Math.round(diffMinutes * 10) / 10 : 0;
-  } catch {
-    return 0;
-  }
+  const offsetMs = await fetchServerTimeOffsetMs(true);
+  const diffMinutes = Math.abs(offsetMs) / 60000;
+  return Number.isFinite(diffMinutes) ? Math.round(diffMinutes * 10) / 10 : 0;
 }
 
 export async function testConnection(): Promise<void> {

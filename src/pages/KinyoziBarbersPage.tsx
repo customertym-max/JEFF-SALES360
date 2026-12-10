@@ -68,8 +68,16 @@ export const KinyoziBarbersPage: React.FC<{
   services: KinyoziService[];
   members: BusinessMember[];
 }> = ({ barbers, chairs, services, members }) => {
-  const { business, activeBranchId, branches, user, member, permissions, adminViewBusinessId } =
-    useAuth();
+  const {
+    business,
+    activeBranchId,
+    branches,
+    user,
+    member,
+    permissions,
+    adminViewBusinessId,
+    isReadOnlyInspect,
+  } = useAuth();
   const { showToast } = useToast();
 
   const [showInactive, setShowInactive] = useState(false);
@@ -106,11 +114,17 @@ export const KinyoziBarbersPage: React.FC<{
   const [modalError, setModalError] = useState<SaveErrorState | null>(null);
   const [deactivateError, setDeactivateError] = useState<SaveErrorState | null>(null);
 
-  const canManage =
+  const canViewBarbers =
     member?.role === 'owner' ||
     member?.role === 'manager' ||
     Boolean(permissions.manageBarbers) ||
     !!adminViewBusinessId;
+
+  const canManage =
+    !isReadOnlyInspect &&
+    (member?.role === 'owner' ||
+      member?.role === 'manager' ||
+      Boolean(permissions.manageBarbers));
 
   const activeBranchName =
     branches.find((b) => b.id === activeBranchId)?.name || 'Main Branch';
@@ -140,6 +154,7 @@ export const KinyoziBarbersPage: React.FC<{
   );
 
   const openNew = () => {
+    if (!canManage) return;
     setEditing(null);
     setStaffUid('');
     setName('');
@@ -164,6 +179,7 @@ export const KinyoziBarbersPage: React.FC<{
   };
 
   const openEdit = (b: KinyoziBarber) => {
+    if (!canManage) return;
     setEditing(b);
     setStaffUid(b.staffUid || '');
     setName(b.name);
@@ -225,7 +241,7 @@ export const KinyoziBarbersPage: React.FC<{
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!business || !user || saving) return;
+    if (!business || !user || saving || !canManage) return;
 
     const parsed = kinyoziBarberSchema.safeParse({
       name,
@@ -313,7 +329,7 @@ export const KinyoziBarbersPage: React.FC<{
   };
 
   const handleConfirmDeactivate = async () => {
-    if (!business || !user || !deactivateTarget || deactivating) return;
+    if (!business || !user || !deactivateTarget || deactivating || !canManage) return;
     setDeactivating(true);
     setDeactivateError(null);
     try {
@@ -380,7 +396,7 @@ export const KinyoziBarbersPage: React.FC<{
     }
   };
 
-  if (!canManage) {
+  if (!canViewBarbers) {
     return (
       <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-8 text-center space-y-2">
         <ShieldCheck className="w-8 h-8 text-slate-400 mx-auto" />
@@ -421,14 +437,16 @@ export const KinyoziBarbersPage: React.FC<{
             <Archive className="w-4 h-4" />
             Inactive ({inactiveCount})
           </button>
-          <button
-            type="button"
-            onClick={openNew}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-blue-900 hover:bg-blue-800 text-white px-4 py-2.5 text-xs font-semibold min-h-[44px]"
-          >
-            <Plus className="w-4 h-4" />
-            Add Barber
-          </button>
+          {canManage && (
+            <button
+              type="button"
+              onClick={openNew}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-blue-900 hover:bg-blue-800 text-white px-4 py-2.5 text-xs font-semibold min-h-[44px]"
+            >
+              <Plus className="w-4 h-4" />
+              Add Barber
+            </button>
+          )}
         </div>
       </div>
 
@@ -456,7 +474,7 @@ export const KinyoziBarbersPage: React.FC<{
               </p>
             )}
           </div>
-          {!showInactive && (
+          {!showInactive && canManage && (
             <button
               type="button"
               onClick={openNew}
@@ -560,35 +578,37 @@ export const KinyoziBarbersPage: React.FC<{
                   </div>
                 </div>
 
-                <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => openEdit(b)}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 min-h-[40px]"
-                  >
-                    <Edit3 className="w-3.5 h-3.5" />
-                    Edit
-                  </button>
-                  {b.active ? (
+                {canManage && (
+                  <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex justify-end gap-2">
                     <button
                       type="button"
-                      onClick={() => setDeactivateTarget(b)}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-red-200 dark:border-red-900 text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 text-xs font-semibold min-h-[40px]"
+                      onClick={() => openEdit(b)}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 min-h-[40px]"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      Deactivate
+                      <Edit3 className="w-3.5 h-3.5" />
+                      Edit
                     </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => void handleRestore(b)}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-green-600 text-white text-xs font-semibold min-h-[40px]"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5" />
-                      Reactivate
-                    </button>
-                  )}
-                </div>
+                    {b.active ? (
+                      <button
+                        type="button"
+                        onClick={() => setDeactivateTarget(b)}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-red-200 dark:border-red-900 text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 text-xs font-semibold min-h-[40px]"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Deactivate
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void handleRestore(b)}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-green-600 text-white text-xs font-semibold min-h-[40px]"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        Reactivate
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             );
           })}

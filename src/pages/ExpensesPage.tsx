@@ -53,12 +53,23 @@ export const ExpensesPage: React.FC<{
   expenses: Expense[];
   recurringExpenses?: RecurringExpense[];
 }> = ({ expenses, recurringExpenses = [] }) => {
-  const { business, branches, activeBranchId, user, member, permissions } = useAuth();
+  const {
+    business,
+    branches,
+    activeBranchId,
+    user,
+    member,
+    permissions,
+    isReadOnlyInspect,
+    adminViewBusinessId,
+  } = useAuth();
   const { showToast } = useToast();
 
-  const isOwner = member?.role === 'owner';
-  const isManagerOrOwner = isOwner || member?.role === 'manager';
-  const canManage = isManagerOrOwner || permissions.manageExpenses;
+  const isOwner = member?.role === 'owner' && !isReadOnlyInspect;
+  const isManagerOrOwner = isOwner || member?.role === 'manager' || !!adminViewBusinessId;
+  const canManage =
+    !isReadOnlyInspect &&
+    (member?.role === 'owner' || member?.role === 'manager' || permissions.manageExpenses);
 
   const [tab, setTab] = useState<'expenses' | 'recurring'>('expenses');
   const [branchScope, setBranchScope] = useState<'current' | 'all'>('current');
@@ -174,6 +185,7 @@ export const ExpensesPage: React.FC<{
   }, [filteredExpenses]);
 
   const openExpenseModal = (exp?: Expense) => {
+    if (!canManage) return;
     setEditingExpense(exp || null);
     setCategory(exp?.category || activeCategories[0] || DEFAULT_EXPENSE_CATEGORIES[0]);
     setAmount(exp ? String(exp.amount) : '');
@@ -199,7 +211,7 @@ export const ExpensesPage: React.FC<{
   };
 
   const submitExpense = async () => {
-    if (!business || !activeBranchId || !user || savingExp) return;
+    if (!business || !activeBranchId || !user || savingExp || !canManage) return;
     setModalError(null);
     const parsed = expenseSchema.safeParse({
       category,
@@ -285,7 +297,7 @@ export const ExpensesPage: React.FC<{
   };
 
   const handleConfirmDeleteExpense = async () => {
-    if (!business || !user || !deleteTarget) return;
+    if (!business || !user || !deleteTarget || !canManage) return;
     try {
       await deleteExpense(
         business.id,
@@ -318,6 +330,7 @@ export const ExpensesPage: React.FC<{
   };
 
   const openRecModal = (rec?: RecurringExpense) => {
+    if (!canManage) return;
     setEditingRec(rec || null);
     setRecCategory(rec?.category || activeCategories[0] || DEFAULT_EXPENSE_CATEGORIES[0]);
     setRecAmount(rec ? String(rec.amount) : '');
@@ -332,7 +345,7 @@ export const ExpensesPage: React.FC<{
   };
 
   const submitRecurring = async () => {
-    if (!business || !activeBranchId || !user || savingRec) return;
+    if (!business || !activeBranchId || !user || savingRec || !canManage) return;
     setRecError(null);
     const parsed = recurringExpenseSchema.safeParse({
       category: recCategory,
@@ -396,7 +409,7 @@ export const ExpensesPage: React.FC<{
   };
 
   const handleConfirmDueRecurring = async (rec: RecurringExpense) => {
-    if (!business || !user) return;
+    if (!business || !user || !canManage) return;
     try {
       await confirmRecurringExpense({
         businessId: business.id,
@@ -425,7 +438,7 @@ export const ExpensesPage: React.FC<{
   };
 
   const saveCategoriesSettings = async (nextList: string[], nextArchived: string[]) => {
-    if (!business || !user) return;
+    if (!business || !user || !canManage) return;
     try {
       await updateBusinessSettings(
         business.id,
@@ -801,6 +814,7 @@ export const ExpensesPage: React.FC<{
                             {business && user && (
                               <button
                                 onClick={() => {
+                                  if (!canManage) return;
                                   void deleteRecurringExpense(business.id, r.id).catch(async (err) => {
                                     const errState = await handleSaveFailure({
                                       err,

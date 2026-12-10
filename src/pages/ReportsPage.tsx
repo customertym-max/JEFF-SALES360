@@ -81,12 +81,14 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
     branches,
     activeBranchId,
     permissions,
+    isReadOnlyInspect,
     adminViewBusinessId,
   } = useAuth();
   const { isOnline } = useOnlineStatus();
   const { showToast } = useToast();
 
   const isOwner = member?.role === 'owner' || !!adminViewBusinessId;
+  const canRebuildSummaries = !isReadOnlyInspect && member?.role === 'owner';
   const isManagerOrOwner = isOwner || member?.role === 'manager';
   const canAccessReports = isManagerOrOwner || permissions.viewReports;
   const timezone = business?.settings.businessTimezone || DEFAULT_BUSINESS_TIMEZONE;
@@ -231,7 +233,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
   }, [business?.id, activeReport, isOwner, isManagerOrOwner]);
 
   const handleRebuildSummaries = async () => {
-    if (!business || !user || !isOwner || rebuilding) return;
+    if (!business || !user || !canRebuildSummaries || rebuilding) return;
     setRebuilding(true);
     setRebuildPct(5);
     setRebuildMsg('Starting summary rebuild...');
@@ -365,7 +367,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
             Refresh
           </button>
 
-          {isOwner && (
+          {canRebuildSummaries && (
             <button
               type="button"
               onClick={() => setRebuildOpen(true)}
@@ -585,7 +587,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
       )}
 
       {/* Rebuild Summaries Owner Modal */}
-      {rebuildOpen && isOwner && (
+      {rebuildOpen && canRebuildSummaries && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
           <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4">
             <h3 className="text-base font-bold text-slate-900 dark:text-white">

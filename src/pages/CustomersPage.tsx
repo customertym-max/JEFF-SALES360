@@ -18,9 +18,10 @@ import {
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../components/Toast';
 import { SaveErrorBanner } from '../components/SaveErrorBanner';
-import { recordCustomerDebtPayment, saveCustomer } from '../services/firestoreService';
+import { logSupportAccess, recordCustomerDebtPayment, saveCustomer } from '../services/firestoreService';
 import { exportCustomerStatementPDF, exportDebtPaymentReceiptPDF } from '../utils/pdfExport';
 import { handleSaveFailure, SaveErrorState } from '../utils/safeSave';
+import { maskPhoneNumber, maskSensitiveText } from '../utils/subscription';
 import { customerSchema } from '../utils/validation';
 import { Customer, DebtPayment, formatKES, Sale } from '../types';
 
@@ -41,12 +42,12 @@ export const CustomersPage: React.FC<{
   debtPayments?: DebtPayment[];
   sales: Sale[];
 }> = ({ customers, debtPayments = [], sales }) => {
-  const { business, branches, activeBranchId, user, member, permissions } = useAuth();
+  const { business, branches, activeBranchId, user, member, permissions, isReadOnlyInspect } = useAuth();
   const { showToast } = useToast();
 
   const isManagerOrOwner = member?.role === 'owner' || member?.role === 'manager';
-  const canManageCustomers = Boolean(isManagerOrOwner || permissions.manageCustomers);
-  const canAddCustomer = Boolean(canManageCustomers || permissions.makeSales);
+  const canManageCustomers = Boolean(!isReadOnlyInspect && (isManagerOrOwner || permissions.manageCustomers));
+  const canAddCustomer = Boolean(!isReadOnlyInspect && (canManageCustomers || permissions.makeSales));
   const loyaltyEnabled = Boolean(business?.settings.loyaltyEnabled);
   const activeBranch = useMemo(
     () => branches.find((b) => b.id === activeBranchId),
@@ -81,6 +82,12 @@ export const CustomersPage: React.FC<{
   // Profile / Ledger Modal
   const [profileCustomerId, setProfileCustomerId] = useState<string | null>(null);
   const [profileTab, setProfileTab] = useState<'purchases' | 'payments'>('purchases');
+
+  // Support View PII Reveal Modal (B2)
+  const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
+  const [revealTarget, setRevealTarget] = useState<Customer | null>(null);
+  const [revealReason, setRevealReason] = useState('');
+  const [revealing, setRevealing] = useState(false);
 
   const profileCustomer = useMemo(
     () => customers.find((c) => c.id === profileCustomerId) || null,
@@ -117,11 +124,13 @@ export const CustomersPage: React.FC<{
       }
 
       if (!q) return true;
+      const masked = isReadOnlyInspect && !revealedIds[c.id];
       return (
         c.name.toLowerCase().includes(q) ||
-        c.phone.toLowerCase().includes(q) ||
-        c.email.toLowerCase().includes(q) ||
-        (c.address || '').toLowerCase().includes(q)
+        (!masked &&
+          (c.phone.toLowerCase().includes(q) ||
+            c.email.toLowerCase().includes(q) ||
+            (c.address || '').toLowerCase().includes(q)))
       );
     });
 
@@ -138,6 +147,7 @@ export const CustomersPage: React.FC<{
   }, [customers, filter, search]);
 
   const openModal = (cust?: Customer) => {
+    if (isReadOnlyInspect) return;
     setEditing(cust || null);
     setName(cust?.name || '');
     setPhone(cust?.phone || '');
@@ -152,7 +162,7 @@ export const CustomersPage: React.FC<{
 
   const handleSave = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!business || !activeBranchId || saving) return;
+    if (isReadOnlyInspect || !business || !activeBranchId || saving) return;
     setFormError(null);
     const parsed = customerSchema.safeParse({
       name,
@@ -205,9 +215,38 @@ export const CustomersPage: React.FC<{
     }
   };
 
+  const handleRevealSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!business || !user || !revealTarget || revealing) return;
+    const cleanReason = revealReason.trim();
+    if (cleanReason.length < 3) {
+      showToast('Enter a short reason (at least 3 characters) to reveal customer details.', 'error');
+      return;
+    }
+    setRevealing(true);
+    try {
+      await logSupportAccess({
+        businessId: business.id,
+        adminUid: user.uid,
+        adminEmail: user.email || '',
+        adminName: user.displayName || user.email || 'Super Admin',
+        action: 'REVEAL_CUSTOMER_PII',
+        section: 'customers',
+        targetId: revealTarget.id,
+        reason: cleanReason,
+      });
+      setRevealedIds((prev) => ({ ...prev, [revealTarget.id]: true }));
+      setRevealTarget(null);
+      setRevealReason('');
+      showToast('Customer contact details revealed (logged to support audit).', 'info');
+    } finally {
+      setRevealing(false);
+    }
+  };
+
   const handlePayDebt = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!business || !activeBranchId || !user || !debtCustomer || recordingDebt) return;
+    if (isReadOnlyInspect || !business || !activeBranchId || !user || !debtCustomer || recordingDebt) return;
     setDebtError(null);
     const amt = Number(debtAmount);
     if (!amt || amt <= 0) {
@@ -385,6 +424,7 @@ export const CustomersPage: React.FC<{
               ) : (
                 filtered.map((c) => {
                   const overdueDays = getDaysOverdue(Number(c.creditBalance || 0), c.creditDueDate);
+                  const isMasked = isReadOnlyInspect && !revealedIds[c.id];
                   return (
                     <tr key={c.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
                       <td className="py-3 px-4">
@@ -401,11 +441,19 @@ export const CustomersPage: React.FC<{
                             </span>
                           )}
                         </div>
-                        {c.address && <div className="text-[11px] text-slate-500 truncate max-w-xs">{c.address}</div>}
+                        {c.address && (
+                          <div className="text-[11px] text-slate-500 truncate max-w-xs">
+                            {isMasked ? maskSensitiveText(c.address) : c.address}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-4">
-                        <div className="font-mono">{c.phone}</div>
-                        {c.email && <div className="text-[11px] text-slate-500">{c.email}</div>}
+                        <div className="font-mono">{isMasked ? maskPhoneNumber(c.phone) : c.phone}</div>
+                        {c.email && (
+                          <div className="text-[11px] text-slate-500">
+                            {isMasked ? '***@***' : c.email}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-4 text-right font-mono tabular-nums">{formatKES(c.totalSpent)}</td>
                       <td className="py-3 px-4 text-right font-mono tabular-nums">
@@ -423,8 +471,21 @@ export const CustomersPage: React.FC<{
                       )}
                       <td className="py-3 px-4 text-right">
                         <div className="inline-flex items-center gap-1.5">
+                          {isMasked && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRevealTarget(c);
+                                setRevealReason('');
+                              }}
+                              className="inline-flex items-center gap-1 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200 px-2.5 py-1.5 font-semibold"
+                            >
+                              Reveal
+                            </button>
+                          )}
                           {c.creditBalance > 0 && canManageCustomers && (
                             <button
+                              disabled={isReadOnlyInspect}
                               onClick={() => {
                                 setDebtError(null);
                                 setDebtCustomer(c);
@@ -432,7 +493,7 @@ export const CustomersPage: React.FC<{
                                 setDebtRef('');
                                 setDebtNotes('');
                               }}
-                              className="inline-flex items-center gap-1 rounded-lg bg-green-600 hover:bg-green-700 text-white px-2.5 py-1.5 font-semibold"
+                              className="inline-flex items-center gap-1 rounded-lg bg-green-600 hover:bg-green-700 text-white px-2.5 py-1.5 font-semibold disabled:opacity-50"
                             >
                               <CreditCard className="w-3.5 h-3.5" /> Pay Debt
                             </button>
@@ -448,8 +509,9 @@ export const CustomersPage: React.FC<{
                           </button>
                           {canManageCustomers && (
                             <button
+                              disabled={isReadOnlyInspect}
                               onClick={() => openModal(c)}
-                              className="rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 font-semibold"
+                              className="rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 font-semibold disabled:opacity-50"
                             >
                               Edit
                             </button>
@@ -686,11 +748,17 @@ export const CustomersPage: React.FC<{
                 </div>
                 <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500 mt-1">
                   <span className="inline-flex items-center gap-1 font-mono">
-                    <Phone className="w-3.5 h-3.5" /> {profileCustomer.phone}
+                    <Phone className="w-3.5 h-3.5" />{' '}
+                    {isReadOnlyInspect && !revealedIds[profileCustomer.id]
+                      ? maskPhoneNumber(profileCustomer.phone)
+                      : profileCustomer.phone}
                   </span>
                   {profileCustomer.address && (
                     <span className="inline-flex items-center gap-1">
-                      <MapPin className="w-3.5 h-3.5" /> {profileCustomer.address}
+                      <MapPin className="w-3.5 h-3.5" />{' '}
+                      {isReadOnlyInspect && !revealedIds[profileCustomer.id]
+                        ? maskSensitiveText(profileCustomer.address)
+                        : profileCustomer.address}
                     </span>
                   )}
                   {loyaltyEnabled && (
@@ -699,18 +767,48 @@ export const CustomersPage: React.FC<{
                     </span>
                   )}
                 </div>
+                {profileCustomer.notes && (
+                  <div className="mt-1.5 text-[11px] text-slate-500">
+                    Notes:{' '}
+                    {isReadOnlyInspect && !revealedIds[profileCustomer.id]
+                      ? maskSensitiveText(profileCustomer.notes)
+                      : profileCustomer.notes}
+                  </div>
+                )}
               </div>
               <div className="flex items-center gap-2">
+                {isReadOnlyInspect && !revealedIds[profileCustomer.id] && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRevealTarget(profileCustomer);
+                      setRevealReason('');
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200 px-3 py-2 text-xs font-semibold"
+                  >
+                    Reveal PII
+                  </button>
+                )}
                 {business && (
                   <button
-                    onClick={() =>
+                    onClick={() => {
+                      const masked = isReadOnlyInspect && !revealedIds[profileCustomer.id];
+                      const safeCustomer: Customer = masked
+                        ? {
+                            ...profileCustomer,
+                            phone: maskPhoneNumber(profileCustomer.phone),
+                            email: profileCustomer.email ? '***@***' : '',
+                            address: profileCustomer.address ? 'Hidden in support view' : '',
+                            notes: profileCustomer.notes ? 'Hidden in support view' : '',
+                          }
+                        : profileCustomer;
                       exportCustomerStatementPDF({
-                        customer: profileCustomer,
+                        customer: safeCustomer,
                         business,
                         sales: customerPurchases,
                         payments: customerPayments,
-                      })
-                    }
+                      });
+                    }}
                     className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800"
                   >
                     <Download className="w-3.5 h-3.5" /> Statement PDF
@@ -846,6 +944,52 @@ export const CustomersPage: React.FC<{
                 ))
               )}
             </div>
+          </div>
+        </div>
+      )}
+      {/* Support View PII Reveal Modal (B2) */}
+      {revealTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white">Reveal Customer Details</h3>
+              <button type="button" onClick={() => setRevealTarget(null)} className="p-1 text-slate-400">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-400">
+              Customer contact details and notes are masked in read-only support view. Enter a short support reason to reveal details for <strong>{revealTarget.name}</strong>. This action is logged to the business&apos;s Support Access Log.
+            </p>
+            <form onSubmit={handleRevealSubmit} className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold mb-1">Reason for revealing *</label>
+                <input
+                  type="text"
+                  required
+                  minLength={3}
+                  value={revealReason}
+                  onChange={(e) => setRevealReason(e.target.value)}
+                  placeholder="e.g. Investigating duplicate M-Pesa debt receipt"
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs"
+                />
+              </div>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setRevealTarget(null)}
+                  className="rounded-xl border border-slate-200 dark:border-slate-700 px-3.5 py-2 text-xs font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={revealing}
+                  className="rounded-xl bg-amber-600 hover:bg-amber-700 text-white px-4 py-2 text-xs font-semibold disabled:opacity-60"
+                >
+                  {revealing ? 'Logging...' : 'Reveal & Log Access'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}
