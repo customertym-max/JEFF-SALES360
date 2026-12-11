@@ -71,8 +71,8 @@ export const registerSchema = z
     phone: z
       .string()
       .trim()
-      .refine((v) => normalizeKenyanPhone(v) !== null, {
-        message: 'Enter a valid Kenyan phone number (07XX or 01XX)',
+      .refine((v) => normalizeKenyanPhone(v) !== null || /^\+?\d{7,15}$/.test(v.replace(/[\s\-()]/g, '')), {
+        message: 'Enter a valid phone number (e.g. 0712345678)',
       }),
     email: z.string().trim().email('Please enter a valid email.').max(200),
     password: z.string().min(8, 'Password must be at least 8 characters.').max(100),
@@ -108,8 +108,8 @@ export const businessOnboardingSchema = z.object({
   phone: z
     .string()
     .trim()
-    .refine((v) => normalizeKenyanPhone(v) !== null, {
-      message: 'Enter a valid Kenyan phone number (07XX or 01XX)',
+    .refine((v) => normalizeKenyanPhone(v) !== null || /^\+?\d{7,15}$/.test(v.replace(/[\s\-()]/g, '')), {
+      message: 'Enter a valid phone number (e.g. 0712345678)',
     }),
   email: z.string().trim().email('Please enter a valid email.').max(200),
   kraPin: z.string().trim().max(30).optional().default(''),

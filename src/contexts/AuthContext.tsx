@@ -28,9 +28,9 @@ import {
   generateShortErrorCode,
   getServerAdjustedNowMs,
   getServerOffsetMs,
-  handleFirestoreError,
   OperationType,
   parseFirestoreErrorInfo,
+  reportFirestoreListenerError,
 } from '../lib/firebase';
 import {
   Branch,
@@ -95,6 +95,8 @@ interface AuthContextValue {
   isSuperAdminEmail: boolean;
   isSuperAdmin: boolean;
   isReadOnlyInspect: boolean;
+  membershipConfirmed: boolean;
+  membershipChecked: boolean;
   subscriptionReady: boolean;
   isLocked: boolean;
   lockType: 'none' | 'manual' | 'expired';
@@ -153,6 +155,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [member, setMember] = useState<BusinessMember | null>(null);
   const [branches, setBranches] = useState<Branch[]>([]);
   const [activeBranchId, setActiveBranchState] = useState<string>('');
+  const [membershipConfirmed, setMembershipConfirmed] = useState(false);
+  const [membershipChecked, setMembershipChecked] = useState(false);
   const [isSuperAdminDoc, setIsSuperAdminDoc] = useState(false);
   const [adminViewBusinessId, setAdminViewBusinessId] = useState<string | null>(null);
   const [serverOffsetMs, setServerOffsetMs] = useState(() => getServerOffsetMs());
@@ -276,7 +280,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         });
       }
     } catch (err) {
-      handleFirestoreError(err, OperationType.GET, `users/${firebaseUser.uid}`);
+      reportFirestoreListenerError(err, OperationType.GET, `users/${firebaseUser.uid}`, {
+        uid: firebaseUser.uid,
+        route: 'load-user-profile',
+      });
     }
   };
 
@@ -303,6 +310,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           setSubscription(null);
           setMember(null);
           setBranches([]);
+          setMembershipConfirmed(false);
+          setMembershipChecked(true);
           setIsSuperAdminDoc(false);
           setAdminViewBusinessId(null);
           lastLoginLoggedBizRef.current = '';
@@ -360,6 +369,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       doc(db, 'users', user.uid),
       (snap) => {
         if (snap.exists()) {
+          // Ignore unconfirmed local optimistic batch writes while signup is in flight
+          if (snap.metadata.hasPendingWrites && signupPromiseRef.current) {
+            return;
+          }
           const data = snap.data() as UserProfile;
           setUserProfile(data);
           if (data.activeBranchId) {
@@ -368,7 +381,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
       },
       (err) => {
-        handleFirestoreError(err, OperationType.GET, path);
+        reportFirestoreListenerError(err, OperationType.GET, path, {
+          uid: user.uid,
+          route: 'user-profile-listener',
+        });
       }
     );
     return unsub;
@@ -376,9 +392,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const effectiveBusinessId = adminViewBusinessId || userProfile?.businessId || '';
 
-  // Subscribe to business, subscription, member, branches
+  // Confirm membership first (single direct get on user's own member doc) BEFORE attaching any workspace listeners
   useEffect(() => {
     if (!authReady || !user || !effectiveBusinessId) {
+      setMembershipConfirmed(false);
+      setMembershipChecked(true);
       setBusiness(null);
       setSubscription(null);
       setHasSubLoaded(false);
@@ -387,15 +405,23 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return;
     }
 
+    let cancelled = false;
+    const unsubs: Array<() => void> = [];
+    setMembershipConfirmed(false);
+    setMembershipChecked(false);
     setHasSubLoaded(false);
 
-    const unsubBiz = onSnapshot(
-      doc(db, 'businesses', effectiveBusinessId),
-      (snap) => {
-        setBusiness(snap.exists() ? (snap.data() as Business) : null);
-      },
-      (err) => handleFirestoreError(err, OperationType.GET, `businesses/${effectiveBusinessId}`)
-    );
+    const readConfirmedDoc = async (ref: ReturnType<typeof doc>) => {
+      const online = typeof navigator === 'undefined' || navigator.onLine;
+      if (online) {
+        try {
+          return await getDocFromServer(ref);
+        } catch {
+          return await getDoc(ref);
+        }
+      }
+      return await getDoc(ref);
+    };
 
     const persistSubCache = (sub: SubscriptionDoc) => {
       const expiresAtMs =
@@ -419,76 +445,193 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     };
 
-    const unsubSub = onSnapshot(
-      doc(db, 'businesses', effectiveBusinessId, 'subscription', 'current'),
-      (snap) => {
-        setHasSubLoaded(true);
-        if (snap.exists()) {
-          const sub = snap.data() as SubscriptionDoc;
-          setSubscription(sub);
-          persistSubCache(sub);
+    const verifyAndSubscribe = async () => {
+      try {
+        if (!adminViewBusinessId) {
+          const memberSnap = await readConfirmedDoc(
+            doc(db, 'businesses', effectiveBusinessId, 'members', user.uid)
+          );
+          if (cancelled) return;
+
+          if (!memberSnap.exists()) {
+            setMember(null);
+            setBusiness(null);
+            setSubscription(null);
+            setBranches([]);
+            setMembershipConfirmed(false);
+            setMembershipChecked(true);
+            // Unlink stale local/server reference in state so onboarding wizard opens without attaching listeners
+            setUserProfile((prev) =>
+              prev && prev.businessId === effectiveBusinessId
+                ? { ...prev, businessId: '', activeBranchId: '' }
+                : prev
+            );
+            return;
+          }
+
+          const memberData = memberSnap.data() as BusinessMember;
+          setMember(memberData);
+          if (memberData.active === false) {
+            const bizSnap = await readConfirmedDoc(doc(db, 'businesses', effectiveBusinessId)).catch(
+              () => null
+            );
+            if (cancelled) return;
+            setBusiness(bizSnap?.exists() ? (bizSnap.data() as Business) : null);
+            setMembershipConfirmed(false);
+            setMembershipChecked(true);
+            return;
+          }
+
+          const bizSnap = await readConfirmedDoc(doc(db, 'businesses', effectiveBusinessId));
+          if (cancelled) return;
+          if (!bizSnap.exists()) {
+            setBusiness(null);
+            setSubscription(null);
+            setBranches([]);
+            setMembershipConfirmed(false);
+            setMembershipChecked(true);
+            return;
+          }
+          setBusiness(bizSnap.data() as Business);
         } else {
-          setSubscription(null);
-        }
-      },
-      (err) => {
-        setHasSubLoaded(true);
-        handleFirestoreError(err, OperationType.GET, `businesses/${effectiveBusinessId}/subscription/current`);
-      }
-    );
-
-    let unsubMember = () => {};
-    if (!adminViewBusinessId) {
-      unsubMember = onSnapshot(
-        doc(db, 'businesses', effectiveBusinessId, 'members', user.uid),
-        (snap) => {
-          setMember(snap.exists() ? (snap.data() as BusinessMember) : null);
-        },
-        (err) => handleFirestoreError(err, OperationType.GET, `businesses/${effectiveBusinessId}/members/${user.uid}`)
-      );
-    } else {
-      setMember({
-        uid: user.uid,
-        businessId: effectiveBusinessId,
-        name: 'Super Admin (Inspect)',
-        email: user.email || '',
-        phone: '',
-        role: 'owner',
-        active: true,
-        branchId: '',
-        permissions: DEFAULT_OWNER_PERMISSIONS,
-        createdAt: null,
-        updatedAt: null,
-      });
-    }
-
-    const unsubBranches = onSnapshot(
-      query(collection(db, 'businesses', effectiveBusinessId, 'branches'), limit(50)),
-      (snap) => {
-        const list = snap.docs.map((d) => d.data() as Branch).filter((b) => b.active);
-        setBranches(list);
-        if (list.length > 0) {
-          setActiveBranchState((prev) => {
-            if (prev && list.some((b) => b.id === prev)) return prev;
-            const main = list.find((b) => b.isMain) || list[0];
-            return main.id;
+          const bizSnap = await readConfirmedDoc(doc(db, 'businesses', effectiveBusinessId));
+          if (cancelled) return;
+          if (!bizSnap.exists()) {
+            setBusiness(null);
+            setMember(null);
+            setSubscription(null);
+            setBranches([]);
+            setMembershipConfirmed(false);
+            setMembershipChecked(true);
+            return;
+          }
+          setBusiness(bizSnap.data() as Business);
+          setMember({
+            uid: user.uid,
+            businessId: effectiveBusinessId,
+            name: 'Super Admin (Inspect)',
+            email: user.email || '',
+            phone: '',
+            role: 'owner',
+            active: true,
+            branchId: '',
+            permissions: DEFAULT_OWNER_PERMISSIONS,
+            createdAt: null,
+            updatedAt: null,
           });
         }
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, `businesses/${effectiveBusinessId}/branches`)
-    );
+
+        if (cancelled) return;
+        setMembershipConfirmed(true);
+        setMembershipChecked(true);
+
+        // Attach business listeners ONLY AFTER membership is confirmed
+        unsubs.push(
+          onSnapshot(
+            doc(db, 'businesses', effectiveBusinessId),
+            (snap) => {
+              setBusiness(snap.exists() ? (snap.data() as Business) : null);
+            },
+            (err) =>
+              reportFirestoreListenerError(
+                err,
+                OperationType.GET,
+                `businesses/${effectiveBusinessId}`,
+                { uid: user.uid, businessId: effectiveBusinessId, route: 'auth-business-listener' }
+              )
+          )
+        );
+
+        unsubs.push(
+          onSnapshot(
+            doc(db, 'businesses', effectiveBusinessId, 'subscription', 'current'),
+            (snap) => {
+              setHasSubLoaded(true);
+              if (snap.exists()) {
+                const sub = snap.data() as SubscriptionDoc;
+                setSubscription(sub);
+                persistSubCache(sub);
+              } else {
+                setSubscription(null);
+              }
+            },
+            (err) => {
+              setHasSubLoaded(true);
+              reportFirestoreListenerError(
+                err,
+                OperationType.GET,
+                `businesses/${effectiveBusinessId}/subscription/current`,
+                { uid: user.uid, businessId: effectiveBusinessId, route: 'auth-sub-listener' }
+              );
+            }
+          )
+        );
+
+        if (!adminViewBusinessId) {
+          unsubs.push(
+            onSnapshot(
+              doc(db, 'businesses', effectiveBusinessId, 'members', user.uid),
+              (snap) => {
+                setMember(snap.exists() ? (snap.data() as BusinessMember) : null);
+              },
+              (err) =>
+                reportFirestoreListenerError(
+                  err,
+                  OperationType.GET,
+                  `businesses/${effectiveBusinessId}/members/${user.uid}`,
+                  { uid: user.uid, businessId: effectiveBusinessId, route: 'auth-member-listener' }
+                )
+            )
+          );
+        }
+
+        unsubs.push(
+          onSnapshot(
+            query(collection(db, 'businesses', effectiveBusinessId, 'branches'), limit(50)),
+            (snap) => {
+              const list = snap.docs.map((d) => d.data() as Branch).filter((b) => b.active);
+              setBranches(list);
+              if (list.length > 0) {
+                setActiveBranchState((prev) => {
+                  if (prev && list.some((b) => b.id === prev)) return prev;
+                  const main = list.find((b) => b.isMain) || list[0];
+                  return main.id;
+                });
+              }
+            },
+            (err) =>
+              reportFirestoreListenerError(
+                err,
+                OperationType.LIST,
+                `businesses/${effectiveBusinessId}/branches`,
+                { uid: user.uid, businessId: effectiveBusinessId, route: 'auth-branches-listener' }
+              )
+          )
+        );
+      } catch (err) {
+        if (cancelled) return;
+        setMembershipConfirmed(false);
+        setMembershipChecked(true);
+        reportFirestoreListenerError(
+          err,
+          OperationType.GET,
+          `businesses/${effectiveBusinessId}/members/${user.uid}`,
+          { uid: user.uid, businessId: effectiveBusinessId, route: 'membership-confirm' }
+        );
+      }
+    };
+
+    void verifyAndSubscribe();
 
     return () => {
-      unsubBiz();
-      unsubSub();
-      unsubMember();
-      unsubBranches();
+      cancelled = true;
+      for (const u of unsubs) u();
     };
   }, [authReady, user, effectiveBusinessId, adminViewBusinessId, offlineGraceHours, serverOffsetMs]);
 
   // Immediately re-check subscription with Firestore server when coming back online
   useEffect(() => {
-    if (!isOnlineState || !effectiveBusinessId || !user || adminViewBusinessId) return;
+    if (!membershipConfirmed || !isOnlineState || !effectiveBusinessId || !user || adminViewBusinessId) return;
     getDocFromServer(doc(db, 'businesses', effectiveBusinessId, 'subscription', 'current'))
       .then((snap) => {
         setHasSubLoaded(true);
@@ -515,11 +658,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       .catch(() => {
         // Ignore transient reconnect race
       });
-  }, [isOnlineState, effectiveBusinessId, user, adminViewBusinessId, offlineGraceHours]);
+  }, [membershipConfirmed, isOnlineState, effectiveBusinessId, user, adminViewBusinessId, offlineGraceHours]);
 
   // Record lastLoginAt in businessActivity and business metadata when online & active
   useEffect(() => {
-    if (!isOnlineState || !user || !effectiveBusinessId || !member || adminViewBusinessId) return;
+    if (!membershipConfirmed || !isOnlineState || !user || !effectiveBusinessId || !member || adminViewBusinessId) return;
     if (lastLoginLoggedBizRef.current === `${effectiveBusinessId}_${user.uid}`) return;
     lastLoginLoggedBizRef.current = `${effectiveBusinessId}_${user.uid}`;
     void recordBusinessActivity(effectiveBusinessId, 'lastLoginAt');
@@ -529,7 +672,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }).catch(() => {
       // Ignore if subscription is locked or offline
     });
-  }, [isOnlineState, user, effectiveBusinessId, member, adminViewBusinessId]);
+  }, [membershipConfirmed, isOnlineState, user, effectiveBusinessId, member, adminViewBusinessId]);
 
   const isReadOnlyInspect = Boolean(adminViewBusinessId && isSuperAdmin);
   const subscriptionReady = Boolean(hasSubLoaded || isReadOnlyInspect || !isOnlineState);
@@ -665,9 +808,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       throw new Error('New business sign-up requires an active internet connection.');
     }
-    const normalizedPhone = normalizeKenyanPhone(params.phone);
-    if (!normalizedPhone) {
-      throw new Error('Enter a valid Kenyan phone number (07XX or 01XX)');
+    const cleanedPhone = params.phone.replace(/[\s\-()]/g, '').trim().slice(0, 40);
+    const normalizedPhone = normalizeKenyanPhone(params.phone) || cleanedPhone;
+    if (!normalizedPhone || normalizedPhone.length < 6) {
+      throw new Error('Enter a valid phone number');
     }
 
     const runSignup = async () => {
@@ -691,13 +835,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         // verify their password via sign-in and finish workspace creation directly.
         try {
           cred = await signInWithEmailAndPassword(auth, cleanEmail, params.password);
-          const existingSnap = await getDoc(doc(db, 'users', cred.user.uid));
-          if (existingSnap.exists() && existingSnap.data()?.businessId) {
-            const prof = existingSnap.data() as UserProfile;
-            setUserProfile(prof);
-            if (prof.activeBranchId) setActiveBranchState(prof.activeBranchId);
-            clearOnboardingDraft(cred.user.uid);
-            return;
+          const existingSnap = await getDocFromServer(doc(db, 'users', cred.user.uid));
+          const existingBizId = existingSnap.exists() ? String(existingSnap.data()?.businessId || '') : '';
+          if (existingBizId) {
+            const memberCheck = await getDocFromServer(
+              doc(db, 'businesses', existingBizId, 'members', cred.user.uid)
+            ).catch(() => null);
+            if (memberCheck?.exists()) {
+              const prof = existingSnap.data() as UserProfile;
+              setUserProfile(prof);
+              if (prof.activeBranchId) setActiveBranchState(prof.activeBranchId);
+              clearOnboardingDraft(cred.user.uid);
+              return;
+            }
           }
         } catch {
           throw authErr;
@@ -763,9 +913,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           throw onboardingErr || new Error('Could not launch business workspace');
         }
 
-        // Eagerly hydrate userProfile so AppRouter enters Dashboard directly without flashing onboarding
+        // Eagerly hydrate userProfile from server so AppRouter confirms membership & enters Dashboard cleanly
         try {
-          const createdUserSnap = await getDoc(doc(db, 'users', cred.user.uid));
+          const createdUserSnap = await getDocFromServer(doc(db, 'users', cred.user.uid));
           if (createdUserSnap.exists()) {
             const createdProfile = createdUserSnap.data() as UserProfile;
             setUserProfile(createdProfile);
@@ -777,7 +927,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           // onSnapshot listener will populate userProfile
         }
 
-        clearOnboardingDraft(cred.user.uid);
+        clearOnboardingDraft(cred.user.uid, undefined, cleanNormalizedEmail);
       } catch (err) {
         const parsed = parseFirestoreErrorInfo(err);
         const rawMsg = parsed?.error || (err instanceof Error ? err.message : String(err || ''));
@@ -795,7 +945,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           message: rawMsg,
           errorCode: errCode,
           operationType: OperationType.CREATE,
-          path: `businesses/${candidateBizId}`,
+          path: parsed?.path || `businesses/${candidateBizId}`,
           shortRefCode: refCode,
         });
 
@@ -915,7 +1065,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (auth.currentUser) {
       await loadUserAndAdminState(auth.currentUser);
       try {
-        const snap = await getDoc(doc(db, 'users', auth.currentUser.uid));
+        const snap = await getDocFromServer(doc(db, 'users', auth.currentUser.uid)).catch(() =>
+          getDoc(doc(db, 'users', auth.currentUser!.uid))
+        );
         if (snap.exists()) {
           const data = snap.data() as UserProfile;
           setUserProfile(data);
@@ -945,6 +1097,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         isSuperAdminEmail,
         isSuperAdmin,
         isReadOnlyInspect,
+        membershipConfirmed,
+        membershipChecked,
         subscriptionReady,
         isLocked,
         lockType,

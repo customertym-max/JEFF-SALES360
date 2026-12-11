@@ -12,7 +12,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { collection, limit, onSnapshot, orderBy, query, where } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { db, OperationType, reportFirestoreListenerError } from '../lib/firebase';
 import { useAuth } from '../contexts/AuthContext';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { useToast } from './Toast';
@@ -22,7 +22,7 @@ import { submitMpesaPayment } from '../services/firestoreService';
 import { formatKES, MONTHLY_PRICE_KES, MPESA_PAY_NUMBER, SubscriptionPayment } from '../types';
 
 export const SubscriptionPayScreen: React.FC<{ fullScreenLock?: boolean }> = ({ fullScreenLock = false }) => {
-  const { user, business, member, subscription, lockReason, lockType, supportPhone, isReadOnlyInspect, logout, daysLeft, isTrial } = useAuth();
+  const { user, business, member, membershipConfirmed, subscription, lockReason, lockType, supportPhone, isReadOnlyInspect, logout, daysLeft, isTrial } = useAuth();
   const { isOnline } = useOnlineStatus();
   const { showToast } = useToast();
 
@@ -43,7 +43,10 @@ export const SubscriptionPayScreen: React.FC<{ fullScreenLock?: boolean }> = ({ 
   const [payments, setPayments] = useState<SubscriptionPayment[]>([]);
 
   useEffect(() => {
-    if (!business?.id || !user) return;
+    if (!business?.id || !user || !membershipConfirmed) {
+      setLoadingPayments(false);
+      return;
+    }
     setLoadingPayments(true);
     const q = query(
       collection(db, 'payments'),
@@ -59,11 +62,16 @@ export const SubscriptionPayScreen: React.FC<{ fullScreenLock?: boolean }> = ({ 
       },
       (err) => {
         setLoadingPayments(false);
-        handleFirestoreError(err, OperationType.LIST, 'payments');
+        reportFirestoreListenerError(err, OperationType.LIST, 'payments', {
+          uid: user.uid,
+          businessId: business.id,
+          role: member?.role,
+          route: 'subscription-payments',
+        });
       }
     );
     return unsub;
-  }, [business?.id, user]);
+  }, [business?.id, user, membershipConfirmed, member?.role]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();

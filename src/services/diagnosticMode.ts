@@ -6,6 +6,7 @@ import {
   setDoc,
   Timestamp,
   updateDoc,
+  writeBatch,
 } from 'firebase/firestore';
 import {
   extractFirestoreErrorCode,
@@ -104,6 +105,10 @@ export function validateSanitizedOnboardingPayloads(businessType: BusinessType):
  * Developer-only diagnostic runner for onboarding writes.
  * Gated strictly by `import.meta.env.DEV && VITE_DIAGNOSTIC_MODE === 'true'`.
  * Never runs in production.
+ *
+ * Step order avoids poisoning users/{uid}.businessId before the business exists, and commits
+ * the mutually coupled 4-doc core (business, subscription, member, main branch) atomically
+ * as required by existsAfter()/getAfter() invariants in firestore.rules.
  */
 export async function runOnboardingDiagnosticWrites(params: {
   db: Firestore;
@@ -163,26 +168,52 @@ export async function runOnboardingDiagnosticWrites(params: {
       route: `diagnostic-onboarding-${params.businessType}`,
       message: `[DIAG ${step}] ${message}`,
       errorCode: code,
-      operationType: operation === 'update' ? OperationType.UPDATE : OperationType.CREATE,
+      operationType:
+        operation === 'update'
+          ? OperationType.UPDATE
+          : operation === 'batch'
+          ? OperationType.WRITE
+          : OperationType.CREATE,
       path,
     });
   };
 
-  // Step 1: users/{uid}
+  // Step 1: Ensure users/{uid} exists WITHOUT setting businessId before business creation succeeds
   const userPath = `users/${params.ownerUid}`;
+  const userRef = doc(params.db, 'users', params.ownerUid);
   let userOp: 'create' | 'update' = 'create';
+  let userHadCreatedAt = false;
   try {
-    const userRef = doc(params.db, 'users', params.ownerUid);
     const existingUser = await getDocFromServer(userRef);
-    if (existingUser.exists()) {
-      userOp = 'update';
-      await updateDoc(userRef, built.userUpdateDoc);
+    if (!existingUser.exists()) {
+      await setDoc(userRef, {
+        ...built.userCreateDoc,
+        businessId: '',
+        activeBranchId: '',
+      });
     } else {
-      await setDoc(userRef, built.userCreateDoc);
+      userOp = 'update';
+      const uData = existingUser.data() as { createdAt?: unknown; email?: string };
+      userHadCreatedAt = Boolean(uData?.createdAt);
+      const safePreUpdate: Record<string, unknown> = {
+        uid: params.ownerUid,
+        name: built.userUpdateDoc.name,
+        phone: built.userUpdateDoc.phone,
+        lastLoginAt: built.userUpdateDoc.lastLoginAt,
+        updatedAt: built.userUpdateDoc.updatedAt,
+      };
+      if (!uData?.createdAt) {
+        safePreUpdate.createdAt = serverTimestamp();
+      }
+      if (!uData?.email || uData.email.trim().toLowerCase() !== built.userCreateDoc.email) {
+        safePreUpdate.email = built.userCreateDoc.email;
+      }
+      await updateDoc(userRef, safePreUpdate);
+      userHadCreatedAt = true;
     }
-    steps.push({ step: 'user_profile', path: userPath, operation: userOp, ok: true });
+    steps.push({ step: 'user_profile_ensure', path: userPath, operation: userOp, ok: true });
   } catch (err) {
-    await recordStepFailure('user_profile', userPath, userOp, err);
+    await recordStepFailure('user_profile_ensure', userPath, userOp, err);
     return { businessType: params.businessType, ok: false, steps };
   }
 
@@ -193,58 +224,106 @@ export async function runOnboardingDiagnosticWrites(params: {
     const phoneRef = doc(params.db, 'phoneIndex', built.normalizedPhone);
     const existingPhone = await getDocFromServer(phoneRef);
     if (existingPhone.exists()) {
-      phoneOp = 'update';
+      if (existingPhone.data()?.uid === params.ownerUid) {
+        steps.push({ step: 'phone_index', path: phonePath, operation: 'get', ok: true });
+      } else {
+        phoneOp = 'update';
+        await setDoc(phoneRef, built.phoneIndexDoc);
+        steps.push({ step: 'phone_index', path: phonePath, operation: phoneOp, ok: true });
+      }
+    } else {
+      await setDoc(phoneRef, built.phoneIndexDoc);
+      steps.push({ step: 'phone_index', path: phonePath, operation: phoneOp, ok: true });
     }
-    await setDoc(phoneRef, built.phoneIndexDoc);
-    steps.push({ step: 'phone_index', path: phonePath, operation: phoneOp, ok: true });
   } catch (err) {
     await recordStepFailure('phone_index', phonePath, phoneOp, err);
     return { businessType: params.businessType, ok: false, steps };
   }
 
-  // Step 3: businesses, subscription/current, members/{uid}, branches/{branchId}
-  // Note: In Firestore Rules, business/subscription/member/branch cross-check each other with existsAfter/getAfter.
-  // Diagnostic mode runs individual isolated checks where rules allow and surfaces exact failure if any sub-doc fails.
-  const subDocs: Array<{
-    step: string;
-    path: string;
-    ref: ReturnType<typeof doc>;
-    data: Record<string, unknown>;
-  }> = [
-    {
-      step: 'business',
-      path: `businesses/${built.businessId}`,
-      ref: doc(params.db, 'businesses', built.businessId),
-      data: built.businessDoc,
-    },
-    {
-      step: 'subscription',
-      path: `businesses/${built.businessId}/subscription/current`,
-      ref: doc(params.db, 'businesses', built.businessId, 'subscription', 'current'),
-      data: built.subscriptionDoc,
-    },
-    {
-      step: 'member',
-      path: `businesses/${built.businessId}/members/${params.ownerUid}`,
-      ref: doc(params.db, 'businesses', built.businessId, 'members', params.ownerUid),
-      data: built.memberDoc,
-    },
-    {
-      step: 'branch',
-      path: `businesses/${built.businessId}/branches/${built.branchId}`,
-      ref: doc(params.db, 'businesses', built.businessId, 'branches', built.branchId),
-      data: built.branchDoc,
-    },
-  ];
+  // Step 3: Atomic 4-doc core onboarding batch (businesses, subscription, member, main branch)
+  const coreBatchPath = `businesses/${built.businessId}`;
+  try {
+    const businessRef = doc(params.db, 'businesses', built.businessId);
+    const subRef = doc(params.db, 'businesses', built.businessId, 'subscription', 'current');
+    const memberRef = doc(params.db, 'businesses', built.businessId, 'members', params.ownerUid);
+    const branchRef = doc(params.db, 'businesses', built.businessId, 'branches', built.branchId);
 
-  for (const item of subDocs) {
-    try {
-      await setDoc(item.ref, item.data);
-      steps.push({ step: item.step, path: item.path, operation: 'create', ok: true });
-    } catch (err) {
-      await recordStepFailure(item.step, item.path, 'create', err);
-      // Continue inspecting remaining docs in diagnostic mode only after logging
+    const existingMemberSnap = await getDocFromServer(memberRef);
+    let bizExists = false;
+    let subExists = false;
+    let branchExists = false;
+    if (existingMemberSnap.exists()) {
+      const [bSnap, sSnap, brSnap] = await Promise.all([
+        getDocFromServer(businessRef).catch(() => null),
+        getDocFromServer(subRef).catch(() => null),
+        getDocFromServer(branchRef).catch(() => null),
+      ]);
+      bizExists = Boolean(bSnap?.exists());
+      subExists = Boolean(sSnap?.exists());
+      branchExists = Boolean(brSnap?.exists());
     }
+
+    const coreBatch = writeBatch(params.db);
+    let hasWrites = false;
+    if (!bizExists) {
+      coreBatch.set(businessRef, built.businessDoc);
+      hasWrites = true;
+    }
+    if (!subExists) {
+      coreBatch.set(subRef, built.subscriptionDoc);
+      hasWrites = true;
+    }
+    if (!existingMemberSnap.exists()) {
+      coreBatch.set(memberRef, built.memberDoc);
+      hasWrites = true;
+    }
+    if (!branchExists) {
+      coreBatch.set(branchRef, built.branchDoc);
+      hasWrites = true;
+    }
+    if (hasWrites) {
+      await coreBatch.commit();
+    }
+    steps.push({ step: 'onboarding_core_batch', path: coreBatchPath, operation: 'batch', ok: true });
+  } catch (err) {
+    await recordStepFailure('onboarding_core_batch', coreBatchPath, 'batch', err);
+    return { businessType: params.businessType, ok: false, steps };
+  }
+
+  // Step 4: Link users/{uid} to the created business AFTER core batch succeeded
+  try {
+    const linkPayload: Record<string, unknown> = {
+      businessId: built.businessId,
+      activeBranchId: built.branchId,
+      lastLoginAt: built.userUpdateDoc.lastLoginAt,
+      updatedAt: built.userUpdateDoc.updatedAt,
+    };
+    if (!userHadCreatedAt) {
+      linkPayload.createdAt = serverTimestamp();
+    }
+    await updateDoc(userRef, linkPayload);
+    steps.push({ step: 'user_profile_link', path: userPath, operation: 'update', ok: true });
+  } catch (err) {
+    await recordStepFailure('user_profile_link', userPath, 'update', err);
+    return { businessType: params.businessType, ok: false, steps };
+  }
+
+  // Step 5: Verify post-create businessActivity write succeeds under isBusinessMember + hasActiveSubscription
+  const activityPath = `businessActivity/${built.businessId}`;
+  try {
+    await setDoc(
+      doc(params.db, 'businessActivity', built.businessId),
+      {
+        businessId: built.businessId,
+        lastLoginAt: serverTimestamp(),
+        lastActiveAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true }
+    );
+    steps.push({ step: 'business_activity_init', path: activityPath, operation: 'create', ok: true });
+  } catch (err) {
+    await recordStepFailure('business_activity_init', activityPath, 'create', err);
   }
 
   return {

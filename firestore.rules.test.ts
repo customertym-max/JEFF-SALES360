@@ -7,7 +7,7 @@ import {
   initializeTestEnvironment,
   RulesTestEnvironment,
 } from '@firebase/rules-unit-testing';
-import { deleteDoc, doc, getDoc, serverTimestamp, setDoc, Timestamp, updateDoc, writeBatch } from 'firebase/firestore';
+import { collection, deleteDoc, doc, getDoc, getDocs, limit, query, serverTimestamp, setDoc, Timestamp, updateDoc, writeBatch } from 'firebase/firestore';
 import { buildCyberSessionCreatePayload, buildOnboardingPayloads } from './src/utils/payloadBuilders';
 import { BusinessType, CyberStation } from './src/types';
 
@@ -64,7 +64,10 @@ describe('Firestore Security Rules Invariants (Static & Emulator)', () => {
     expect(rules).toContain('isActivityFieldCreatedNow');
     expect(rules).toContain('isActivityFieldUnchangedOrNow');
     expect(rules).toContain("d.action in ['INSPECT_SECTION', 'REVEAL_CUSTOMER_PII', 'VIEW_STYLE_PHOTO']");
-    expect(rules).toContain("duration.value(7, 'd') + duration.value(12, 'h')");
+    expect(rules).toContain("incoming().offlineSince == null");
+    expect(rules).toContain('incoming().ownerUid == request.auth.uid');
+    expect(rules).toContain("incoming().status == 'trial'");
+    expect(rules).toContain("incoming().role == 'owner'");
   });
 });
 
@@ -1461,7 +1464,7 @@ describe.runIf(Boolean(EMULATOR_HOST))('Firestore Rules Emulator Suite (@firebas
       await assertSucceeds(batch.commit());
     }
 
-    // Excessive 8-day trial self-grant MUST still fail
+    // Self-granting 'active' paid subscription status without Super Admin MUST fail
     const abuseDb = testEnv.authenticatedContext('abuse_uid', { email: 'abuse@sales360.ke', email_verified: false }).firestore();
     const abuseBuilt = buildOnboardingPayloads({
       ownerUid: 'abuse_uid',
@@ -1480,10 +1483,12 @@ describe.runIf(Boolean(EMULATOR_HOST))('Firestore Rules Emulator Suite (@firebas
     });
     const abuseBatch = writeBatch(abuseDb);
     abuseBatch.set(doc(abuseDb, 'businesses', abuseBuilt.businessId), abuseBuilt.businessDoc);
-    abuseBatch.set(doc(abuseDb, 'businesses', abuseBuilt.businessId, 'subscription', 'current'), abuseBuilt.subscriptionDoc);
+    abuseBatch.set(doc(abuseDb, 'businesses', abuseBuilt.businessId, 'subscription', 'current'), {
+      ...abuseBuilt.subscriptionDoc,
+      status: 'active',
+    });
     abuseBatch.set(doc(abuseDb, 'businesses', abuseBuilt.businessId, 'members', 'abuse_uid'), abuseBuilt.memberDoc);
     abuseBatch.set(doc(abuseDb, 'businesses', abuseBuilt.businessId, 'branches', abuseBuilt.branchId), abuseBuilt.branchDoc);
-    abuseBatch.set(doc(abuseDb, 'phoneIndex', abuseBuilt.normalizedPhone), abuseBuilt.phoneIndexDoc);
     abuseBatch.set(doc(abuseDb, 'users', 'abuse_uid'), abuseBuilt.userCreateDoc);
     await assertFails(abuseBatch.commit());
   });
@@ -1512,7 +1517,7 @@ describe.runIf(Boolean(EMULATOR_HOST))('Firestore Rules Emulator Suite (@firebas
 
     const userDb = testEnv.authenticatedContext(uid, { email, email_verified: false }).firestore();
 
-    // Duplicate phone claimed by other_owner_uid MUST fail
+    // Direct overwrite of another UID's phoneIndex entry still fails, while business onboarding without phoneIndex succeeds
     const dupBuilt = buildOnboardingPayloads({
       ownerUid: uid,
       ownerName: 'SAM MAROA',
@@ -1528,13 +1533,7 @@ describe.runIf(Boolean(EMULATOR_HOST))('Firestore Rules Emulator Suite (@firebas
       trialEndsAt: Timestamp.fromMillis(Date.now() + 7 * 86400_000 - 120_000),
       serverTs: serverTimestamp(),
     });
-    const dupBatch = writeBatch(userDb);
-    dupBatch.set(doc(userDb, 'businesses', dupBuilt.businessId), dupBuilt.businessDoc);
-    dupBatch.set(doc(userDb, 'businesses', dupBuilt.businessId, 'subscription', 'current'), dupBuilt.subscriptionDoc);
-    dupBatch.set(doc(userDb, 'businesses', dupBuilt.businessId, 'members', uid), dupBuilt.memberDoc);
-    dupBatch.set(doc(userDb, 'businesses', dupBuilt.businessId, 'branches', dupBuilt.branchId), dupBuilt.branchDoc);
-    dupBatch.set(doc(userDb, 'phoneIndex', dupBuilt.normalizedPhone), dupBuilt.phoneIndexDoc);
-    await assertFails(dupBatch.commit());
+    await assertFails(setDoc(doc(userDb, 'phoneIndex', dupBuilt.normalizedPhone), dupBuilt.phoneIndexDoc));
 
     // Valid unique phone resume succeeds and repairs missing createdAt / email on users/{uid}
     const okBuilt = buildOnboardingPayloads({
@@ -1677,7 +1676,420 @@ describe.runIf(Boolean(EMULATOR_HOST))('Firestore Rules Emulator Suite (@firebas
     });
     await assertSucceeds(posBatch.commit());
   });
+
+  it('reproduces standalone businesses create denial vs passing atomic core batch, post-create activity/auditLogs, member existence check, and legacy null station fields', async () => {
+    const uid = 'atomic_test_uid';
+    const email = 'atomic@sales360.ke';
+    const ownerDb = testEnv.authenticatedContext(uid, { email, email_verified: false }).firestore();
+
+    // 0. Pre-onboarding membership probe on non-existent business MUST NOT fail with permission-denied
+    const missingMember = await assertSucceeds(
+      getDoc(doc(ownerDb, 'businesses', `biz_${uid}`, 'members', uid))
+    );
+    expect(missingMember.exists()).toBe(false);
+
+    // 1. Writing businesses/{id} for own ownerUid succeeds directly without requiring phoneIndex or cross-doc existsAfter coupling
+    const built = buildOnboardingPayloads({
+      ownerUid: uid,
+      ownerName: 'Atomic Owner',
+      ownerEmail: email,
+      ownerPhone: '0711223344',
+      businessName: 'Atomic Supermarket',
+      businessType: 'supermarket',
+      location: 'Kenya',
+      kraPin: '',
+      logoUrl: '',
+      branchName: 'Main',
+      nowTs: Timestamp.now(),
+      trialEndsAt: Timestamp.fromMillis(Date.now() + 7 * 86400_000 - 60_000),
+      serverTs: serverTimestamp(),
+    });
+    await assertFails(
+      setDoc(doc(ownerDb, 'businesses', 'biz_forged_owner'), {
+        ...built.businessDoc,
+        id: 'biz_forged_owner',
+        ownerUid: 'other_owner_uid',
+      })
+    );
+
+    const coreBatch = writeBatch(ownerDb);
+    coreBatch.set(doc(ownerDb, 'businesses', built.businessId), built.businessDoc);
+    coreBatch.set(doc(ownerDb, 'businesses', built.businessId, 'subscription', 'current'), built.subscriptionDoc);
+    coreBatch.set(doc(ownerDb, 'businesses', built.businessId, 'members', uid), built.memberDoc);
+    coreBatch.set(doc(ownerDb, 'businesses', built.businessId, 'branches', built.branchId), built.branchDoc);
+    await assertSucceeds(coreBatch.commit());
+
+    await assertSucceeds(setDoc(doc(ownerDb, 'users', uid), built.userCreateDoc));
+    await assertSucceeds(
+      setDoc(doc(ownerDb, 'businessActivity', built.businessId), {
+        businessId: built.businessId,
+        lastLoginAt: serverTimestamp(),
+        lastActiveAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+    await assertSucceeds(
+      setDoc(doc(ownerDb, 'businesses', built.businessId, 'auditLogs', 'log_signup_1'), {
+        id: 'log_signup_1',
+        businessId: built.businessId,
+        actorUid: uid,
+        actorName: 'Atomic Owner',
+        action: 'BUSINESS_CREATED',
+        targetType: 'business',
+        targetId: built.businessId,
+        details: 'Created supermarket business',
+        createdAt: serverTimestamp(),
+      })
+    );
+
+    // 3. Legacy cyber station with offlineSince: null & notes: null allows Start Session update
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), 'businesses', built.businessId, 'cyberStations', 'st_null_legacy'), {
+        id: 'st_null_legacy',
+        businessId: built.businessId,
+        branchId: built.branchId,
+        name: 'PC Null',
+        status: 'free',
+        ratePerHour: 60,
+        offlineSince: null,
+        notes: null,
+      });
+    });
+    const nullStationPayload = buildCyberSessionCreatePayload({
+      sessionId: 'csess_null_1',
+      businessId: built.businessId,
+      station: {
+        id: 'st_null_legacy',
+        businessId: built.businessId,
+        branchId: built.branchId,
+        name: 'PC Null',
+        status: 'free',
+        ratePerHour: 60,
+        minCharge: 0,
+        currentSessionId: '',
+        createdAt: null,
+        updatedAt: null,
+      } as CyberStation,
+      session: {
+        branchId: built.branchId,
+        stationId: 'st_null_legacy',
+        stationName: 'PC Null',
+        customerId: '',
+        customerName: 'Walk-in Customer',
+        mode: 'postpaid',
+        billingMode: 'per_hour',
+        packageId: '',
+        packageName: '',
+        voucherId: '',
+        voucherCode: '',
+        prepaidMinutes: 0,
+        prepaidAmount: 0,
+        startedAt: new Date().toISOString(),
+        endedAt: '',
+        pausedAt: '',
+        totalPausedMs: 0,
+        lastResumedAt: new Date().toISOString(),
+        durationMinutes: 0,
+        ratePerHour: 60,
+        perMinuteRate: 1,
+        minCharge: 0,
+        timeCost: 0,
+        services: [],
+        servicesTotal: 0,
+        items: [],
+        itemsTotal: 0,
+        discount: 0,
+        totalCost: 0,
+        notes: '',
+        status: 'active',
+        saleId: '',
+        attendantUid: uid,
+        attendantName: 'Atomic Owner',
+      },
+      serverTs: serverTimestamp(),
+    });
+    const sessionBatch = writeBatch(ownerDb);
+    sessionBatch.set(
+      doc(ownerDb, 'businesses', built.businessId, 'cyberSessions', 'csess_null_1'),
+      nullStationPayload.sessionDoc
+    );
+    sessionBatch.update(
+      doc(ownerDb, 'businesses', built.businessId, 'cyberStations', 'st_null_legacy'),
+      nullStationPayload.stationUpdateDoc
+    );
+    await assertSucceeds(sessionBatch.commit());
+  });
+
+  it('allows friction-free business create for all 4 types without phoneIndex blockers while still blocking non-owner hijacking', async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const adminDb = ctx.firestore();
+      const now = Timestamp.now();
+      await setDoc(doc(adminDb, 'phoneIndex', '+254798000111'), {
+        phone: '+254798000111',
+        businessId: 'biz_1',
+        uid: 'owner_1',
+        createdAt: now,
+      });
+    });
+
+    const newBizOwnerUid = 'friction_free_uid_1';
+    const newBizOwnerEmail = 'owner@sales360.ke';
+    const newBizOwnerDb = testEnv.authenticatedContext(newBizOwnerUid, { email: newBizOwnerEmail, email_verified: false }).firestore();
+
+    // 1. CAN create own business directly even if that phone exists in phoneIndex and without writing phoneIndex
+    const phoneReuseBuilt = buildOnboardingPayloads({
+      ownerUid: newBizOwnerUid,
+      ownerName: 'New Client',
+      ownerEmail: newBizOwnerEmail,
+      ownerPhone: '0798000111',
+      businessName: 'Friction Free Biz',
+      businessType: 'shop',
+      location: 'Nairobi',
+      kraPin: '',
+      logoUrl: '',
+      branchName: 'Main',
+      nowTs: Timestamp.now(),
+      trialEndsAt: Timestamp.fromMillis(Date.now() + 7 * 86400_000 - 60_000),
+      serverTs: serverTimestamp(),
+    });
+    const phoneReuseBatch = writeBatch(newBizOwnerDb);
+    phoneReuseBatch.set(doc(newBizOwnerDb, 'businesses', phoneReuseBuilt.businessId), phoneReuseBuilt.businessDoc);
+    phoneReuseBatch.set(doc(newBizOwnerDb, 'businesses', phoneReuseBuilt.businessId, 'subscription', 'current'), phoneReuseBuilt.subscriptionDoc);
+    phoneReuseBatch.set(doc(newBizOwnerDb, 'businesses', phoneReuseBuilt.businessId, 'members', newBizOwnerUid), phoneReuseBuilt.memberDoc);
+    phoneReuseBatch.set(doc(newBizOwnerDb, 'businesses', phoneReuseBuilt.businessId, 'branches', phoneReuseBuilt.branchId), phoneReuseBuilt.branchDoc);
+    phoneReuseBatch.set(doc(newBizOwnerDb, 'users', newBizOwnerUid), phoneReuseBuilt.userCreateDoc);
+    await assertSucceeds(phoneReuseBatch.commit());
+
+    // 2. CANNOT make themselves owner of someone else's existing business (biz_1 owned by owner_1)
+    await assertFails(
+      setDoc(doc(newBizOwnerDb, 'businesses', 'biz_1', 'members', newBizOwnerUid), {
+        uid: newBizOwnerUid,
+        businessId: 'biz_1',
+        name: 'Fake Owner',
+        email: newBizOwnerEmail,
+        phone: '+254798000222',
+        role: 'owner',
+        active: true,
+        branchId: 'branch_1',
+        permissions: makeDefaultPermissions({ makeSales: true, manageStaff: true }),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+    await assertFails(
+      setDoc(doc(newBizOwnerDb, 'businesses', 'biz_1'), {
+        ...phoneReuseBuilt.businessDoc,
+        id: 'biz_1',
+        phone: '+254798000222',
+      })
+    );
+
+    // 3. CAN create their own business once for all 4 business types without phoneIndex, and blocks second overwrite
+    const allTypes: BusinessType[] = ['shop', 'supermarket', 'cyber', 'kinyozi'];
+    for (let i = 0; i < allTypes.length; i++) {
+      const bType = allTypes[i];
+      const uid = `hardened_uid_${bType}`;
+      const email = `hardened.${bType}@sales360.ke`;
+      const ownerDb = testEnv.authenticatedContext(uid, { email, email_verified: false }).firestore();
+
+      const built = buildOnboardingPayloads({
+        ownerUid: uid,
+        ownerName: `Owner ${bType}`,
+        ownerEmail: email,
+        ownerPhone: `074500011${i}`,
+        businessName: `Hardened ${bType}`,
+        businessType: bType,
+        location: 'Kenya',
+        kraPin: '',
+        logoUrl: '',
+        branchName: 'Main',
+        nowTs: Timestamp.now(),
+        trialEndsAt: Timestamp.fromMillis(Date.now() + 7 * 86400_000 - 60_000),
+        serverTs: serverTimestamp(),
+      });
+
+      const batch = writeBatch(ownerDb);
+      batch.set(doc(ownerDb, 'businesses', built.businessId), built.businessDoc);
+      batch.set(doc(ownerDb, 'businesses', built.businessId, 'subscription', 'current'), built.subscriptionDoc);
+      batch.set(doc(ownerDb, 'businesses', built.businessId, 'members', uid), built.memberDoc);
+      batch.set(doc(ownerDb, 'businesses', built.businessId, 'branches', built.branchId), built.branchDoc);
+      batch.set(doc(ownerDb, 'users', uid), built.userCreateDoc);
+      await assertSucceeds(batch.commit());
+
+      await assertFails(setDoc(doc(ownerDb, 'businesses', built.businessId), built.businessDoc));
+    }
+  });
+
+  it('restricts locked/expired businesses to lock-screen docs only and blocks other owners from reading subscription/branches', async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const adminDb = ctx.firestore();
+      const now = Timestamp.now();
+      const past = Timestamp.fromMillis(Date.now() - 86400_000);
+      const future = Timestamp.fromMillis(Date.now() + 10 * 86400_000);
+
+      await setDoc(doc(adminDb, 'businesses', 'biz_lock_test'), {
+        id: 'biz_lock_test',
+        name: 'Locked Recovery Test',
+        type: 'shop',
+        location: 'Mombasa',
+        phone: '+254755889900',
+        email: 'locktest@shop.ke',
+        kraPin: '',
+        logoUrl: '',
+        ownerUid: 'owner_lock_test',
+        settings: {
+          vatRate: 16,
+          vatEnabled: false,
+          currency: 'KES',
+          receiptFooter: 'Thanks',
+          paperSize: '80mm',
+          cyberEnabled: false,
+          paymentMethods: ['Cash', 'M-Pesa'],
+          units: ['pcs'],
+        },
+        createdAt: now,
+        updatedAt: now,
+      });
+      await setDoc(doc(adminDb, 'businesses', 'biz_lock_test', 'subscription', 'current'), {
+        businessId: 'biz_lock_test',
+        status: 'trial',
+        trialEndsAt: past,
+        currentPeriodStart: past,
+        currentPeriodEnd: past,
+        manualLocked: true,
+        lockedByAdmin: true,
+        createdAt: now,
+        updatedAt: now,
+        updatedBy: 'super_1',
+      });
+      await setDoc(doc(adminDb, 'businesses', 'biz_lock_test', 'members', 'owner_lock_test'), {
+        uid: 'owner_lock_test',
+        businessId: 'biz_lock_test',
+        name: 'Locked Owner',
+        email: 'locktest@shop.ke',
+        phone: '+254755889900',
+        role: 'owner',
+        active: true,
+        branchId: 'br_lock_main',
+        permissions: makeDefaultPermissions({ makeSales: true, viewReports: true }),
+        createdAt: now,
+        updatedAt: now,
+      });
+      await setDoc(doc(adminDb, 'businesses', 'biz_lock_test', 'branches', 'br_lock_main'), {
+        id: 'br_lock_main',
+        businessId: 'biz_lock_test',
+        name: 'Main',
+        location: 'Mombasa',
+        phone: '+254755889900',
+        isMain: true,
+        active: true,
+        createdAt: now,
+        updatedAt: now,
+      });
+      await setDoc(doc(adminDb, 'businesses', 'biz_lock_test', 'sales', 'sale_secret_1'), {
+        id: 'sale_secret_1',
+        businessId: 'biz_lock_test',
+        branchId: 'br_lock_main',
+        receiptNumber: 'BR1-00001',
+        items: [{ productId: 'p1', name: 'Secret Item', qty: 1, price: 100 }],
+        subtotal: 100,
+        discountTotal: 0,
+        vatAmount: 0,
+        totalAmount: 100,
+        profitTotal: 20,
+        paymentMethod: 'cash',
+        paymentSplit: { cash: 100, mpesa: 0, card: 0, credit: 0 },
+        mpesaRef: '',
+        amountPaid: 100,
+        changeGiven: 0,
+        customerId: '',
+        customerName: 'Walk-in',
+        cashierUid: 'owner_lock_test',
+        cashierName: 'Locked Owner',
+        status: 'completed',
+        voidReason: '',
+        voidedBy: '',
+        clientTimestamp: new Date().toISOString(),
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      // Another active business's subscription & branch
+      await setDoc(doc(adminDb, 'businesses', 'biz_other_active'), {
+        id: 'biz_other_active',
+        name: 'Other Active Shop',
+        type: 'shop',
+        location: 'Nakuru',
+        phone: '+254755889901',
+        email: 'otheractive@shop.ke',
+        kraPin: '',
+        logoUrl: '',
+        ownerUid: 'owner_1',
+        settings: {
+          vatRate: 16,
+          vatEnabled: false,
+          currency: 'KES',
+          receiptFooter: 'Thanks',
+          paperSize: '80mm',
+          cyberEnabled: false,
+          paymentMethods: ['Cash', 'M-Pesa'],
+          units: ['pcs'],
+        },
+        createdAt: now,
+        updatedAt: now,
+      });
+      await setDoc(doc(adminDb, 'businesses', 'biz_other_active', 'subscription', 'current'), {
+        businessId: 'biz_other_active',
+        status: 'active',
+        trialEndsAt: future,
+        currentPeriodStart: now,
+        currentPeriodEnd: future,
+        manualLocked: false,
+        createdAt: now,
+        updatedAt: now,
+        updatedBy: 'super_1',
+      });
+      await setDoc(doc(adminDb, 'businesses', 'biz_other_active', 'branches', 'br_other_main'), {
+        id: 'br_other_main',
+        businessId: 'biz_other_active',
+        name: 'Main',
+        location: 'Nakuru',
+        phone: '+254755889901',
+        isMain: true,
+        active: true,
+        createdAt: now,
+        updatedAt: now,
+      });
+    });
+
+    const lockedOwnerDb = testEnv.authenticatedContext('owner_lock_test', { email: 'locktest@shop.ke', email_verified: false }).firestore();
+    const otherOwnerDb = testEnv.authenticatedContext('owner_1', { email: 'owner1@shop.ke', email_verified: true }).firestore();
+
+    // Locked/expired owner CAN read only lock-screen metadata & branches, and CANNOT read operational data
+    await assertSucceeds(getDoc(doc(lockedOwnerDb, 'businesses', 'biz_lock_test')));
+    await assertSucceeds(getDoc(doc(lockedOwnerDb, 'businesses', 'biz_lock_test', 'subscription', 'current')));
+    await assertSucceeds(getDoc(doc(lockedOwnerDb, 'businesses', 'biz_lock_test', 'members', 'owner_lock_test')));
+    await assertSucceeds(getDoc(doc(lockedOwnerDb, 'businesses', 'biz_lock_test', 'branches', 'br_lock_main')));
+
+    await assertFails(getDoc(doc(lockedOwnerDb, 'businesses', 'biz_lock_test', 'sales', 'sale_secret_1')));
+    await assertFails(getDocs(query(collection(lockedOwnerDb, 'businesses', 'biz_lock_test', 'sales'), limit(5))));
+    await assertFails(getDocs(query(collection(lockedOwnerDb, 'businesses', 'biz_lock_test', 'products'), limit(5))));
+    await assertFails(getDocs(query(collection(lockedOwnerDb, 'businesses', 'biz_lock_test', 'customers'), limit(5))));
+    await assertFails(getDocs(query(collection(lockedOwnerDb, 'businesses', 'biz_lock_test', 'expenses'), limit(5))));
+    await assertFails(getDocs(query(collection(lockedOwnerDb, 'businesses', 'biz_lock_test', 'dailyStats'), limit(5))));
+    await assertFails(getDocs(query(collection(lockedOwnerDb, 'businesses', 'biz_lock_test', 'auditLogs'), limit(5))));
+    await assertFails(getDocs(query(collection(lockedOwnerDb, 'businesses', 'biz_lock_test', 'cyberSessions'), limit(5))));
+
+    // Another business's owner CANNOT read subscription/current or branches of biz_lock_test, nor vice versa
+    await assertFails(getDoc(doc(otherOwnerDb, 'businesses', 'biz_lock_test', 'subscription', 'current')));
+    await assertFails(getDoc(doc(otherOwnerDb, 'businesses', 'biz_lock_test', 'branches', 'br_lock_main')));
+    await assertFails(getDocs(query(collection(otherOwnerDb, 'businesses', 'biz_lock_test', 'branches'), limit(5))));
+    await assertFails(getDoc(doc(lockedOwnerDb, 'businesses', 'biz_other_active', 'subscription', 'current')));
+    await assertFails(getDoc(doc(lockedOwnerDb, 'businesses', 'biz_other_active', 'branches', 'br_other_main')));
+  });
 });
+
+
 
 
 

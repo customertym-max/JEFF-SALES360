@@ -78,7 +78,24 @@ async function main() {
         batch.set(doc(db, 'phoneIndex', built.normalizedPhone), built.phoneIndexDoc);
         batch.set(doc(db, 'users', uid), built.userCreateDoc);
         await batch.commit();
-        console.log(`[PASS] signup (${bType}) -> businesses/${built.businessId}`);
+        await setDoc(doc(db, 'businessActivity', built.businessId), {
+          businessId: built.businessId,
+          lastLoginAt: serverTimestamp(),
+          lastActiveAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        await setDoc(doc(db, 'businesses', built.businessId, 'auditLogs', `log_${bType}_1`), {
+          id: `log_${bType}_1`,
+          businessId: built.businessId,
+          actorUid: uid,
+          actorName: `Replay ${bType} Owner`,
+          action: 'BUSINESS_CREATED',
+          targetType: 'business',
+          targetId: built.businessId,
+          details: `Replay signup (${bType})`,
+          createdAt: serverTimestamp(),
+        });
+        console.log(`[PASS] signup + activity + auditLogs (${bType}) -> businesses/${built.businessId}`);
       } catch (err) {
         failures++;
         console.error(`[FAIL] signup (${bType}) -> businesses/${built.businessId}:`, err);

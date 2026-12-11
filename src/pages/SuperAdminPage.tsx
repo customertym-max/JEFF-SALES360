@@ -25,9 +25,9 @@ import {
   db,
   fetchServerTimeOffsetMs,
   getServerAdjustedNowMs,
-  handleFirestoreError,
   measureServerPingMs,
   OperationType,
+  reportFirestoreListenerError,
 } from '../lib/firebase';
 import { useAuth } from '../contexts/AuthContext';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
@@ -206,7 +206,11 @@ export const SuperAdminPage: React.FC<{
       },
       (err) => {
         setLoadingPayments(false);
-        handleFirestoreError(err, OperationType.LIST, 'payments');
+        reportFirestoreListenerError(err, OperationType.LIST, 'payments', {
+          uid: user?.uid,
+          role: 'superadmin',
+          route: 'super-admin-payments',
+        });
       }
     );
 
@@ -215,7 +219,12 @@ export const SuperAdminPage: React.FC<{
       (snap) => {
         setAdmins(snap.docs.map((d) => d.data() as AdminUser));
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'admins')
+      (err) =>
+        reportFirestoreListenerError(err, OperationType.LIST, 'admins', {
+          uid: user?.uid,
+          role: 'superadmin',
+          route: 'super-admin-admins',
+        })
     );
 
     void loadBusinesses();
@@ -225,7 +234,7 @@ export const SuperAdminPage: React.FC<{
       unsubPay();
       unsubAdmins();
     };
-  }, [isSuperAdmin, loadBusinesses, loadAdminExtras]);
+  }, [isSuperAdmin, user?.uid, loadBusinesses, loadAdminExtras]);
 
   // Duplicate M-Pesa transaction code detection
   const mpesaCodeCounts = useMemo(() => {

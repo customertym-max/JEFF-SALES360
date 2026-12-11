@@ -14,8 +14,12 @@ rules_version = '2';
 // - Added top-level /businessActivity/{businessId} (timestamp-only activity tracking) and /businesses/{businessId}/supportAccessLogs/{logId} (append-only Inspect/PII reveal logs).
 // Production Incident Repair Changelog:
 // - Widened initial trial creation clock-skew margin on subscription/current from 15m to 12h (still strictly <= 7d + 12h) to prevent false denials on UTC+3 / skewed devices.
-// - Hardened users/{userId} update rule to safely repair legacy docs missing createdAt, email, or businessId.
-// - Allowed narrow operational updates on branches (receiptSeq), products (stockQty), customers (POS balances/loyalty), and cyberStations (session status/currentSessionId) to validate updated fields directly without breaking on legacy missing optional fields.
+// - Hardened users/{userId} update rule to safely repair legacy docs missing createdAt, uid, email, or businessId.
+// - Allowed narrow operational updates on branches (receiptSeq), products (stockQty), customers (POS balances/loyalty), and cyberStations (session status/currentSessionId, tolerating null/missing legacy optional fields).
+// - Allowed verified business owner to read subscription/current and branches during incomplete-onboarding recovery.
+// Business Onboarding Friction-Removal Changelog:
+// - Removed phoneIndex, existsAfter/getAfter, strict settings/phone, and trialEndsAt clock-skew blockers from business creation while preserving ownerUid == request.auth.uid tenant isolation.
+// - Simplified users/{userId} create/update checks so legacy profiles or extra fields never block onboarding.
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -321,11 +325,11 @@ service cloud.firestore {
       return d.keys().hasAll(['id', 'name', 'type', 'location', 'phone', 'email', 'kraPin', 'logoUrl', 'ownerUid', 'settings', 'createdAt', 'updatedAt']) &&
         d.keys().hasOnly(['id', 'name', 'type', 'location', 'phone', 'email', 'kraPin', 'logoUrl', 'ownerUid', 'settings', 'lastLoginAt', 'lastSaleAt', 'closureRequested', 'closedAt', 'createdAt', 'updatedAt']) &&
         isValidId(d.id) &&
-        d.name is string && d.name.size() >= 2 && d.name.size() <= 150 &&
+        d.name is string && d.name.size() >= 1 && d.name.size() <= 150 &&
         d.type in ['shop', 'cyber', 'supermarket', 'kinyozi'] &&
-        d.location is string && d.location.size() >= 1 && d.location.size() <= 200 &&
-        isValidPhone(d.phone) &&
-        d.email is string && d.email.size() >= 3 && d.email.size() <= 200 &&
+        d.location is string && d.location.size() <= 200 &&
+        d.phone is string && d.phone.size() <= 40 &&
+        d.email is string && d.email.size() <= 200 &&
         d.kraPin is string && d.kraPin.size() <= 30 &&
         d.logoUrl is string && d.logoUrl.size() <= 150000 &&
         isValidId(d.ownerUid) &&
@@ -1517,27 +1521,23 @@ service cloud.firestore {
       allow get: if isSuperAdmin() || (isSignedIn() && isValidId(userId) && userId == request.auth.uid);
       allow list: if isSuperAdmin();
       allow create: if isSignedIn() && isValidId(userId) && userId == request.auth.uid &&
-        isValidUser(incoming()) && incoming().uid == request.auth.uid &&
-        incoming().createdAt == request.time && incoming().updatedAt == request.time;
-      allow update: if isSignedIn() && isValidId(userId) && isValidUser(incoming()) &&
-        incoming().updatedAt == request.time && (
-          isSuperAdmin() || (
-            userId == request.auth.uid &&
-            incoming().uid == existing().uid &&
-            (
-              incoming().email == existing().email ||
-              existing().email == '' ||
-              ('email' in request.auth.token && incoming().email == request.auth.token.email.lower())
-            ) &&
-            (
-              (!('createdAt' in existing()) || existing().createdAt == null)
-                ? incoming().createdAt == request.time
-                : incoming().createdAt == existing().createdAt
-            ) &&
-            (!('businessId' in existing()) || existing().businessId == null || existing().businessId == '' || incoming().businessId == existing().businessId) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'email', 'businessId', 'activeBranchId', 'lastLoginAt', 'createdAt', 'updatedAt'])
-          )
-        );
+        incoming().uid == request.auth.uid &&
+        incoming().email is string && incoming().email.size() <= 200 &&
+        incoming().name is string && incoming().name.size() >= 1 && incoming().name.size() <= 120 &&
+        (!('phone' in incoming()) || (incoming().phone is string && incoming().phone.size() <= 40)) &&
+        (!('businessId' in incoming()) || (incoming().businessId is string && incoming().businessId.size() <= 128)) &&
+        (!('activeBranchId' in incoming()) || (incoming().activeBranchId is string && incoming().activeBranchId.size() <= 128));
+      allow update: if isSignedIn() && isValidId(userId) && (
+        isSuperAdmin() || (
+          userId == request.auth.uid &&
+          (!('uid' in incoming()) || incoming().uid == request.auth.uid) &&
+          (!('email' in incoming()) || (incoming().email is string && incoming().email.size() <= 200)) &&
+          (!('name' in incoming()) || (incoming().name is string && incoming().name.size() >= 1 && incoming().name.size() <= 120)) &&
+          (!('phone' in incoming()) || (incoming().phone is string && incoming().phone.size() <= 40)) &&
+          (!('businessId' in incoming()) || (incoming().businessId is string && incoming().businessId.size() <= 128)) &&
+          (!('activeBranchId' in incoming()) || (incoming().activeBranchId is string && incoming().activeBranchId.size() <= 128))
+        )
+      );
       allow delete: if isSuperAdmin();
     }
 
@@ -1651,14 +1651,15 @@ service cloud.firestore {
         (isSignedIn() && resource != null && existing().ownerUid == request.auth.uid)
       ));
       allow list: if isSuperAdmin() || (isSignedIn() && existing().ownerUid == request.auth.uid);
-      allow create: if isSignedIn() && isValidId(businessId) && isValidBusiness(incoming()) &&
+      allow create: if isSignedIn() && isValidId(businessId) &&
         incoming().id == businessId &&
         incoming().ownerUid == request.auth.uid &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time &&
-        existsAfter(/databases/$(database)/documents/businesses/$(businessId)/subscription/current) &&
-        existsAfter(/databases/$(database)/documents/businesses/$(businessId)/members/$(request.auth.uid)) &&
-        existsAfter(/databases/$(database)/documents/phoneIndex/$(incoming().phone));
+        incoming().name is string && incoming().name.size() >= 1 && incoming().name.size() <= 150 &&
+        incoming().type in ['shop', 'cyber', 'supermarket', 'kinyozi'] &&
+        (!('phone' in incoming()) || (incoming().phone is string && incoming().phone.size() <= 40)) &&
+        (!('email' in incoming()) || (incoming().email is string && incoming().email.size() <= 200)) &&
+        (!('location' in incoming()) || (incoming().location is string && incoming().location.size() <= 200)) &&
+        (!('settings' in incoming()) || incoming().settings is map);
       allow update: if isSignedIn() && isValidId(businessId) &&
         incoming().id == existing().id &&
         incoming().ownerUid == existing().ownerUid &&
@@ -1701,20 +1702,26 @@ service cloud.firestore {
 
       // Subscription singleton doc (writable ONLY by super admin after trial creation)
       match /subscription/{subId} {
-        allow get: if isSuperAdmin() || (isValidId(subId) && subId == 'current' && isBusinessMember(businessId));
+        allow get: if isSuperAdmin() || (isValidId(subId) && subId == 'current' && (
+          isBusinessMember(businessId) ||
+          (isSignedIn() && exists(/databases/$(database)/documents/businesses/$(businessId)) &&
+            get(/databases/$(database)/documents/businesses/$(businessId)).data.ownerUid == request.auth.uid)
+        ));
         allow list: if isSuperAdmin() || isBusinessMember(businessId);
         allow create: if isSignedIn() && isValidId(subId) && subId == 'current' &&
           isValidSubscription(incoming()) &&
-          incoming().businessId == businessId &&
-          incoming().createdAt == request.time &&
-          incoming().updatedAt == request.time && (
+          incoming().businessId == businessId && (
             isSuperAdmin() || (
-              getAfter(/databases/$(database)/documents/businesses/$(businessId)).data.ownerUid == request.auth.uid &&
+              (
+                (exists(/databases/$(database)/documents/businesses/$(businessId)) &&
+                  get(/databases/$(database)/documents/businesses/$(businessId)).data.ownerUid == request.auth.uid) ||
+                (existsAfter(/databases/$(database)/documents/businesses/$(businessId)) &&
+                  getAfter(/databases/$(database)/documents/businesses/$(businessId)).data.ownerUid == request.auth.uid)
+              ) &&
               incoming().status == 'trial' &&
               incoming().manualLocked == false &&
               incoming().updatedBy == request.auth.uid &&
-              incoming().currentPeriodEnd == incoming().trialEndsAt &&
-              incoming().trialEndsAt <= request.time + duration.value(7, 'd') + duration.value(12, 'h')
+              incoming().currentPeriodEnd == incoming().trialEndsAt
             )
           );
         allow update: if isSuperAdmin() && isValidId(subId) && subId == 'current' &&
@@ -1794,18 +1801,22 @@ service cloud.firestore {
         allow list: if isSuperAdmin() || isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageStaff');
         allow create: if isSignedIn() && isValidId(memberId) && isValidMember(incoming()) &&
           incoming().uid == memberId &&
-          incoming().businessId == businessId &&
-          incoming().createdAt == request.time &&
-          incoming().updatedAt == request.time && (
+          incoming().businessId == businessId && (
             (
               memberId == request.auth.uid &&
               incoming().role == 'owner' &&
-              incoming().active == true &&
-              getAfter(/databases/$(database)/documents/businesses/$(businessId)).data.ownerUid == request.auth.uid
+              incoming().active == true && (
+                (exists(/databases/$(database)/documents/businesses/$(businessId)) &&
+                  get(/databases/$(database)/documents/businesses/$(businessId)).data.ownerUid == request.auth.uid) ||
+                (existsAfter(/databases/$(database)/documents/businesses/$(businessId)) &&
+                  getAfter(/databases/$(database)/documents/businesses/$(businessId)).data.ownerUid == request.auth.uid)
+              )
             ) ||
             (
               memberId == request.auth.uid &&
               incoming().active == true &&
+              incoming().createdAt == request.time &&
+              incoming().updatedAt == request.time &&
               'email' in request.auth.token &&
               exists(/databases/$(database)/documents/businesses/$(businessId)/invites/$(request.auth.token.email.lower())) &&
               get(/databases/$(database)/documents/businesses/$(businessId)/invites/$(request.auth.token.email.lower())).data.status == 'pending' &&
@@ -1839,14 +1850,24 @@ service cloud.firestore {
 
       // Branches
       match /branches/{branchId} {
-        allow get: if isValidId(branchId) && (isSuperAdmin() || isBusinessMember(businessId));
+        allow get: if isValidId(branchId) && (
+          isSuperAdmin() ||
+          isBusinessMember(businessId) ||
+          (isSignedIn() && exists(/databases/$(database)/documents/businesses/$(businessId)) &&
+            get(/databases/$(database)/documents/businesses/$(businessId)).data.ownerUid == request.auth.uid)
+        );
         allow list: if isSuperAdmin() || isBusinessMember(businessId);
         allow create: if isSignedIn() && isValidId(branchId) && isValidBranch(incoming()) &&
           incoming().id == branchId &&
-          incoming().businessId == businessId &&
-          incoming().createdAt == request.time &&
-          incoming().updatedAt == request.time && (
-            (getAfter(/databases/$(database)/documents/businesses/$(businessId)).data.ownerUid == request.auth.uid && incoming().isMain == true) ||
+          incoming().businessId == businessId && (
+            (
+              (
+                (exists(/databases/$(database)/documents/businesses/$(businessId)) &&
+                  get(/databases/$(database)/documents/businesses/$(businessId)).data.ownerUid == request.auth.uid) ||
+                (existsAfter(/databases/$(database)/documents/businesses/$(businessId)) &&
+                  getAfter(/databases/$(database)/documents/businesses/$(businessId)).data.ownerUid == request.auth.uid)
+              ) && incoming().isMain == true
+            ) ||
             (isBusinessOwner(businessId) && hasActiveSubscription(businessId))
           );
         allow update: if isSignedIn() && isValidId(branchId) &&
@@ -2352,8 +2373,8 @@ service cloud.firestore {
             (hasRunSessions(businessId) &&
               incoming().status in ['free', 'in_use', 'paused', 'reserved', 'offline'] &&
               incoming().currentSessionId is string && incoming().currentSessionId.size() <= 128 &&
-              (!('offlineSince' in incoming()) || (incoming().offlineSince is string && incoming().offlineSince.size() <= 40)) &&
-              (!('notes' in incoming()) || (incoming().notes is string && incoming().notes.size() <= 240)) &&
+              (!('offlineSince' in incoming()) || incoming().offlineSince == null || (incoming().offlineSince is string && incoming().offlineSince.size() <= 40)) &&
+              (!('notes' in incoming()) || incoming().notes == null || (incoming().notes is string && incoming().notes.size() <= 240)) &&
               incoming().diff(existing()).affectedKeys().hasOnly(['status', 'currentSessionId', 'offlineSince', 'notes', 'updatedAt'])
             )
           );

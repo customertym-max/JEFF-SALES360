@@ -32,6 +32,14 @@ export function normalizeDraftEmail(email?: string | null): string {
   return (email || '').trim().toLowerCase();
 }
 
+export function getOnboardingDraftStorageKey(uid: string): string {
+  return `${ONBOARDING_DRAFT_KEY}_${uid.trim()}`;
+}
+
+export function getOnboardingDraftEmailKey(email: string): string {
+  return `${ONBOARDING_DRAFT_KEY}_email_${normalizeDraftEmail(email)}`;
+}
+
 export function getStorageSafe(): Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null {
   if (typeof window === 'undefined') return null;
   try {
@@ -41,27 +49,18 @@ export function getStorageSafe(): Pick<Storage, 'getItem' | 'setItem' | 'removeI
   }
 }
 
-/**
- * Reads an onboarding draft ONLY if it belongs to the currently authenticated user
- * (matching uid or normalized email). Never returns an unscoped or another user's draft,
- * and never silently defaults an invalid/missing businessType to 'shop' or 'kinyozi'.
- */
-export function readOnboardingDraft(
-  uid?: string | null,
-  email?: string | null,
-  storage: Pick<Storage, 'getItem'> | null = getStorageSafe()
+function parseMatchedDraft(
+  raw: string | null,
+  currentUid: string,
+  currentEmail: string
 ): OnboardingDraft | null {
-  if (!storage) return null;
+  if (!raw) return null;
   try {
-    const raw = storage.getItem(ONBOARDING_DRAFT_KEY);
-    if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<OnboardingDraft> | null;
     if (!parsed || typeof parsed !== 'object') return null;
 
     const draftUid = typeof parsed.uid === 'string' ? parsed.uid.trim() : '';
     const draftEmail = normalizeDraftEmail(parsed.email);
-    const currentUid = (uid || '').trim();
-    const currentEmail = normalizeDraftEmail(email);
 
     // Reject legacy unscoped drafts or drafts belonging to a different user
     if (!draftUid && !draftEmail) {
@@ -96,6 +95,38 @@ export function readOnboardingDraft(
   }
 }
 
+/**
+ * Reads an onboarding draft ONLY if it belongs to the currently authenticated user
+ * (matching uid first via per-UID storage key, then normalized email, then legacy key).
+ * Never returns an unscoped or another user's draft, and never defaults invalid/missing
+ * businessType to 'shop' or 'kinyozi'.
+ */
+export function readOnboardingDraft(
+  uid?: string | null,
+  email?: string | null,
+  storage: Pick<Storage, 'getItem'> | null = getStorageSafe()
+): OnboardingDraft | null {
+  if (!storage) return null;
+  const currentUid = (uid || '').trim();
+  const currentEmail = normalizeDraftEmail(email);
+  if (!currentUid && !currentEmail) return null;
+
+  const candidates: Array<string | null> = [];
+  if (currentUid) {
+    candidates.push(storage.getItem(getOnboardingDraftStorageKey(currentUid)));
+  }
+  if (currentEmail) {
+    candidates.push(storage.getItem(getOnboardingDraftEmailKey(currentEmail)));
+  }
+  candidates.push(storage.getItem(ONBOARDING_DRAFT_KEY));
+
+  for (const raw of candidates) {
+    const matched = parseMatchedDraft(raw, currentUid, currentEmail);
+    if (matched) return matched;
+  }
+  return null;
+}
+
 export function saveOnboardingDraft(
   draft: OnboardingDraft,
   storage: Pick<Storage, 'setItem'> | null = getStorageSafe()
@@ -113,7 +144,13 @@ export function saveOnboardingDraft(
       businessType: isValidBusinessType(draft.businessType) ? draft.businessType : '',
       updatedAtMs: Date.now(),
     };
-    storage.setItem(ONBOARDING_DRAFT_KEY, JSON.stringify(payload));
+    const serialized = JSON.stringify(payload);
+    if (uid) {
+      storage.setItem(getOnboardingDraftStorageKey(uid), serialized);
+    }
+    if (email) {
+      storage.setItem(getOnboardingDraftEmailKey(email), serialized);
+    }
   } catch {
     // Ignore storage quota errors
   }
@@ -121,21 +158,48 @@ export function saveOnboardingDraft(
 
 export function clearOnboardingDraft(
   uid?: string | null,
-  storage: Pick<Storage, 'getItem' | 'removeItem'> | null = getStorageSafe()
+  storage: Pick<Storage, 'getItem' | 'removeItem'> | null = getStorageSafe(),
+  email?: string | null
 ): void {
   if (!storage) return;
+  const cleanUid = (uid || '').trim();
+  let targetEmail = normalizeDraftEmail(email);
+
   try {
-    if (!uid) {
+    if (cleanUid) {
+      const uidKey = getOnboardingDraftStorageKey(cleanUid);
+      if (!targetEmail) {
+        const rawUidDraft = storage.getItem(uidKey);
+        if (rawUidDraft) {
+          const parsed = JSON.parse(rawUidDraft) as Partial<OnboardingDraft> | null;
+          if (parsed?.email) targetEmail = normalizeDraftEmail(parsed.email);
+        }
+      }
+      storage.removeItem(uidKey);
+    }
+    if (targetEmail) {
+      storage.removeItem(getOnboardingDraftEmailKey(targetEmail));
+    }
+
+    if (!cleanUid && !targetEmail) {
       storage.removeItem(ONBOARDING_DRAFT_KEY);
       return;
     }
-    const raw = storage.getItem(ONBOARDING_DRAFT_KEY);
-    if (!raw) return;
-    const parsed = JSON.parse(raw) as Partial<OnboardingDraft> | null;
-    if (!parsed || !parsed.uid || parsed.uid === uid) {
+
+    const rawLegacy = storage.getItem(ONBOARDING_DRAFT_KEY);
+    if (!rawLegacy) return;
+    const parsedLegacy = JSON.parse(rawLegacy) as Partial<OnboardingDraft> | null;
+    if (
+      !parsedLegacy ||
+      (!parsedLegacy.uid && !parsedLegacy.email) ||
+      (cleanUid && parsedLegacy.uid === cleanUid) ||
+      (targetEmail && normalizeDraftEmail(parsedLegacy.email) === targetEmail)
+    ) {
       storage.removeItem(ONBOARDING_DRAFT_KEY);
     }
   } catch {
+    if (cleanUid) storage.removeItem(getOnboardingDraftStorageKey(cleanUid));
+    if (targetEmail) storage.removeItem(getOnboardingDraftEmailKey(targetEmail));
     storage.removeItem(ONBOARDING_DRAFT_KEY);
   }
 }

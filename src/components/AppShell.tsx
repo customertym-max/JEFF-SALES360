@@ -39,7 +39,7 @@ import {
   X,
 } from 'lucide-react';
 import { collection, limit, onSnapshot, orderBy, query, where } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { db, OperationType, reportFirestoreListenerError } from '../lib/firebase';
 import {
   fetchRecentErrorLogs,
   logSupportAccess,
@@ -118,6 +118,7 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
     setActiveBranchId,
     isSuperAdmin,
     isReadOnlyInspect,
+    membershipConfirmed,
     subscriptionReady,
     isLocked,
     isOfflineGrace,
@@ -237,9 +238,18 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
     isManagerOrOwner || Boolean(permissions.runSessions) || permissions.makeSales;
   const canManageCyber = isManagerOrOwner || Boolean(permissions.manageCyber);
 
-  // Live Firestore subscriptions gated on auth + loaded subscription + unlocked business + rules permissions
+  // Live Firestore subscriptions gated on confirmed membership + loaded subscription + unlocked business + rules permissions
   useEffect(() => {
-    if (!user || !business?.id || !subscriptionReady || isLocked) return;
+    if (
+      !user ||
+      !membershipConfirmed ||
+      !business?.id ||
+      !subscriptionReady ||
+      isLocked ||
+      (!isReadOnlyInspect && (!member || member.active === false || member.businessId !== business.id))
+    ) {
+      return;
+    }
     const bizId = business.id;
     const unsubs: Array<() => void> = [];
 
@@ -258,7 +268,13 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
       const unsub = onSnapshot(
         q,
         (snap) => setter(snap.docs.map((d) => d.data() as T)),
-        (err) => handleFirestoreError(err, OperationType.LIST, `businesses/${bizId}/${colName}`)
+        (err) =>
+          reportFirestoreListenerError(err, OperationType.LIST, `businesses/${bizId}/${colName}`, {
+            uid: user.uid,
+            businessId: bizId,
+            role: member?.role,
+            route: `app-shell-${colName}`,
+          })
       );
       unsubs.push(unsub);
     };
@@ -286,7 +302,13 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
               .sort((a, b) => (b.clockIn || '').localeCompare(a.clockIn || ''));
             setAttendance(rows);
           },
-          (err) => handleFirestoreError(err, OperationType.LIST, `businesses/${bizId}/attendance`)
+          (err) =>
+            reportFirestoreListenerError(err, OperationType.LIST, `businesses/${bizId}/attendance`, {
+              uid: user.uid,
+              businessId: bizId,
+              role: member?.role,
+              route: 'app-shell-attendance',
+            })
         )
       );
     }
@@ -357,6 +379,11 @@ export const AppShell: React.FC<{ onOpenAdmin: () => void }> = ({ onOpenAdmin })
     };
   }, [
     user,
+    membershipConfirmed,
+    isReadOnlyInspect,
+    member?.active,
+    member?.businessId,
+    member?.role,
     business?.id,
     bizType,
     subscriptionReady,

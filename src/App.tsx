@@ -31,8 +31,11 @@ const AppRouter: React.FC = () => {
     business,
     isSuperAdminEmail,
     isSuperAdmin,
+    membershipConfirmed,
+    membershipChecked,
     isLocked,
     adminViewBusinessId,
+    setAdminViewBusinessId,
     logout,
   } = useAuth();
 
@@ -124,18 +127,18 @@ const AppRouter: React.FC = () => {
     return <BusinessOnboardingWizard />;
   }
 
-  // Wait for business document
-  if (!business) {
+  // Wait for direct server confirmation of membership/business before mounting workspace or listeners
+  if (!membershipChecked) {
     return (
       <div className="min-h-screen flex flex-col items-center justify-center bg-slate-50 dark:bg-slate-950 gap-3">
         <Loader2 className="w-7 h-7 animate-spin text-blue-900 dark:text-blue-400" />
-        <p className="text-xs text-slate-500">Loading workspace...</p>
+        <p className="text-xs text-slate-500">Verifying workspace access...</p>
       </div>
     );
   }
 
   // Suspended / deactivated staff member lock
-  if (member && !member.active && !adminViewBusinessId) {
+  if (member && member.active === false && !adminViewBusinessId) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 p-4">
         <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 text-center space-y-4">
@@ -144,14 +147,37 @@ const AppRouter: React.FC = () => {
           </div>
           <h1 className="text-lg font-bold text-slate-900 dark:text-white">Account Deactivated</h1>
           <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-            Your staff access for <strong>{business.name}</strong> has been suspended or deactivated. Please contact
-            your business owner or manager if you need access restored.
+            Your staff access for <strong>{business?.name || 'this business'}</strong> has been suspended or
+            deactivated. Please contact your business owner or manager if you need access restored.
           </p>
           <button
             onClick={() => void logout()}
             className="w-full rounded-xl bg-blue-900 hover:bg-blue-800 text-white py-2.5 text-xs font-semibold"
           >
             Sign Out
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // Unconfirmed membership (e.g. business not created yet) -> return straight to onboarding without workspace listeners
+  if (!membershipConfirmed || !business) {
+    if (!adminViewBusinessId) {
+      return <BusinessOnboardingWizard />;
+    }
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 p-4">
+        <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 text-center space-y-4">
+          <h1 className="text-lg font-bold text-slate-900 dark:text-white">Workspace Unavailable</h1>
+          <p className="text-xs text-slate-600 dark:text-slate-400">
+            The selected business workspace could not be loaded.
+          </p>
+          <button
+            onClick={() => setAdminViewBusinessId(null)}
+            className="w-full rounded-xl bg-blue-900 hover:bg-blue-800 text-white py-2.5 text-xs font-semibold"
+          >
+            Back to Admin Console
           </button>
         </div>
       </div>

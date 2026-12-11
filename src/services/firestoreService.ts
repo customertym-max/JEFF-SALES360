@@ -115,6 +115,7 @@ import { computeRenewalPeriod, computeUnlockStatusRestore } from '../utils/subsc
 import {
   buildCyberSessionCreatePayload,
   buildOnboardingPayloads,
+  diagnoseOnboardingBatchPreconditions,
   sanitizeSalePayload,
 } from '../utils/payloadBuilders';
 import {
@@ -612,10 +613,18 @@ async function estimateServerNowMs(probeUser?: {
           updatedAt: serverTimestamp(),
         });
       } else {
-        await updateDoc(userRef, {
+        const uData = snap.data() as { createdAt?: unknown; uid?: string } | undefined;
+        const probeUpdate: Record<string, unknown> = {
           lastLoginAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
-        });
+        };
+        if (!uData?.createdAt) {
+          probeUpdate.createdAt = serverTimestamp();
+        }
+        if (!uData?.uid) {
+          probeUpdate.uid = probeUser.uid;
+        }
+        await updateDoc(userRef, probeUpdate);
       }
       const freshSnap = await getDocFromServer(userRef);
       const updatedTs = freshSnap.data()?.updatedAt;
@@ -666,9 +675,10 @@ export async function createBusinessOnboarding(params: {
   logoUrl: string;
   branchName: string;
 }): Promise<{ businessId: string; branchId: string }> {
-  const normalizedPhone = normalizeKenyanPhone(params.ownerPhone);
-  if (!normalizedPhone) {
-    throw new Error('Enter a valid Kenyan phone number (07XX or 01XX)');
+  const cleanedRawPhone = params.ownerPhone.replace(/[\s\-()]/g, '').trim().slice(0, 40);
+  const normalizedPhone = normalizeKenyanPhone(params.ownerPhone) || cleanedRawPhone;
+  if (!normalizedPhone || normalizedPhone.length < 6) {
+    throw new Error('Enter a valid phone number');
   }
 
   const safeUid = params.ownerUid.replace(/[^a-zA-Z0-9_-]/g, '');
@@ -704,21 +714,7 @@ export async function createBusinessOnboarding(params: {
     // Proceed to standard creation path if check failed
   }
 
-  // Enforce unique phone across DIFFERENT accounts; allow same-UID retry without redundant overwrite
-  const phoneRef = doc(db, 'phoneIndex', normalizedPhone);
-  const existingPhone = await getDocFromServerSafe(phoneRef);
-  if (existingPhone.exists() && existingPhone.data()?.uid !== params.ownerUid) {
-    throw new Error('This phone number is already registered');
-  }
-  const phoneAlreadyClaimedByOwner =
-    existingPhone.exists() && existingPhone.data()?.uid === params.ownerUid;
-
-  const serverNowMs = await estimateServerNowMs({
-    uid: params.ownerUid,
-    email: cleanEmail,
-    name: cleanOwnerName,
-    phone: normalizedPhone,
-  });
+  const serverNowMs = await estimateServerNowMs();
 
   if (isDiagnosticModeEnabled()) {
     const diag = await runOnboardingDiagnosticWrites({
@@ -774,56 +770,88 @@ export async function createBusinessOnboarding(params: {
   const branchRef = doc(db, 'businesses', businessId, 'branches', branchId);
   const userRef = doc(db, 'users', params.ownerUid);
 
+  interface BatchDiagnosticSnapshot {
+    userExists: boolean;
+    existingUser: Partial<UserProfile> | null;
+    bizExists: boolean;
+    bizOwnerUid?: string;
+    subExists: boolean;
+    memberExists: boolean;
+    branchExists: boolean;
+    batchDocPaths: string[];
+  }
+  let lastBatchSnapshot: BatchDiagnosticSnapshot | null = null;
+
   const commitOnboardingBatch = async () => {
-    const [userSnap, existingBizSnap, existingSubSnap, existingMemberSnap, existingBranchSnap] =
-      await Promise.all([
-        getDocFromServerSafe(userRef),
-        getDocFromServerSafe(businessRef).catch(() => null),
-        getDocFromServerSafe(subRef).catch(() => null),
-        getDocFromServerSafe(memberRef).catch(() => null),
-        getDocFromServerSafe(branchRef).catch(() => null),
-      ]);
+    const [userSnap, existingMemberSnap] = await Promise.all([
+      getDocFromServerSafe(userRef).catch(() => null),
+      getDocFromServerSafe(memberRef).catch(() => null),
+    ]);
+
+    const shouldProbeBusinessDocs =
+      Boolean(existingMemberSnap?.exists()) ||
+      Boolean(userSnap?.exists() && userSnap.data()?.businessId === businessId);
+
+    const [existingBizSnap, existingSubSnap, existingBranchSnap] = shouldProbeBusinessDocs
+      ? await Promise.all([
+          getDocFromServerSafe(businessRef).catch(() => null),
+          getDocFromServerSafe(subRef).catch(() => null),
+          getDocFromServerSafe(branchRef).catch(() => null),
+        ])
+      : [null, null, null];
 
     const batch = writeBatch(db);
+    const batchDocPaths: string[] = [];
     const bizExistsForOwner =
       Boolean(existingBizSnap?.exists()) &&
       existingBizSnap?.data()?.ownerUid === params.ownerUid;
 
     if (!bizExistsForOwner) {
       batch.set(businessRef, built.businessDoc);
+      batchDocPaths.push(`businesses/${businessId}`);
     }
 
     if (!existingSubSnap?.exists()) {
       batch.set(subRef, built.subscriptionDoc);
+      batchDocPaths.push(`businesses/${businessId}/subscription/current`);
     }
 
     if (!existingMemberSnap?.exists()) {
       batch.set(memberRef, built.memberDoc);
+      batchDocPaths.push(`businesses/${businessId}/members/${params.ownerUid}`);
     }
 
     if (!existingBranchSnap?.exists()) {
       batch.set(branchRef, built.branchDoc);
+      batchDocPaths.push(`businesses/${businessId}/branches/${branchId}`);
     }
 
-    if (!phoneAlreadyClaimedByOwner) {
-      batch.set(phoneRef, built.phoneIndexDoc);
-    }
-
-    if (!userSnap.exists()) {
+    const existingUser = userSnap?.exists() ? (userSnap.data() as Partial<UserProfile>) : null;
+    if (!userSnap?.exists()) {
       batch.set(userRef, built.userCreateDoc);
+      batchDocPaths.push(`users/${params.ownerUid}(create)`);
     } else {
-      const existingUser = userSnap.data() as Partial<UserProfile>;
-      const userUpdate: Record<string, unknown> = { ...built.userUpdateDoc };
-      if (!existingUser.createdAt) {
-        userUpdate.createdAt = serverTimestamp();
+      const userMerge: Record<string, unknown> = {
+        ...built.userUpdateDoc,
+        uid: params.ownerUid,
+      };
+      if (!existingUser?.createdAt) {
+        userMerge.createdAt = serverTimestamp();
       }
-      if (!existingUser.email || existingUser.email.trim().toLowerCase() !== cleanEmail) {
-        userUpdate.email = cleanEmail;
-      } else {
-        delete userUpdate.email;
-      }
-      batch.update(userRef, userUpdate);
+      batch.set(userRef, userMerge, { merge: true });
+      batchDocPaths.push(`users/${params.ownerUid}(update)`);
     }
+
+    lastBatchSnapshot = {
+      userExists: Boolean(userSnap?.exists()),
+      existingUser,
+      bizExists: Boolean(existingBizSnap?.exists()),
+      bizOwnerUid: existingBizSnap?.data()?.ownerUid as string | undefined,
+      subExists: Boolean(existingSubSnap?.exists()),
+      memberExists: Boolean(existingMemberSnap?.exists()),
+      branchExists: Boolean(existingBranchSnap?.exists()),
+      batchDocPaths,
+    };
 
     await batch.commit();
   };
@@ -837,9 +865,6 @@ export async function createBusinessOnboarding(params: {
       lastErr = err;
       const code = extractFirestoreErrorCode(err);
       const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-      if (msg.includes('already-exists')) {
-        throw new Error('This phone number is already registered');
-      }
       if ((code === 'unavailable' || code === 'aborted' || msg.includes('deadline')) && attempt < 2) {
         await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
         continue;
@@ -847,7 +872,48 @@ export async function createBusinessOnboarding(params: {
       break;
     }
   }
-  handleFirestoreError(lastErr, OperationType.CREATE, `businesses/${businessId}`);
+
+  // Non-blocking post-failure server re-probe to identify which batch document likely failed
+  const postUserSnap = await getDocFromServerSafe(userRef).catch(() => null);
+  const snapState = lastBatchSnapshot as BatchDiagnosticSnapshot | null;
+  const userDataForDiag =
+    (postUserSnap?.exists() ? (postUserSnap.data() as Partial<UserProfile>) : null) ||
+    snapState?.existingUser ||
+    null;
+
+  const diag = diagnoseOnboardingBatchPreconditions({
+    ownerUid: params.ownerUid,
+    businessId,
+    branchId,
+    normalizedPhone,
+    cleanEmail,
+    trialDurationMs: trialEndMs - serverNowMs,
+    clientSkewMinutes: Math.round((Date.now() - serverNowMs) / 60000),
+    phoneExists: false,
+    existingUserExists: Boolean(postUserSnap?.exists() ?? snapState?.userExists),
+    existingUser: userDataForDiag,
+    existingBizExists: Boolean(snapState?.bizExists),
+    existingBizOwnerUid: snapState?.bizOwnerUid,
+    existingSubExists: Boolean(snapState?.subExists),
+    existingMemberExists: Boolean(snapState?.memberExists),
+    existingBranchExists: Boolean(snapState?.branchExists),
+    businessDoc: {
+      name: built.businessDoc.name,
+      type: built.businessDoc.type,
+      phone: built.businessDoc.phone,
+      email: built.businessDoc.email,
+      logoUrl: built.businessDoc.logoUrl,
+      settings: built.businessDoc.settings,
+    },
+    batchDocPaths: snapState?.batchDocPaths || [],
+  });
+
+  const rawErrMsg = lastErr instanceof Error ? lastErr.message : String(lastErr || 'Batch write failed');
+  const wrappedErr = Object.assign(
+    new Error(`[suspect=${diag.likelyFailedDoc}] ${diag.reason} | raw=${rawErrMsg}`),
+    { code: extractFirestoreErrorCode(lastErr) }
+  );
+  handleFirestoreError(wrappedErr, OperationType.CREATE, diag.likelyFailedDoc);
 }
 
 export async function updateBusinessSettings(

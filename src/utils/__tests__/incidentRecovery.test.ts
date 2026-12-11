@@ -8,10 +8,15 @@ import {
 import {
   buildCyberSessionCreatePayload,
   buildOnboardingPayloads,
+  diagnoseOnboardingBatchPreconditions,
   sanitizeSalePayload,
 } from '../payloadBuilders';
 import { validateSanitizedOnboardingPayloads } from '../../services/diagnosticMode';
-import { isDiagnosticModeEnabled } from '../../lib/firebase';
+import {
+  isDiagnosticModeEnabled,
+  resetListenerErrorRateLimiter,
+  shouldLogListenerError,
+} from '../../lib/firebase';
 import { BusinessType, CyberStation } from '../../types';
 
 function createMemoryStorage() {
@@ -241,5 +246,176 @@ describe('Sanitized Onboarding, Cyber Session & POS Payloads', () => {
 
   it('keeps developer diagnostic mode disabled unless explicitly enabled in DEV', () => {
     expect(isDiagnosticModeEnabled()).toBe(false);
+  });
+
+  it('isolates per-UID onboarding drafts in shared storage so supermarket never becomes kinyozi', () => {
+    const storage = createMemoryStorage();
+    saveOnboardingDraft(
+      {
+        uid: 'uid_kinyozi_A',
+        email: 'barber@kinyozi.ke',
+        fullName: 'Barber A',
+        businessName: 'Fade Zone',
+        businessType: 'kinyozi',
+        phone: '+254700000001',
+      },
+      storage
+    );
+    saveOnboardingDraft(
+      {
+        uid: 'uid_supermarket_B',
+        email: 'sam@supermarket.ke',
+        fullName: 'SAM MAROA',
+        businessName: 'LEVELS',
+        businessType: 'supermarket',
+        phone: '+254704100466',
+      },
+      storage
+    );
+
+    expect(readOnboardingDraft('uid_kinyozi_A', 'barber@kinyozi.ke', storage)?.businessType).toBe('kinyozi');
+    expect(readOnboardingDraft('uid_supermarket_B', 'sam@supermarket.ke', storage)?.businessType).toBe('supermarket');
+    expect(readOnboardingDraft(undefined, 'sam@supermarket.ke', storage)?.businessType).toBe('supermarket');
+
+    clearOnboardingDraft('uid_kinyozi_A', storage);
+    expect(readOnboardingDraft('uid_kinyozi_A', 'barber@kinyozi.ke', storage)).toBeNull();
+    expect(readOnboardingDraft('uid_supermarket_B', 'sam@supermarket.ke', storage)?.businessType).toBe('supermarket');
+  });
+
+  it('falls back cyber session branchId to station.branchId when session.branchId is empty', () => {
+    const station = {
+      id: 'st_1',
+      businessId: 'biz_1',
+      branchId: 'br_station_fallback',
+      name: 'PC 1',
+      status: 'free',
+      ratePerHour: 60,
+      minCharge: 20,
+      currentSessionId: '',
+      createdAt: null,
+      updatedAt: null,
+    } as CyberStation;
+
+    const { sessionDoc } = buildCyberSessionCreatePayload({
+      sessionId: 'csess_fallback_1',
+      businessId: 'biz_1',
+      station,
+      session: {
+        branchId: '',
+        stationId: 'st_1',
+        stationName: 'PC 1',
+        customerId: '',
+        customerName: 'Walk-in Customer',
+        mode: 'postpaid',
+        billingMode: 'per_hour',
+        packageId: '',
+        packageName: '',
+        voucherId: '',
+        voucherCode: '',
+        prepaidMinutes: 0,
+        prepaidAmount: 0,
+        startedAt: new Date().toISOString(),
+        endedAt: '',
+        pausedAt: '',
+        totalPausedMs: 0,
+        lastResumedAt: new Date().toISOString(),
+        durationMinutes: 0,
+        ratePerHour: 60,
+        perMinuteRate: 1,
+        minCharge: 20,
+        timeCost: 0,
+        services: [],
+        servicesTotal: 0,
+        items: [],
+        itemsTotal: 0,
+        discount: 0,
+        totalCost: 0,
+        notes: '',
+        status: 'active',
+        saleId: '',
+        attendantUid: 'uid_1',
+        attendantName: 'Owner',
+      },
+      serverTs: 'SERVER_TS',
+    });
+
+    expect(sessionDoc.branchId).toBe('br_station_fallback');
+  });
+
+  it('rate-limits listener error logging per (uid, op, path, code) and caps map growth', () => {
+    resetListenerErrorRateLimiter();
+    const cache = new Map<string, number>();
+    const t0 = 1_700_000_000_000;
+
+    expect(shouldLogListenerError('u1:list:businesses/b1/sales:permission-denied', t0, cache)).toBe(true);
+    expect(shouldLogListenerError('u1:list:businesses/b1/sales:permission-denied', t0 + 10_000, cache)).toBe(false);
+    expect(shouldLogListenerError('u1:list:businesses/b1/products:permission-denied', t0 + 10_000, cache)).toBe(true);
+    expect(shouldLogListenerError('u1:list:businesses/b1/sales:permission-denied', t0 + 5 * 60_000 + 1, cache)).toBe(true);
+
+    for (let i = 0; i < 250; i++) {
+      shouldLogListenerError(`u1:list:col_${i}:permission-denied`, t0 + i, cache);
+    }
+    expect(cache.size).toBeLessThanOrEqual(200);
+  });
+
+  it('diagnoses exact likely failed document inside atomic onboarding batch', () => {
+    const baseInput = {
+      ownerUid: 'uid_owner_1',
+      businessId: 'biz_uid_owner_1',
+      branchId: 'br_uid_owner_1_main',
+      normalizedPhone: '+254712345678',
+      cleanEmail: 'owner@test.ke',
+      trialDurationMs: 7 * 86400_000 - 120_000,
+      clientSkewMinutes: 0,
+      phoneExists: false,
+      existingUserExists: false,
+      existingBizExists: false,
+      existingSubExists: false,
+      existingMemberExists: false,
+      existingBranchExists: false,
+      businessDoc: {
+        name: 'Test Shop',
+        type: 'shop',
+        phone: '+254712345678',
+        email: 'owner@test.ke',
+        logoUrl: '',
+        settings: { currency: 'KES', paymentMethods: ['cash'], units: ['pcs'] },
+      },
+      batchDocPaths: [
+        'businesses/biz_uid_owner_1',
+        'businesses/biz_uid_owner_1/subscription/current',
+        'businesses/biz_uid_owner_1/members/uid_owner_1',
+        'businesses/biz_uid_owner_1/branches/br_uid_owner_1_main',
+        'phoneIndex/+254712345678',
+        'users/uid_owner_1(create)',
+      ],
+    };
+
+    const phoneDiag = diagnoseOnboardingBatchPreconditions({
+      ...baseInput,
+      phoneExists: true,
+      phoneOwnerUid: 'uid_other_999',
+    });
+    expect(phoneDiag.likelyFailedDoc).toBe('phoneIndex/+254712345678');
+
+    const userBoundDiag = diagnoseOnboardingBatchPreconditions({
+      ...baseInput,
+      existingUserExists: true,
+      existingUser: { uid: 'uid_owner_1', businessId: 'biz_existing_other', createdAt: { seconds: 1 } },
+    });
+    expect(userBoundDiag.likelyFailedDoc).toBe('users/uid_owner_1');
+
+    const legacyUserDiag = diagnoseOnboardingBatchPreconditions({
+      ...baseInput,
+      existingUserExists: true,
+      existingUser: { uid: 'uid_owner_1', businessId: '', createdAt: null },
+    });
+    expect(legacyUserDiag.likelyFailedDoc).toBe('users/uid_owner_1');
+
+    const skewDiag = diagnoseOnboardingBatchPreconditions({
+      ...baseInput,
+      clientSkewMinutes: 185,
+    });
+    expect(skewDiag.likelyFailedDoc).toBe('businesses/biz_uid_owner_1/subscription/current');
   });
 });

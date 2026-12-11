@@ -510,7 +510,7 @@ export const CyberStationsPage: React.FC<{
         station: startStation,
         voucherId: voucherId || undefined,
         session: {
-          branchId: activeBranchId,
+          branchId: activeBranchId || startStation.branchId || branches[0]?.id || 'main',
           stationId: startStation.id,
           stationName: (startStation.name || 'Station').trim().slice(0, 60) || 'Station',
           customerId: custId,

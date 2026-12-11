@@ -70,10 +70,12 @@ export const AuthScreen: React.FC<{
     setErrorMsg('');
 
     const rateKey = `auth_${mode}`;
-    const rate = checkRateLimit(rateKey, mode === 'login' ? 6 : 5, 10 * 60 * 1000);
-    if (!rate.allowed) {
-      setErrorMsg(`Too many attempts. Please wait ${rate.waitSeconds} seconds and try again.`);
-      return;
+    if (mode !== 'register') {
+      const rate = checkRateLimit(rateKey, mode === 'login' ? 6 : 5, 10 * 60 * 1000);
+      if (!rate.allowed) {
+        setErrorMsg(`Too many attempts. Please wait ${rate.waitSeconds} seconds and try again.`);
+        return;
+      }
     }
 
     if (mode === 'register' && !isOnline) {
@@ -596,21 +598,46 @@ export const BusinessOnboardingWizard: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [recoveryNotice, setRecoveryNotice] = useState(draft?.recoveryReason || '');
   const [wizardError, setWizardError] = useState<SaveErrorState | null>(draft?.recoveryError || null);
+  const lastLoadedUidRef = useRef<string>(user?.uid || '');
 
-  // Sync user-scoped draft when user identity arrives or fields change so reload/retry restores exact values
+  // Sync user-scoped draft when user identity arrives or switches so reload/retry restores exact values
   useEffect(() => {
     if (!user) return;
+    const switchedUser = lastLoadedUidRef.current !== '' && lastLoadedUidRef.current !== user.uid;
+    lastLoadedUidRef.current = user.uid;
     const matched = readOnboardingDraft(user.uid, user.email);
     if (matched) {
-      if (matched.fullName && !ownerName) setOwnerName(matched.fullName);
-      if (matched.phone && !phone) setPhone(matched.phone);
-      if (matched.businessName && !businessName) setBusinessName(matched.businessName);
-      if (matched.businessType && !businessType) setBusinessType(matched.businessType);
-      if (matched.location && location === 'Kenya') setLocation(matched.location);
-      if (matched.branchName && branchName === 'Main') setBranchName(matched.branchName);
-      if (matched.kraPin && !kraPin) setKraPin(matched.kraPin);
-      if (matched.recoveryReason && !recoveryNotice) setRecoveryNotice(matched.recoveryReason);
-      if (matched.recoveryError && !wizardError) setWizardError(matched.recoveryError);
+      if (switchedUser) {
+        setOwnerName(matched.fullName || userProfile?.name || user.displayName || '');
+        setPhone(matched.phone || userProfile?.phone || '');
+        setBusinessName(matched.businessName || '');
+        setBusinessType(matched.businessType || '');
+        setLocation(matched.location || 'Kenya');
+        setBranchName(matched.branchName || 'Main');
+        setKraPin(matched.kraPin || '');
+        setRecoveryNotice(matched.recoveryReason || '');
+        setWizardError(matched.recoveryError || null);
+      } else {
+        if (matched.fullName && !ownerName) setOwnerName(matched.fullName);
+        if (matched.phone && !phone) setPhone(matched.phone);
+        if (matched.businessName && !businessName) setBusinessName(matched.businessName);
+        if (matched.businessType && !businessType) setBusinessType(matched.businessType);
+        if (matched.location && location === 'Kenya') setLocation(matched.location);
+        if (matched.branchName && branchName === 'Main') setBranchName(matched.branchName);
+        if (matched.kraPin && !kraPin) setKraPin(matched.kraPin);
+        if (matched.recoveryReason && !recoveryNotice) setRecoveryNotice(matched.recoveryReason);
+        if (matched.recoveryError && !wizardError) setWizardError(matched.recoveryError);
+      }
+    } else if (switchedUser) {
+      setOwnerName(userProfile?.name || user.displayName || '');
+      setPhone(userProfile?.phone || '');
+      setBusinessName('');
+      setBusinessType('');
+      setLocation('Kenya');
+      setBranchName('Main');
+      setKraPin('');
+      setRecoveryNotice('');
+      setWizardError(null);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user?.uid]);
@@ -672,9 +699,10 @@ export const BusinessOnboardingWizard: React.FC = () => {
       showToast('Your full name is required', 'error');
       return;
     }
-    const normalizedPhone = normalizeKenyanPhone(parsed.data.phone);
-    if (!normalizedPhone) {
-      showToast('Enter a valid Kenyan phone number (07XX or 01XX)', 'error');
+    const cleanedPhone = parsed.data.phone.replace(/[\s\-()]/g, '').trim().slice(0, 40);
+    const normalizedPhone = normalizeKenyanPhone(parsed.data.phone) || cleanedPhone;
+    if (!normalizedPhone || normalizedPhone.length < 6) {
+      showToast('Enter a valid phone number', 'error');
       return;
     }
 
@@ -696,7 +724,7 @@ export const BusinessOnboardingWizard: React.FC = () => {
         logoUrl,
         branchName: parsed.data.branchName,
       });
-      clearOnboardingDraft(user.uid);
+      clearOnboardingDraft(user.uid, undefined, user.email);
       setRecoveryNotice('');
       await reloadContext();
       showToast('Business created! Your 7-day free trial is active.', 'success');

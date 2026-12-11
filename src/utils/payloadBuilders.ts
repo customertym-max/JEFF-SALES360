@@ -42,9 +42,10 @@ export function buildDeterministicBusinessIds(ownerUid: string): {
 export function buildOnboardingPayloads<TTimestamp = unknown>(
   params: OnboardingBuildParams<TTimestamp>
 ) {
-  const normalizedPhone = normalizeKenyanPhone(params.ownerPhone);
-  if (!normalizedPhone) {
-    throw new Error('Enter a valid Kenyan phone number (07XX or 01XX)');
+  const cleanedPhone = params.ownerPhone.replace(/[\s\-()]/g, '').trim().slice(0, 40);
+  const normalizedPhone = normalizeKenyanPhone(params.ownerPhone) || cleanedPhone;
+  if (!normalizedPhone || normalizedPhone.length < 6) {
+    throw new Error('Enter a valid phone number');
   }
 
   const { businessId, branchId } = buildDeterministicBusinessIds(params.ownerUid);
@@ -179,8 +180,8 @@ export function buildCyberSessionCreatePayload<TTimestamp = unknown>(params: {
   const sessionDoc: Record<string, unknown> = {
     id: params.sessionId,
     businessId: params.businessId,
-    branchId: s.branchId,
-    stationId: s.stationId || params.station.id,
+    branchId: (s.branchId || params.station.branchId || '').trim(),
+    stationId: (s.stationId || params.station.id || '').trim(),
     stationName: (s.stationName || params.station.name || 'Station').trim().slice(0, 60) || 'Station',
     customerId: (s.customerId || '').slice(0, 128),
     customerName: (s.customerName || 'Walk-in Customer').trim().slice(0, 120) || 'Walk-in Customer',
@@ -296,3 +297,177 @@ export function sanitizeSalePayload(
     summaryPending: Boolean(sale.summaryPending),
   };
 }
+
+export interface OnboardingBatchDiagnosticsInput {
+  ownerUid: string;
+  businessId: string;
+  branchId: string;
+  normalizedPhone: string;
+  cleanEmail: string;
+  trialDurationMs: number;
+  clientSkewMinutes: number;
+  phoneExists: boolean;
+  phoneOwnerUid?: string;
+  phoneBusinessId?: string;
+  existingUserExists: boolean;
+  existingUser?: {
+    uid?: string;
+    email?: string;
+    businessId?: string;
+    createdAt?: unknown;
+  } | null;
+  existingBizExists: boolean;
+  existingBizOwnerUid?: string;
+  existingSubExists: boolean;
+  existingMemberExists: boolean;
+  existingBranchExists: boolean;
+  businessDoc: {
+    name: string;
+    type: string;
+    phone: string;
+    email: string;
+    logoUrl: string;
+    settings?: { currency?: string; paymentMethods?: unknown[]; units?: unknown[] };
+  };
+  batchDocPaths: string[];
+}
+
+export interface OnboardingBatchDiagnosticResult {
+  likelyFailedDoc: string;
+  reason: string;
+  batchDocs: string[];
+}
+
+export function diagnoseOnboardingBatchPreconditions(
+  input: OnboardingBatchDiagnosticsInput
+): OnboardingBatchDiagnosticResult {
+  const phonePath = `phoneIndex/${input.normalizedPhone}`;
+  const userPath = `users/${input.ownerUid}`;
+  const businessPath = `businesses/${input.businessId}`;
+  const subPath = `businesses/${input.businessId}/subscription/current`;
+  const memberPath = `businesses/${input.businessId}/members/${input.ownerUid}`;
+  const branchPath = `businesses/${input.businessId}/branches/${input.branchId}`;
+  const batchDocs = [...input.batchDocPaths];
+
+  if (input.phoneExists && input.phoneOwnerUid && input.phoneOwnerUid !== input.ownerUid) {
+    return {
+      likelyFailedDoc: phonePath,
+      reason: `phoneIndex already claimed by another uid (${input.phoneOwnerUid})`,
+      batchDocs,
+    };
+  }
+  if (input.phoneExists && input.phoneBusinessId && input.phoneBusinessId !== input.businessId) {
+    return {
+      likelyFailedDoc: phonePath,
+      reason: `phoneIndex businessId (${input.phoneBusinessId}) mismatches target ${input.businessId}`,
+      batchDocs,
+    };
+  }
+
+  if (input.existingUserExists && input.existingUser) {
+    if (input.existingUser.uid && input.existingUser.uid !== input.ownerUid) {
+      return {
+        likelyFailedDoc: userPath,
+        reason: `existing user doc uid (${input.existingUser.uid}) mismatches auth uid`,
+        batchDocs,
+      };
+    }
+    if (input.existingUser.businessId && input.existingUser.businessId !== input.businessId) {
+      return {
+        likelyFailedDoc: userPath,
+        reason: `existing user doc already bound to business ${input.existingUser.businessId}`,
+        batchDocs,
+      };
+    }
+  }
+
+  if (input.existingBizExists && input.existingBizOwnerUid && input.existingBizOwnerUid !== input.ownerUid) {
+    return {
+      likelyFailedDoc: businessPath,
+      reason: `business doc already owned by another uid (${input.existingBizOwnerUid})`,
+      batchDocs,
+    };
+  }
+
+  if (!input.businessDoc.name || input.businessDoc.name.length < 2 || input.businessDoc.name.length > 150) {
+    return {
+      likelyFailedDoc: businessPath,
+      reason: 'businessDoc.name length out of bounds (2..150)',
+      batchDocs,
+    };
+  }
+  if (!['shop', 'cyber', 'supermarket', 'kinyozi'].includes(input.businessDoc.type)) {
+    return {
+      likelyFailedDoc: businessPath,
+      reason: `invalid businessDoc.type (${input.businessDoc.type})`,
+      batchDocs,
+    };
+  }
+  if (!input.businessDoc.phone || input.businessDoc.phone.length < 6 || input.businessDoc.phone.length > 40) {
+    return {
+      likelyFailedDoc: businessPath,
+      reason: `invalid business phone (${input.businessDoc.phone})`,
+      batchDocs,
+    };
+  }
+  if (input.businessDoc.logoUrl.length > 150000) {
+    return {
+      likelyFailedDoc: businessPath,
+      reason: `businessDoc.logoUrl exceeds 150000 chars (${input.businessDoc.logoUrl.length})`,
+      batchDocs,
+    };
+  }
+
+  const maxAllowedTrialMs = 7 * 24 * 60 * 60 * 1000 + 12 * 60 * 60 * 1000;
+  if (input.trialDurationMs > maxAllowedTrialMs || input.trialDurationMs < 0) {
+    return {
+      likelyFailedDoc: subPath,
+      reason: `subscription trial window out of bounds (durationMs=${input.trialDurationMs}, skewMin=${input.clientSkewMinutes})`,
+      batchDocs,
+    };
+  }
+  if (input.existingSubExists && !input.existingBizExists) {
+    return {
+      likelyFailedDoc: subPath,
+      reason: 'subscription/current already exists without parent business doc',
+      batchDocs,
+    };
+  }
+  if (input.existingMemberExists && !input.existingBizExists) {
+    return {
+      likelyFailedDoc: memberPath,
+      reason: 'owner member doc already exists without parent business doc',
+      batchDocs,
+    };
+  }
+  if (input.existingBranchExists && !input.existingBizExists) {
+    return {
+      likelyFailedDoc: branchPath,
+      reason: 'main branch doc already exists without parent business doc',
+      batchDocs,
+    };
+  }
+
+  if (input.existingUserExists && !input.existingUser?.createdAt) {
+    return {
+      likelyFailedDoc: userPath,
+      reason: `legacy users/${input.ownerUid} lacked createdAt (live rules without backfill tolerance reject update); batchDocs=[${batchDocs.join(', ')}]`,
+      batchDocs,
+    };
+  }
+
+  if (Math.abs(input.clientSkewMinutes) >= 12) {
+    return {
+      likelyFailedDoc: subPath,
+      reason: `client clock skew ${input.clientSkewMinutes}m detected against live trial window rule; batchDocs=[${batchDocs.join(', ')}]`,
+      batchDocs,
+    };
+  }
+
+  return {
+    likelyFailedDoc: businessPath,
+    reason: `atomic batch rejected by live Firestore rules despite valid client prechecks (skewMin=${input.clientSkewMinutes}, phoneInBatch=${batchDocs.includes(phonePath)}, docs=[${batchDocs.join(', ')}])`,
+    batchDocs,
+  };
+}
+

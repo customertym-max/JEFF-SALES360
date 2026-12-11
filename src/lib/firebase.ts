@@ -15,6 +15,8 @@ import {
   persistentMultipleTabManager,
   doc,
   getDocFromServer,
+  setDoc,
+  serverTimestamp,
   waitForPendingWrites,
   terminate,
   clearIndexedDbPersistence,
@@ -22,6 +24,7 @@ import {
 } from 'firebase/firestore';
 import { initializeAppCheck, ReCaptchaV3Provider } from 'firebase/app-check';
 import fallbackConfig from '../../firebase-applet-config.json';
+import { APP_VERSION } from '../types';
 
 const env = (import.meta as unknown as { env?: Record<string, string | undefined> })?.env || {};
 
@@ -176,6 +179,91 @@ export function handleFirestoreError(
     message: safeMsg,
   });
   throw new Error(JSON.stringify(errInfo));
+}
+
+const LISTENER_ERROR_COOLDOWN_MS = 5 * 60 * 1000;
+const listenerErrorLastLoggedMs = new Map<string, number>();
+
+export function resetListenerErrorRateLimiter(): void {
+  listenerErrorLastLoggedMs.clear();
+}
+
+export function shouldLogListenerError(
+  key: string,
+  nowMs = Date.now(),
+  cache: Map<string, number> = listenerErrorLastLoggedMs
+): boolean {
+  const prev = cache.get(key);
+  if (prev !== undefined && nowMs - prev < LISTENER_ERROR_COOLDOWN_MS) {
+    return false;
+  }
+  if (cache.size >= 200) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
+  }
+  cache.set(key, nowMs);
+  return true;
+}
+
+/**
+ * Non-throwing error handler for background onSnapshot listeners & non-blocking getDoc calls.
+ * Never throws an uncaught error; logs to errorLogs at most once per (uid, op, path) per 5 minutes.
+ */
+export function reportFirestoreListenerError(
+  error: unknown,
+  operationType: OperationType,
+  path: string,
+  options?: { uid?: string; businessId?: string; role?: string; route?: string }
+): void {
+  const uid = options?.uid || auth.currentUser?.uid || '';
+  const code = extractFirestoreErrorCode(error);
+  const rawMessage = error instanceof Error ? error.message : String(error || 'Listener error');
+  const safeMsg = sanitizeErrorMessage(rawMessage) || 'Listener error';
+
+  console.warn('[JEFF SALES360 Firestore Listener]', {
+    code,
+    operationType,
+    path,
+    message: safeMsg,
+  });
+
+  if (!uid || !path || path.startsWith('errorLogs')) {
+    return;
+  }
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return;
+  }
+
+  const dedupeKey = `${uid}:${operationType}:${path}:${code}`;
+  if (!shouldLogListenerError(dedupeKey)) {
+    return;
+  }
+
+  const id = `err_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const shortRefCode = generateShortErrorCode();
+  const businessId =
+    options?.businessId ||
+    (path.startsWith('businesses/') ? path.split('/')[1] || '' : '');
+
+  void setDoc(doc(db, 'errorLogs', id), {
+    id,
+    uid,
+    role: (options?.role || 'unknown').slice(0, 40),
+    businessId: businessId.slice(0, 128),
+    businessName: '',
+    route: (options?.route || 'listener').slice(0, 120),
+    message: safeMsg,
+    errorCode: code.slice(0, 80),
+    operationType: String(operationType).slice(0, 32),
+    path: path.slice(0, 200),
+    shortRefCode,
+    appVersion: APP_VERSION,
+    platform:
+      typeof navigator !== 'undefined' ? (navigator.platform || 'web').slice(0, 40) : 'web',
+    createdAt: serverTimestamp(),
+  }).catch(() => {
+    // Never throw or loop on background listener logging failures
+  });
 }
 
 export async function retryFirestoreSync(): Promise<void> {
