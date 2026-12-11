@@ -12,6 +12,10 @@ rules_version = '2';
 // - Added optional lock metadata fields on Subscription (lockedByAdmin, lockReason, lockedByUid, lockedByName, lockedAt, statusBeforeLock) and optional supportPhone on PlatformConfig.
 // - Removed isSuperAdmin() from all operational business writes (kept full read-only Inspect access even when locked/expired, plus narrow admin billing/lock/closure/support-log tools).
 // - Added top-level /businessActivity/{businessId} (timestamp-only activity tracking) and /businesses/{businessId}/supportAccessLogs/{logId} (append-only Inspect/PII reveal logs).
+// Production Incident Repair Changelog:
+// - Widened initial trial creation clock-skew margin on subscription/current from 15m to 12h (still strictly <= 7d + 12h) to prevent false denials on UTC+3 / skewed devices.
+// - Hardened users/{userId} update rule to safely repair legacy docs missing createdAt, email, or businessId.
+// - Allowed narrow operational updates on branches (receiptSeq), products (stockQty), customers (POS balances/loyalty), and cyberStations (session status/currentSessionId) to validate updated fields directly without breaking on legacy missing optional fields.
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -1520,10 +1524,18 @@ service cloud.firestore {
           isSuperAdmin() || (
             userId == request.auth.uid &&
             incoming().uid == existing().uid &&
-            incoming().email == existing().email &&
-            incoming().createdAt == existing().createdAt &&
-            (existing().businessId == '' || incoming().businessId == existing().businessId) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'businessId', 'activeBranchId', 'lastLoginAt', 'updatedAt'])
+            (
+              incoming().email == existing().email ||
+              existing().email == '' ||
+              ('email' in request.auth.token && incoming().email == request.auth.token.email.lower())
+            ) &&
+            (
+              (!('createdAt' in existing()) || existing().createdAt == null)
+                ? incoming().createdAt == request.time
+                : incoming().createdAt == existing().createdAt
+            ) &&
+            (!('businessId' in existing()) || existing().businessId == null || existing().businessId == '' || incoming().businessId == existing().businessId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'email', 'businessId', 'activeBranchId', 'lastLoginAt', 'createdAt', 'updatedAt'])
           )
         );
       allow delete: if isSuperAdmin();
@@ -1702,7 +1714,7 @@ service cloud.firestore {
               incoming().manualLocked == false &&
               incoming().updatedBy == request.auth.uid &&
               incoming().currentPeriodEnd == incoming().trialEndsAt &&
-              incoming().trialEndsAt <= request.time + duration.value(7, 'd') + duration.value(15, 'm')
+              incoming().trialEndsAt <= request.time + duration.value(7, 'd') + duration.value(12, 'h')
             )
           );
         allow update: if isSuperAdmin() && isValidId(subId) && subId == 'current' &&
@@ -1840,12 +1852,12 @@ service cloud.firestore {
         allow update: if isSignedIn() && isValidId(branchId) &&
           incoming().id == existing().id &&
           incoming().businessId == existing().businessId &&
-          incoming().createdAt == existing().createdAt &&
+          (!('createdAt' in existing()) || existing().createdAt == null || incoming().createdAt == existing().createdAt) &&
           incoming().updatedAt == request.time &&
           hasActiveSubscription(businessId) && (
             (isValidBranch(incoming()) &&
               isBusinessOwner(businessId) &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['name', 'location', 'phone', 'isMain', 'active', 'receiptSeq', 'branchCode', 'updatedAt'])
+              incoming().diff(existing()).affectedKeys().hasOnly(['name', 'location', 'phone', 'isMain', 'active', 'receiptSeq', 'branchCode', 'createdAt', 'updatedAt'])
             ) || (
               hasPermission(businessId, 'makeSales') &&
               incoming().receiptSeq is number && incoming().receiptSeq >= 0 &&
@@ -1865,23 +1877,26 @@ service cloud.firestore {
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
           hasActiveSubscription(businessId) && hasPermission(businessId, 'manageStock');
-        allow update: if isSignedIn() && isValidId(productId) && isValidProduct(incoming()) &&
+        allow update: if isSignedIn() && isValidId(productId) &&
           incoming().id == existing().id &&
           incoming().businessId == existing().businessId &&
-          incoming().createdAt == existing().createdAt &&
+          (!('createdAt' in existing()) || existing().createdAt == null || incoming().createdAt == existing().createdAt) &&
           incoming().updatedAt == request.time &&
           hasActiveSubscription(businessId) && (
-            (hasPermission(businessId, 'manageStock') &&
+            (isValidProduct(incoming()) &&
+              hasPermission(businessId, 'manageStock') &&
               ((incoming().sellingPrice == existing().sellingPrice && incoming().buyingPrice == existing().buyingPrice) || hasPermission(businessId, 'editPrices')) &&
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'branchId', 'name', 'sku', 'barcode', 'category', 'buyingPrice', 'sellingPrice',
-                'stockQty', 'reorderLevel', 'unit', 'supplierId', 'imageUrl', 'expiryDate', 'active', 'updatedAt'
+                'stockQty', 'reorderLevel', 'unit', 'supplierId', 'imageUrl', 'expiryDate', 'active', 'createdAt', 'updatedAt'
               ])
             ) ||
             (hasPermission(businessId, 'makeSales') &&
+              incoming().stockQty is number &&
               incoming().diff(existing()).affectedKeys().hasOnly(['stockQty', 'updatedAt'])
             ) ||
-            (hasPermission(businessId, 'editPrices') &&
+            (isValidProduct(incoming()) &&
+              hasPermission(businessId, 'editPrices') &&
               incoming().diff(existing()).affectedKeys().hasOnly(['sellingPrice', 'updatedAt'])
             )
           );
@@ -2018,20 +2033,27 @@ service cloud.firestore {
             hasPermission(businessId, 'makeSales') ||
             hasPermission(businessId, 'runSessions')
           );
-        allow update: if isSignedIn() && isValidId(customerId) && isValidCustomer(incoming()) &&
+        allow update: if isSignedIn() && isValidId(customerId) &&
           incoming().id == existing().id &&
           incoming().businessId == existing().businessId &&
-          incoming().createdAt == existing().createdAt &&
+          (!('createdAt' in existing()) || existing().createdAt == null || incoming().createdAt == existing().createdAt) &&
           incoming().updatedAt == request.time &&
           hasActiveSubscription(businessId) && (
-            ((isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCustomers')) &&
+            (isValidCustomer(incoming()) &&
+              (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCustomers')) &&
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'name', 'phone', 'email', 'address', 'notes', 'creditLimit', 'loyaltyPoints',
                 'prepaidWalletBalance', 'totalSpent', 'creditBalance', 'creditDueDate',
-                'lastCreditSaleAt', 'active', 'updatedAt'
+                'lastCreditSaleAt', 'active', 'createdAt', 'updatedAt'
               ])
             ) ||
             ((hasPermission(businessId, 'makeSales') || hasPermission(businessId, 'runSessions') || hasPermission(businessId, 'voidSales')) &&
+              (!('totalSpent' in incoming()) || (incoming().totalSpent is number && incoming().totalSpent >= 0)) &&
+              (!('creditBalance' in incoming()) || (incoming().creditBalance is number && incoming().creditBalance >= 0)) &&
+              (!('prepaidWalletBalance' in incoming()) || (incoming().prepaidWalletBalance is number && incoming().prepaidWalletBalance >= 0)) &&
+              (!('loyaltyPoints' in incoming()) || (incoming().loyaltyPoints is number && incoming().loyaltyPoints >= 0)) &&
+              (!('creditDueDate' in incoming()) || (incoming().creditDueDate is string && incoming().creditDueDate.size() <= 30)) &&
+              (!('lastCreditSaleAt' in incoming()) || (incoming().lastCreditSaleAt is string && incoming().lastCreditSaleAt.size() <= 30)) &&
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'prepaidWalletBalance', 'totalSpent', 'creditBalance', 'loyaltyPoints',
                 'creditDueDate', 'lastCreditSaleAt', 'updatedAt'
@@ -2314,19 +2336,24 @@ service cloud.firestore {
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
           hasActiveSubscription(businessId) && (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber'));
-        allow update: if isSignedIn() && isValidId(stationId) && isValidCyberStation(incoming()) &&
+        allow update: if isSignedIn() && isValidId(stationId) &&
           incoming().id == existing().id &&
           incoming().businessId == existing().businessId &&
-          incoming().createdAt == existing().createdAt &&
+          (!('createdAt' in existing()) || existing().createdAt == null || incoming().createdAt == existing().createdAt) &&
           incoming().updatedAt == request.time &&
           hasActiveSubscription(businessId) && (
-            ((isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber')) &&
+            (isValidCyberStation(incoming()) &&
+              (isBusinessManagerOrOwner(businessId) || hasPermission(businessId, 'manageCyber')) &&
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'name', 'type', 'status', 'ratePerHour', 'minCharge', 'sortOrder',
-                'notes', 'offlineSince', 'active', 'currentSessionId', 'updatedAt'
+                'notes', 'offlineSince', 'active', 'currentSessionId', 'createdAt', 'updatedAt'
               ])
             ) ||
             (hasRunSessions(businessId) &&
+              incoming().status in ['free', 'in_use', 'paused', 'reserved', 'offline'] &&
+              incoming().currentSessionId is string && incoming().currentSessionId.size() <= 128 &&
+              (!('offlineSince' in incoming()) || (incoming().offlineSince is string && incoming().offlineSince.size() <= 40)) &&
+              (!('notes' in incoming()) || (incoming().notes is string && incoming().notes.size() <= 240)) &&
               incoming().diff(existing()).affectedKeys().hasOnly(['status', 'currentSessionId', 'offlineSince', 'notes', 'updatedAt'])
             )
           );

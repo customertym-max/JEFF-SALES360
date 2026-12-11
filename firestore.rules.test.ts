@@ -8,6 +8,8 @@ import {
   RulesTestEnvironment,
 } from '@firebase/rules-unit-testing';
 import { deleteDoc, doc, getDoc, serverTimestamp, setDoc, Timestamp, updateDoc, writeBatch } from 'firebase/firestore';
+import { buildCyberSessionCreatePayload, buildOnboardingPayloads } from './src/utils/payloadBuilders';
+import { BusinessType, CyberStation } from './src/types';
 
 const EMULATOR_HOST = process.env.FIRESTORE_EMULATOR_HOST || '';
 const PROJECT_ID = 'jeff-sales360-rules-test';
@@ -62,7 +64,7 @@ describe('Firestore Security Rules Invariants (Static & Emulator)', () => {
     expect(rules).toContain('isActivityFieldCreatedNow');
     expect(rules).toContain('isActivityFieldUnchangedOrNow');
     expect(rules).toContain("d.action in ['INSPECT_SECTION', 'REVEAL_CUSTOMER_PII', 'VIEW_STYLE_PHOTO']");
-    expect(rules).toContain("duration.value(7, 'd') + duration.value(15, 'm')");
+    expect(rules).toContain("duration.value(7, 'd') + duration.value(12, 'h')");
   });
 });
 
@@ -1423,7 +1425,260 @@ describe.runIf(Boolean(EMULATOR_HOST))('Firestore Rules Emulator Suite (@firebas
 
     await assertSucceeds(signupBatch.commit());
   });
+
+  it('allows sign-up across all 4 business types (shop, supermarket, cyber, kinyozi) with +3h EAT clock skew and blocks >7.5d abuse', async () => {
+    const types: BusinessType[] = ['shop', 'supermarket', 'cyber', 'kinyozi'];
+    for (let i = 0; i < types.length; i++) {
+      const bType = types[i];
+      const uid = `inc_owner_${bType}`;
+      const email = `owner.${bType}@sales360.ke`;
+      const ownerDb = testEnv.authenticatedContext(uid, { email, email_verified: false }).firestore();
+
+      const skewedNowMs = Date.now() + 3 * 60 * 60 * 1000;
+      const built = buildOnboardingPayloads({
+        ownerUid: uid,
+        ownerName: `Owner ${bType}`,
+        ownerEmail: email,
+        ownerPhone: `070011223${i}`,
+        businessName: `Test ${bType.toUpperCase()}`,
+        businessType: bType,
+        location: 'Kenya',
+        kraPin: '',
+        logoUrl: '',
+        branchName: 'Main',
+        nowTs: Timestamp.fromMillis(skewedNowMs),
+        trialEndsAt: Timestamp.fromMillis(skewedNowMs + 7 * 86400_000 - 120_000),
+        serverTs: serverTimestamp(),
+      });
+
+      const batch = writeBatch(ownerDb);
+      batch.set(doc(ownerDb, 'businesses', built.businessId), built.businessDoc);
+      batch.set(doc(ownerDb, 'businesses', built.businessId, 'subscription', 'current'), built.subscriptionDoc);
+      batch.set(doc(ownerDb, 'businesses', built.businessId, 'members', uid), built.memberDoc);
+      batch.set(doc(ownerDb, 'businesses', built.businessId, 'branches', built.branchId), built.branchDoc);
+      batch.set(doc(ownerDb, 'phoneIndex', built.normalizedPhone), built.phoneIndexDoc);
+      batch.set(doc(ownerDb, 'users', uid), built.userCreateDoc);
+      await assertSucceeds(batch.commit());
+    }
+
+    // Excessive 8-day trial self-grant MUST still fail
+    const abuseDb = testEnv.authenticatedContext('abuse_uid', { email: 'abuse@sales360.ke', email_verified: false }).firestore();
+    const abuseBuilt = buildOnboardingPayloads({
+      ownerUid: 'abuse_uid',
+      ownerName: 'Abuse User',
+      ownerEmail: 'abuse@sales360.ke',
+      ownerPhone: '0799112233',
+      businessName: 'Abuse Shop',
+      businessType: 'shop',
+      location: 'Kenya',
+      kraPin: '',
+      logoUrl: '',
+      branchName: 'Main',
+      nowTs: Timestamp.now(),
+      trialEndsAt: Timestamp.fromMillis(Date.now() + 8 * 86400_000),
+      serverTs: serverTimestamp(),
+    });
+    const abuseBatch = writeBatch(abuseDb);
+    abuseBatch.set(doc(abuseDb, 'businesses', abuseBuilt.businessId), abuseBuilt.businessDoc);
+    abuseBatch.set(doc(abuseDb, 'businesses', abuseBuilt.businessId, 'subscription', 'current'), abuseBuilt.subscriptionDoc);
+    abuseBatch.set(doc(abuseDb, 'businesses', abuseBuilt.businessId, 'members', 'abuse_uid'), abuseBuilt.memberDoc);
+    abuseBatch.set(doc(abuseDb, 'businesses', abuseBuilt.businessId, 'branches', abuseBuilt.branchId), abuseBuilt.branchDoc);
+    abuseBatch.set(doc(abuseDb, 'phoneIndex', abuseBuilt.normalizedPhone), abuseBuilt.phoneIndexDoc);
+    abuseBatch.set(doc(abuseDb, 'users', 'abuse_uid'), abuseBuilt.userCreateDoc);
+    await assertFails(abuseBatch.commit());
+  });
+
+  it('allows onboarding resume for pre-existing legacy users/{uid} missing createdAt and blocks duplicate phone across UIDs', async () => {
+    const uid = 'resume_legacy_uid';
+    const email = 'resume.legacy@sales360.ke';
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), 'users', uid), {
+        uid,
+        email: '',
+        name: 'SAM MAROA',
+        phone: '+254704100469',
+        businessId: '',
+        activeBranchId: '',
+        lastLoginAt: Timestamp.now(),
+        updatedAt: Timestamp.now(),
+      });
+      await setDoc(doc(ctx.firestore(), 'phoneIndex', '+254700999888'), {
+        phone: '+254700999888',
+        businessId: 'biz_other',
+        uid: 'other_owner_uid',
+        createdAt: Timestamp.now(),
+      });
+    });
+
+    const userDb = testEnv.authenticatedContext(uid, { email, email_verified: false }).firestore();
+
+    // Duplicate phone claimed by other_owner_uid MUST fail
+    const dupBuilt = buildOnboardingPayloads({
+      ownerUid: uid,
+      ownerName: 'SAM MAROA',
+      ownerEmail: email,
+      ownerPhone: '0700999888',
+      businessName: 'LEVELS',
+      businessType: 'supermarket',
+      location: 'Kenya',
+      kraPin: '',
+      logoUrl: '',
+      branchName: 'Main',
+      nowTs: Timestamp.now(),
+      trialEndsAt: Timestamp.fromMillis(Date.now() + 7 * 86400_000 - 120_000),
+      serverTs: serverTimestamp(),
+    });
+    const dupBatch = writeBatch(userDb);
+    dupBatch.set(doc(userDb, 'businesses', dupBuilt.businessId), dupBuilt.businessDoc);
+    dupBatch.set(doc(userDb, 'businesses', dupBuilt.businessId, 'subscription', 'current'), dupBuilt.subscriptionDoc);
+    dupBatch.set(doc(userDb, 'businesses', dupBuilt.businessId, 'members', uid), dupBuilt.memberDoc);
+    dupBatch.set(doc(userDb, 'businesses', dupBuilt.businessId, 'branches', dupBuilt.branchId), dupBuilt.branchDoc);
+    dupBatch.set(doc(userDb, 'phoneIndex', dupBuilt.normalizedPhone), dupBuilt.phoneIndexDoc);
+    await assertFails(dupBatch.commit());
+
+    // Valid unique phone resume succeeds and repairs missing createdAt / email on users/{uid}
+    const okBuilt = buildOnboardingPayloads({
+      ownerUid: uid,
+      ownerName: 'SAM MAROA',
+      ownerEmail: email,
+      ownerPhone: '0704100469',
+      businessName: 'LEVELS',
+      businessType: 'supermarket',
+      location: 'Kenya',
+      kraPin: '',
+      logoUrl: '',
+      branchName: 'Main',
+      nowTs: Timestamp.now(),
+      trialEndsAt: Timestamp.fromMillis(Date.now() + 7 * 86400_000 - 120_000),
+      serverTs: serverTimestamp(),
+    });
+    const okBatch = writeBatch(userDb);
+    okBatch.set(doc(userDb, 'businesses', okBuilt.businessId), okBuilt.businessDoc);
+    okBatch.set(doc(userDb, 'businesses', okBuilt.businessId, 'subscription', 'current'), okBuilt.subscriptionDoc);
+    okBatch.set(doc(userDb, 'businesses', okBuilt.businessId, 'members', uid), okBuilt.memberDoc);
+    okBatch.set(doc(userDb, 'businesses', okBuilt.businessId, 'branches', okBuilt.branchId), okBuilt.branchDoc);
+    okBatch.set(doc(userDb, 'phoneIndex', okBuilt.normalizedPhone), okBuilt.phoneIndexDoc);
+    okBatch.update(doc(userDb, 'users', uid), {
+      ...okBuilt.userUpdateDoc,
+      createdAt: serverTimestamp(),
+    });
+    await assertSucceeds(okBatch.commit());
+  });
+
+  it('allows cyber session start on fresh & legacy stations and Quick Bill sale / expense on legacy docs', async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const adminDb = ctx.firestore();
+      const now = Timestamp.now();
+      await setDoc(doc(adminDb, 'businesses', 'biz_1', 'cyberStations', 'st_legacy_pc1'), {
+        id: 'st_legacy_pc1',
+        businessId: 'biz_1',
+        branchId: 'br_1',
+        name: 'PC 1',
+        status: 'free',
+        ratePerHour: 60,
+        updatedAt: now,
+      });
+      await setDoc(doc(adminDb, 'businesses', 'biz_1', 'products', 'prod_legacy'), {
+        id: 'prod_legacy',
+        businessId: 'biz_1',
+        branchId: 'br_1',
+        name: 'Legacy Bread',
+        category: 'Groceries',
+        buyingPrice: 50,
+        sellingPrice: 65,
+        stockQty: 20,
+        unit: 'pcs',
+        updatedAt: now,
+      });
+      await setDoc(doc(adminDb, 'businesses', 'biz_1', 'customers', 'cust_legacy'), {
+        id: 'cust_legacy',
+        businessId: 'biz_1',
+        branchId: 'br_1',
+        name: 'Legacy Customer',
+        phone: '+254711000222',
+        totalSpent: 100,
+        creditBalance: 0,
+        updatedAt: now,
+      });
+    });
+
+    const ownerDb = testEnv.authenticatedContext('owner_1', { email: 'owner1@shop.ke', email_verified: true }).firestore();
+
+    const legacyStation = {
+      id: 'st_legacy_pc1',
+      businessId: 'biz_1',
+      branchId: 'br_1',
+      name: 'PC 1',
+      status: 'free',
+      ratePerHour: 60,
+      minCharge: undefined as unknown as number,
+      currentSessionId: '',
+      createdAt: null,
+      updatedAt: null,
+    } as CyberStation;
+
+    const { sessionDoc, stationUpdateDoc } = buildCyberSessionCreatePayload({
+      sessionId: 'csess_legacy_1',
+      businessId: 'biz_1',
+      station: legacyStation,
+      session: {
+        branchId: 'br_1',
+        stationId: 'st_legacy_pc1',
+        stationName: 'PC 1',
+        customerId: '',
+        customerName: 'Walk-in Customer',
+        mode: 'postpaid',
+        billingMode: 'per_hour',
+        packageId: '',
+        packageName: '',
+        voucherId: '',
+        voucherCode: '',
+        prepaidMinutes: 0,
+        prepaidAmount: 0,
+        startedAt: new Date().toISOString(),
+        endedAt: '',
+        pausedAt: '',
+        totalPausedMs: 0,
+        lastResumedAt: new Date().toISOString(),
+        durationMinutes: 0,
+        ratePerHour: 60,
+        perMinuteRate: 1,
+        minCharge: 0,
+        timeCost: 0,
+        services: [],
+        servicesTotal: 0,
+        items: [],
+        itemsTotal: 0,
+        discount: 0,
+        totalCost: 0,
+        notes: '',
+        status: 'active',
+        saleId: '',
+        attendantUid: 'owner_1',
+        attendantName: 'Owner One',
+      },
+      serverTs: serverTimestamp(),
+    });
+
+    const cyberBatch = writeBatch(ownerDb);
+    cyberBatch.set(doc(ownerDb, 'businesses', 'biz_1', 'cyberSessions', 'csess_legacy_1'), sessionDoc);
+    cyberBatch.update(doc(ownerDb, 'businesses', 'biz_1', 'cyberStations', 'st_legacy_pc1'), stationUpdateDoc);
+    await assertSucceeds(cyberBatch.commit());
+
+    // Quick Bill narrow stock deduction & customer update on legacy docs
+    const posBatch = writeBatch(ownerDb);
+    posBatch.update(doc(ownerDb, 'businesses', 'biz_1', 'products', 'prod_legacy'), {
+      stockQty: 19,
+      updatedAt: serverTimestamp(),
+    });
+    posBatch.update(doc(ownerDb, 'businesses', 'biz_1', 'customers', 'cust_legacy'), {
+      totalSpent: 165,
+      updatedAt: serverTimestamp(),
+    });
+    await assertSucceeds(posBatch.commit());
+  });
 });
+
 
 
 

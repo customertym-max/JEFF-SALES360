@@ -235,6 +235,18 @@ export async function fetchServerTimeOffsetMs(forceRefresh = false): Promise<num
   return cachedServerOffsetMs;
 }
 
+export function setCachedServerOffsetMs(offsetMs: number): void {
+  if (Number.isFinite(offsetMs)) {
+    cachedServerOffsetMs = offsetMs;
+    lastServerOffsetFetchMs = Date.now();
+  }
+}
+
+export function isDiagnosticModeEnabled(): boolean {
+  const env = (import.meta as unknown as { env?: { DEV?: boolean; VITE_DIAGNOSTIC_MODE?: string } })?.env;
+  return Boolean(env?.DEV && String(env?.VITE_DIAGNOSTIC_MODE || '').toLowerCase() === 'true');
+}
+
 export function getServerOffsetMs(): number {
   return cachedServerOffsetMs;
 }

@@ -493,6 +493,18 @@ export const CyberStationsPage: React.FC<{
       const custId = startCustomerObj?.id || matchedVoucher?.customerId || '';
       const nowIso = new Date().toISOString();
 
+      const safeRatePerHour = Number.isFinite(Number(startStation.ratePerHour))
+        ? Math.max(0, Number(startStation.ratePerHour))
+        : 60;
+      const safeMinCharge = Number.isFinite(Number(startStation.minCharge))
+        ? Math.max(0, Number(startStation.minCharge))
+        : 0;
+      const rawPerMinute =
+        business.settings.cyberPerMinuteRate ?? Number((safeRatePerHour / 60).toFixed(2));
+      const safePerMinute = Number.isFinite(Number(rawPerMinute))
+        ? Math.max(0, Number(rawPerMinute))
+        : 0;
+
       await startCyberSession({
         businessId: business.id,
         station: startStation,
@@ -500,15 +512,15 @@ export const CyberStationsPage: React.FC<{
         session: {
           branchId: activeBranchId,
           stationId: startStation.id,
-          stationName: startStation.name,
+          stationName: (startStation.name || 'Station').trim().slice(0, 60) || 'Station',
           customerId: custId,
-          customerName: custName,
+          customerName: custName.slice(0, 120),
           mode,
           billingMode: startBillingMode,
           packageId,
-          packageName,
+          packageName: packageName.slice(0, 80),
           voucherId,
-          voucherCode,
+          voucherCode: voucherCode.slice(0, 40),
           prepaidMinutes,
           prepaidAmount,
           startedAt: nowIso,
@@ -517,9 +529,9 @@ export const CyberStationsPage: React.FC<{
           totalPausedMs: 0,
           lastResumedAt: nowIso,
           durationMinutes: 0,
-          ratePerHour: startStation.ratePerHour,
-          perMinuteRate: Number(business.settings.cyberPerMinuteRate ?? Number((startStation.ratePerHour / 60).toFixed(2))),
-          minCharge: startStation.minCharge,
+          ratePerHour: safeRatePerHour,
+          perMinuteRate: safePerMinute,
+          minCharge: safeMinCharge,
           timeCost: 0,
           services: [],
           servicesTotal: 0,
@@ -527,11 +539,11 @@ export const CyberStationsPage: React.FC<{
           itemsTotal: 0,
           discount: 0,
           totalCost: startBillingMode === 'daily_pass' ? prepaidAmount : 0,
-          notes: startNotes.trim(),
+          notes: startNotes.trim().slice(0, 240),
           status: 'active',
           saleId: '',
           attendantUid: user.uid,
-          attendantName: member?.name || user.email || 'Attendant',
+          attendantName: (member?.name || user.email || 'Attendant').trim().slice(0, 120) || 'Attendant',
         },
       });
       showToast(`Started session on ${startStation.name}`, 'success');

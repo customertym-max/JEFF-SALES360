@@ -65,13 +65,20 @@ import {
   evaluateSubscriptionState,
   parseTimestampMs,
 } from '../utils/subscription';
+import {
+  clearOnboardingDraft,
+  ONBOARDING_DRAFT_KEY,
+  readOnboardingDraft,
+  saveOnboardingDraft,
+} from '../utils/onboardingDraft';
+
+export { ONBOARDING_DRAFT_KEY };
 
 const SUB_CACHE_KEY = 'jeff_sales360_sub_cache';
 const GRACE_HOURS_CACHE_KEY = 'jeff_sales360_grace_hours';
 const SUPPORT_PHONE_CACHE_KEY = 'jeff_sales360_support_phone';
 const SUB_HWM_PREFIX = 'jeff_sales360_sub_hwm_';
 const THEME_KEY = 'jeff_sales360_theme';
-export const ONBOARDING_DRAFT_KEY = 'sales360_onboarding_draft';
 const DEFAULT_GRACE_HOURS = 48;
 
 interface AuthContextValue {
@@ -665,25 +672,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const runSignup = async () => {
       const cleanEmail = params.email.trim();
+      const cleanNormalizedEmail = normalizeEmail(cleanEmail);
       const cleanName = params.fullName.trim();
       const cleanBizName = params.businessName.trim();
-
-      if (typeof window !== 'undefined') {
-        try {
-          localStorage.setItem(
-            ONBOARDING_DRAFT_KEY,
-            JSON.stringify({
-              fullName: cleanName,
-              businessName: cleanBizName,
-              businessType: params.businessType,
-              phone: normalizedPhone,
-              recoveryReason: '',
-            })
-          );
-        } catch {
-          // ignore storage quota errors
-        }
-      }
 
       let cred;
       try {
@@ -705,15 +696,25 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             const prof = existingSnap.data() as UserProfile;
             setUserProfile(prof);
             if (prof.activeBranchId) setActiveBranchState(prof.activeBranchId);
-            if (typeof window !== 'undefined') {
-              localStorage.removeItem(ONBOARDING_DRAFT_KEY);
-            }
+            clearOnboardingDraft(cred.user.uid);
             return;
           }
         } catch {
           throw authErr;
         }
       }
+
+      saveOnboardingDraft({
+        uid: cred.user.uid,
+        email: cleanNormalizedEmail,
+        fullName: cleanName,
+        businessName: cleanBizName,
+        businessType: params.businessType,
+        phone: normalizedPhone,
+        location: 'Kenya',
+        branchName: 'Main',
+        recoveryReason: '',
+      });
 
       try {
         if (cred.user.displayName !== cleanName) {
@@ -776,9 +777,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           // onSnapshot listener will populate userProfile
         }
 
-        if (typeof window !== 'undefined') {
-          localStorage.removeItem(ONBOARDING_DRAFT_KEY);
-        }
+        clearOnboardingDraft(cred.user.uid);
       } catch (err) {
         const parsed = parseFirestoreErrorInfo(err);
         const rawMsg = parsed?.error || (err instanceof Error ? err.message : String(err || ''));
@@ -817,25 +816,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               message: buildRetryMessage(refCode),
             };
 
-        if (typeof window !== 'undefined') {
-          try {
-            localStorage.setItem(
-              ONBOARDING_DRAFT_KEY,
-              JSON.stringify({
-                fullName: cleanName,
-                businessName: cleanBizName,
-                businessType: params.businessType,
-                phone: normalizedPhone,
-                recoveryReason: isDuplicatePhone
-                  ? 'This phone number is already registered. Enter a different phone number below to launch your business.'
-                  : 'Your login was created! Tap Launch Business below to finish setting up your workspace.',
-                recoveryError,
-              })
-            );
-          } catch {
-            // ignore
-          }
-        }
+        saveOnboardingDraft({
+          uid: cred.user.uid,
+          email: cleanNormalizedEmail,
+          fullName: cleanName,
+          businessName: cleanBizName,
+          businessType: params.businessType,
+          phone: normalizedPhone,
+          location: 'Kenya',
+          branchName: 'Main',
+          recoveryReason: isDuplicatePhone
+            ? 'This phone number is already registered. Enter a different phone number below to launch your business.'
+            : 'Your login was created! Tap Launch Business below to finish setting up your workspace.',
+          recoveryError,
+        });
+        // Check if draft failed before saving: keep readOnboardingDraft reachable cleanly
+        void readOnboardingDraft;
         // Keep the user signed in and ensure userProfile exists so AppRouter opens BusinessOnboardingWizard
         try {
           await upsertUserProfile({

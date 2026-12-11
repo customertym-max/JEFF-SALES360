@@ -2,6 +2,7 @@ import {
   collection,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   query,
   orderBy,
@@ -25,9 +26,12 @@ import {
   fetchServerTimeOffsetMs,
   generateShortErrorCode,
   getServerAdjustedNowMs,
+  getServerOffsetMs,
   handleFirestoreError,
+  isDiagnosticModeEnabled,
   OperationType,
   sanitizeErrorMessage,
+  setCachedServerOffsetMs,
 } from '../lib/firebase';
 import { notifyPendingWrite } from '../hooks/useOnlineStatus';
 import {
@@ -108,6 +112,15 @@ import {
   toCompactDateKey,
 } from '../utils/reporting';
 import { computeRenewalPeriod, computeUnlockStatusRestore } from '../utils/subscription';
+import {
+  buildCyberSessionCreatePayload,
+  buildOnboardingPayloads,
+  sanitizeSalePayload,
+} from '../utils/payloadBuilders';
+import {
+  runCyberSessionDiagnosticWrites,
+  runOnboardingDiagnosticWrites,
+} from './diagnosticMode';
 
 function isBusinessValidationError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
@@ -556,14 +569,66 @@ export async function isPhoneAlreadyRegistered(phone: string): Promise<boolean> 
   return snap.exists();
 }
 
-async function estimateServerNowMs(): Promise<number> {
+async function getDocFromServerSafe<T = DocumentData>(
+  ref: ReturnType<typeof doc>
+) {
+  try {
+    return await getDocFromServer(ref);
+  } catch {
+    return await getDoc(ref);
+  }
+}
+
+async function estimateServerNowMs(probeUser?: {
+  uid: string;
+  email: string;
+  name: string;
+  phone: string;
+}): Promise<number> {
   if (typeof window === 'undefined' || (typeof navigator !== 'undefined' && !navigator.onLine)) {
     return getServerAdjustedNowMs();
   }
   try {
     await fetchServerTimeOffsetMs(true);
   } catch {
-    // fall back to cached offset / local clock
+    // fall back to Firestore serverTimestamp probe below
+  }
+  // If HTTP Date header wasn't available (offset still 0 or proxy/SW stripped header),
+  // anchor clock directly from Firestore serverTimestamp() on users/{uid}.
+  if (probeUser?.uid && getServerOffsetMs() === 0) {
+    try {
+      const userRef = doc(db, 'users', probeUser.uid);
+      const snap = await getDocFromServer(userRef);
+      if (!snap.exists()) {
+        await setDoc(userRef, {
+          uid: probeUser.uid,
+          email: probeUser.email,
+          name: probeUser.name,
+          phone: probeUser.phone,
+          businessId: '',
+          activeBranchId: '',
+          lastLoginAt: serverTimestamp(),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await updateDoc(userRef, {
+          lastLoginAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      const freshSnap = await getDocFromServer(userRef);
+      const updatedTs = freshSnap.data()?.updatedAt;
+      if (updatedTs && typeof updatedTs.toMillis === 'function') {
+        const fsNowMs = updatedTs.toMillis();
+        if (Number.isFinite(fsNowMs) && fsNowMs > 0) {
+          setCachedServerOffsetMs(fsNowMs - Date.now());
+          return fsNowMs;
+        }
+      }
+    } catch {
+      // Keep fallback local clock if probe cannot run
+    }
   }
   return getServerAdjustedNowMs();
 }
@@ -611,15 +676,14 @@ export async function createBusinessOnboarding(params: {
   const branchId = `br_${safeUid.slice(0, 16)}_main`;
   const cleanEmail = normalizeEmail(params.ownerEmail).slice(0, 200);
   const cleanOwnerName = (params.ownerName.trim() || 'Owner').slice(0, 120);
-  const cleanBusinessName = params.businessName.trim().slice(0, 150);
-  const cleanLocation = (params.location.trim() || 'Kenya').slice(0, 200);
-  const cleanBranchName = (params.branchName.trim() || 'Main').slice(0, 120);
 
-  // Idempotent recovery: check membership doc first (members/{uid} get rule never denies on missing doc)
+  // Idempotent recovery: check server state of member/business first (avoids stale IndexedDB cache)
   try {
-    const existingMemberSnap = await getDoc(doc(db, 'businesses', businessId, 'members', params.ownerUid));
+    const existingMemberSnap = await getDocFromServerSafe(
+      doc(db, 'businesses', businessId, 'members', params.ownerUid)
+    );
     if (existingMemberSnap.exists()) {
-      const existingBizSnap = await getDoc(doc(db, 'businesses', businessId));
+      const existingBizSnap = await getDocFromServerSafe(doc(db, 'businesses', businessId));
       if (existingBizSnap.exists() && existingBizSnap.data()?.ownerUid === params.ownerUid) {
         const branchesSnap = await getDocs(
           query(collection(db, 'businesses', businessId, 'branches'), limit(1))
@@ -642,18 +706,67 @@ export async function createBusinessOnboarding(params: {
 
   // Enforce unique phone across DIFFERENT accounts; allow same-UID retry without redundant overwrite
   const phoneRef = doc(db, 'phoneIndex', normalizedPhone);
-  const existingPhone = await getDoc(phoneRef);
+  const existingPhone = await getDocFromServerSafe(phoneRef);
   if (existingPhone.exists() && existingPhone.data()?.uid !== params.ownerUid) {
     throw new Error('This phone number is already registered');
   }
   const phoneAlreadyClaimedByOwner =
     existingPhone.exists() && existingPhone.data()?.uid === params.ownerUid;
 
-  const serverNowMs = await estimateServerNowMs();
+  const serverNowMs = await estimateServerNowMs({
+    uid: params.ownerUid,
+    email: cleanEmail,
+    name: cleanOwnerName,
+    phone: normalizedPhone,
+  });
+
+  if (isDiagnosticModeEnabled()) {
+    const diag = await runOnboardingDiagnosticWrites({
+      db,
+      ownerUid: params.ownerUid,
+      ownerName: cleanOwnerName,
+      ownerEmail: cleanEmail,
+      ownerPhone: normalizedPhone,
+      businessName: params.businessName,
+      businessType: params.businessType,
+      location: params.location,
+      kraPin: params.kraPin,
+      logoUrl: params.logoUrl,
+      branchName: params.branchName,
+      nowMs: serverNowMs,
+      logError: recordClientErrorLog,
+    });
+    if (!diag.ok) {
+      const firstFail = diag.steps.find((s) => !s.ok);
+      throw new Error(
+        firstFail
+          ? `[Diagnostic] ${firstFail.step} (${firstFail.operation} ${firstFail.path}): ${firstFail.code || 'error'} — ${firstFail.message}`
+          : 'Diagnostic onboarding write failed'
+      );
+    }
+    return { businessId, branchId };
+  }
+
   // Subtract 2-minute buffer so minor client/server clock skew never exceeds request.time + 7d while keeping daysLeft = 7
   const trialEndMs = serverNowMs + 7 * 24 * 60 * 60 * 1000 - 120000;
   const trialEndsAt = Timestamp.fromMillis(trialEndMs);
   const nowTs = Timestamp.fromMillis(serverNowMs);
+
+  const built = buildOnboardingPayloads({
+    ownerUid: params.ownerUid,
+    ownerName: cleanOwnerName,
+    ownerEmail: cleanEmail,
+    ownerPhone: normalizedPhone,
+    businessName: params.businessName,
+    businessType: params.businessType,
+    location: params.location,
+    kraPin: params.kraPin,
+    logoUrl: params.logoUrl,
+    branchName: params.branchName,
+    nowTs,
+    trialEndsAt,
+    serverTs: serverTimestamp(),
+  });
 
   const businessRef = doc(db, 'businesses', businessId);
   const subRef = doc(db, 'businesses', businessId, 'subscription', 'current');
@@ -662,91 +775,54 @@ export async function createBusinessOnboarding(params: {
   const userRef = doc(db, 'users', params.ownerUid);
 
   const commitOnboardingBatch = async () => {
-    const userSnap = await getDoc(userRef);
+    const [userSnap, existingBizSnap, existingSubSnap, existingMemberSnap, existingBranchSnap] =
+      await Promise.all([
+        getDocFromServerSafe(userRef),
+        getDocFromServerSafe(businessRef).catch(() => null),
+        getDocFromServerSafe(subRef).catch(() => null),
+        getDocFromServerSafe(memberRef).catch(() => null),
+        getDocFromServerSafe(branchRef).catch(() => null),
+      ]);
+
     const batch = writeBatch(db);
-    batch.set(businessRef, {
-      id: businessId,
-      name: cleanBusinessName,
-      type: params.businessType,
-      location: cleanLocation,
-      phone: normalizedPhone,
-      email: cleanEmail,
-      kraPin: (params.kraPin || '').slice(0, 30),
-      logoUrl: (params.logoUrl || '').slice(0, 150000),
-      ownerUid: params.ownerUid,
-      settings: defaultSettingsForType(params.businessType),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    const bizExistsForOwner =
+      Boolean(existingBizSnap?.exists()) &&
+      existingBizSnap?.data()?.ownerUid === params.ownerUid;
 
-    batch.set(subRef, {
-      businessId,
-      status: 'trial',
-      trialEndsAt,
-      currentPeriodStart: nowTs,
-      currentPeriodEnd: trialEndsAt,
-      manualLocked: false,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-      updatedBy: params.ownerUid,
-    });
+    if (!bizExistsForOwner) {
+      batch.set(businessRef, built.businessDoc);
+    }
 
-    batch.set(memberRef, {
-      uid: params.ownerUid,
-      businessId,
-      name: cleanOwnerName,
-      email: cleanEmail,
-      phone: normalizedPhone,
-      role: 'owner',
-      active: true,
-      branchId,
-      permissions: DEFAULT_OWNER_PERMISSIONS,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    if (!existingSubSnap?.exists()) {
+      batch.set(subRef, built.subscriptionDoc);
+    }
 
-    batch.set(branchRef, {
-      id: branchId,
-      businessId,
-      name: cleanBranchName,
-      location: cleanLocation,
-      phone: normalizedPhone,
-      isMain: true,
-      active: true,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    if (!existingMemberSnap?.exists()) {
+      batch.set(memberRef, built.memberDoc);
+    }
+
+    if (!existingBranchSnap?.exists()) {
+      batch.set(branchRef, built.branchDoc);
+    }
 
     if (!phoneAlreadyClaimedByOwner) {
-      batch.set(phoneRef, {
-        phone: normalizedPhone,
-        businessId,
-        uid: params.ownerUid,
-        createdAt: serverTimestamp(),
-      });
+      batch.set(phoneRef, built.phoneIndexDoc);
     }
 
     if (!userSnap.exists()) {
-      batch.set(userRef, {
-        uid: params.ownerUid,
-        email: cleanEmail,
-        name: cleanOwnerName,
-        phone: normalizedPhone,
-        businessId,
-        activeBranchId: branchId,
-        lastLoginAt: serverTimestamp(),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      batch.set(userRef, built.userCreateDoc);
     } else {
-      batch.update(userRef, {
-        name: cleanOwnerName,
-        phone: normalizedPhone,
-        businessId,
-        activeBranchId: branchId,
-        lastLoginAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      const existingUser = userSnap.data() as Partial<UserProfile>;
+      const userUpdate: Record<string, unknown> = { ...built.userUpdateDoc };
+      if (!existingUser.createdAt) {
+        userUpdate.createdAt = serverTimestamp();
+      }
+      if (!existingUser.email || existingUser.email.trim().toLowerCase() !== cleanEmail) {
+        userUpdate.email = cleanEmail;
+      } else {
+        delete userUpdate.email;
+      }
+      batch.update(userRef, userUpdate);
     }
 
     await batch.commit();
@@ -1132,12 +1208,12 @@ export async function createSaleTransaction(params: {
         }
       }
 
-      const salePayload: Omit<Sale, 'createdAt' | 'updatedAt'> = {
+      const salePayload = sanitizeSalePayload({
         ...params.sale,
         receiptNumber: finalReceiptNumber,
         creditDueDate: creditAdded > 0 ? params.sale.creditDueDate || newDueDate : params.sale.creditDueDate || '',
         summaryPending: isCompleted && !includeSummaries,
-      };
+      });
 
       if (params.resumeHeldSaleId) {
         tx.update(doc(db, 'businesses', params.businessId, 'sales', params.resumeHeldSaleId), {
@@ -1346,12 +1422,12 @@ export async function createSaleTransaction(params: {
       : params.sale.receiptNumber;
 
     const batch = writeBatch(db);
-    const salePayload: Omit<Sale, 'createdAt' | 'updatedAt'> = {
+    const salePayload = sanitizeSalePayload({
       ...params.sale,
       receiptNumber: finalReceiptNumber,
       creditDueDate: creditAdded > 0 ? params.sale.creditDueDate || newDueDate : params.sale.creditDueDate || '',
       summaryPending: isCompleted && !includeSummaries,
-    };
+    });
 
     if (params.resumeHeldSaleId) {
       batch.update(doc(db, 'businesses', params.businessId, 'sales', params.resumeHeldSaleId), {
@@ -2404,17 +2480,17 @@ export async function saveExpense(
         id,
         businessId,
         branchId: expense.branchId,
-        category: expense.category.slice(0, 80),
+        category: (expense.category || 'Other').trim().slice(0, 80) || 'Other',
         amount: nextAmount,
         date: expense.date.slice(0, 30),
         paymentMethod: expense.paymentMethod || 'cash',
         payee: (expense.payee || '').slice(0, 150),
         supplierId: (expense.supplierId || '').slice(0, 128),
         recurringId: (expense.recurringId || '').slice(0, 128),
-        notes: expense.notes.slice(0, 400),
-        receiptUrl: expense.receiptUrl.slice(0, 100000),
+        notes: (expense.notes || '').slice(0, 400),
+        receiptUrl: (expense.receiptUrl || '').slice(0, 100000),
         recordedBy: expense.recordedBy,
-        recordedByName: expense.recordedByName.slice(0, 120),
+        recordedByName: (expense.recordedByName || 'Staff').trim().slice(0, 120) || 'Staff',
         summaryPending: !includeSummaries,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -2858,40 +2934,43 @@ export async function startCyberSession(params: {
   voucherId?: string;
 }): Promise<string> {
   const sessionId = generateId('csess');
-  const nowIso = params.session.startedAt || new Date().toISOString();
-  const batch = writeBatch(db);
-  batch.set(doc(db, 'businesses', params.businessId, 'cyberSessions', sessionId), {
-    ...params.session,
-    id: sessionId,
-    businessId: params.businessId,
-    startedAt: nowIso,
-    pausedAt: '',
-    totalPausedMs: 0,
-    lastResumedAt: nowIso,
-    items: params.session.items || [],
-    itemsTotal: Number(params.session.itemsTotal || 0),
-    discount: Number(params.session.discount || 0),
-    walletPaid: Number(params.session.walletPaid || 0),
-    paymentMethod: params.session.paymentMethod || '',
-    status: 'active',
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
-  batch.update(doc(db, 'businesses', params.businessId, 'cyberStations', params.station.id), {
-    status: 'in_use',
-    currentSessionId: sessionId,
-    offlineSince: '',
-    updatedAt: serverTimestamp(),
-  });
-  if (params.voucherId) {
-    batch.update(doc(db, 'businesses', params.businessId, 'cyberVouchers', params.voucherId), {
-      status: 'used',
+
+  if (isDiagnosticModeEnabled()) {
+    const diag = await runCyberSessionDiagnosticWrites({
+      db,
       sessionId,
-      usedAt: nowIso,
-      customerId: params.session.customerId || '',
-      customerName: (params.session.customerName || 'Walk-in Customer').slice(0, 120),
-      updatedAt: serverTimestamp(),
+      businessId: params.businessId,
+      station: params.station,
+      session: params.session,
+      voucherId: params.voucherId,
+      actorUid: params.session.attendantUid,
+      logError: recordClientErrorLog,
     });
+    if (!diag.ok) {
+      const firstFail = diag.steps.find((s) => !s.ok);
+      throw new Error(
+        firstFail
+          ? `[Diagnostic] ${firstFail.step} (${firstFail.operation} ${firstFail.path}): ${firstFail.code || 'error'} — ${firstFail.message}`
+          : 'Diagnostic cyber session write failed'
+      );
+    }
+    return sessionId;
+  }
+
+  const { sessionDoc, stationUpdateDoc, voucherUpdateDoc } = buildCyberSessionCreatePayload({
+    sessionId,
+    businessId: params.businessId,
+    station: params.station,
+    session: params.session,
+    voucherId: params.voucherId,
+    serverTs: serverTimestamp(),
+  });
+
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'businesses', params.businessId, 'cyberSessions', sessionId), sessionDoc);
+  batch.update(doc(db, 'businesses', params.businessId, 'cyberStations', params.station.id), stationUpdateDoc);
+  if (params.voucherId && voucherUpdateDoc) {
+    batch.update(doc(db, 'businesses', params.businessId, 'cyberVouchers', params.voucherId), voucherUpdateDoc);
   }
 
   try {

@@ -12,7 +12,12 @@ import {
   Upload,
   WifiOff,
 } from 'lucide-react';
-import { ONBOARDING_DRAFT_KEY, useAuth } from '../contexts/AuthContext';
+import { useAuth } from '../contexts/AuthContext';
+import {
+  clearOnboardingDraft,
+  readOnboardingDraft,
+  saveOnboardingDraft,
+} from '../utils/onboardingDraft';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { useToast } from './Toast';
 import { SaveErrorBanner } from './SaveErrorBanner';
@@ -44,7 +49,7 @@ export const AuthScreen: React.FC<{
 
   const [fullName, setFullName] = useState('');
   const [businessName, setBusinessName] = useState('');
-  const [businessType, setBusinessType] = useState<BusinessType>('shop');
+  const [businessType, setBusinessType] = useState<BusinessType | ''>('');
   const [phone, setPhone] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -90,6 +95,11 @@ export const AuthScreen: React.FC<{
         showToast('Signed in successfully', 'success');
       } else if (mode === 'register') {
         if (signupKind === 'business') {
+          if (!businessType) {
+            setErrorMsg('Please select your Business Type.');
+            setLoading(false);
+            return;
+          }
           const parsed = registerSchema.safeParse({
             fullName,
             businessName,
@@ -113,17 +123,13 @@ export const AuthScreen: React.FC<{
             password: parsed.data.password,
           });
           resetRateLimit(rateKey);
-          const pendingDraft =
-            typeof window !== 'undefined' ? localStorage.getItem(ONBOARDING_DRAFT_KEY) : null;
+          const pendingDraft = readOnboardingDraft(undefined, parsed.data.email);
           if (pendingDraft) {
-            let reason = 'Tap Launch Business below to finish setting up your workspace.';
-            try {
-              const parsedDraft = JSON.parse(pendingDraft) as { recoveryReason?: string };
-              if (parsedDraft.recoveryReason) reason = parsedDraft.recoveryReason;
-            } catch {
-              // ignore
-            }
-            showToast(reason, 'info');
+            showToast(
+              pendingDraft.recoveryReason ||
+                'Tap Launch Business below to finish setting up your workspace.',
+              'info'
+            );
           } else {
             showToast('Business created! Your 7-day free trial is now active.', 'success');
           }
@@ -293,10 +299,14 @@ export const AuthScreen: React.FC<{
                         Business Type
                       </label>
                       <select
+                        required
                         value={businessType}
-                        onChange={(e) => setBusinessType(e.target.value as BusinessType)}
+                        onChange={(e) => setBusinessType(e.target.value as BusinessType | '')}
                         className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2.5 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-900"
                       >
+                        <option value="" disabled>
+                          Select business type...
+                        </option>
                         <option value="shop">Shop / Mini-Mart</option>
                         <option value="cyber">Cyber Cafe</option>
                         <option value="supermarket">Supermarket</option>
@@ -573,34 +583,54 @@ export const BusinessOnboardingWizard: React.FC = () => {
   const { user, userProfile, reloadContext, logout } = useAuth();
   const { isOnline } = useOnlineStatus();
   const { showToast } = useToast();
-  const draft = (() => {
-    if (typeof window === 'undefined') return null;
-    try {
-      const raw = localStorage.getItem(ONBOARDING_DRAFT_KEY);
-      return raw ? (JSON.parse(raw) as {
-        fullName?: string;
-        businessName?: string;
-        businessType?: BusinessType;
-        phone?: string;
-        recoveryReason?: string;
-        recoveryError?: SaveErrorState;
-      }) : null;
-    } catch {
-      return null;
-    }
-  })();
+  const draft = readOnboardingDraft(user?.uid, user?.email);
 
   const [ownerName, setOwnerName] = useState(draft?.fullName || userProfile?.name || user?.displayName || '');
   const [phone, setPhone] = useState(draft?.phone || userProfile?.phone || '');
   const [businessName, setBusinessName] = useState(draft?.businessName || '');
-  const [businessType, setBusinessType] = useState<BusinessType>(draft?.businessType || 'shop');
-  const [location, setLocation] = useState('Kenya');
-  const [kraPin, setKraPin] = useState('');
-  const [branchName, setBranchName] = useState('Main');
+  const [businessType, setBusinessType] = useState<BusinessType | ''>(draft?.businessType || '');
+  const [location, setLocation] = useState(draft?.location || 'Kenya');
+  const [kraPin, setKraPin] = useState(draft?.kraPin || '');
+  const [branchName, setBranchName] = useState(draft?.branchName || 'Main');
   const [logoUrl, setLogoUrl] = useState('');
   const [loading, setLoading] = useState(false);
   const [recoveryNotice, setRecoveryNotice] = useState(draft?.recoveryReason || '');
   const [wizardError, setWizardError] = useState<SaveErrorState | null>(draft?.recoveryError || null);
+
+  // Sync user-scoped draft when user identity arrives or fields change so reload/retry restores exact values
+  useEffect(() => {
+    if (!user) return;
+    const matched = readOnboardingDraft(user.uid, user.email);
+    if (matched) {
+      if (matched.fullName && !ownerName) setOwnerName(matched.fullName);
+      if (matched.phone && !phone) setPhone(matched.phone);
+      if (matched.businessName && !businessName) setBusinessName(matched.businessName);
+      if (matched.businessType && !businessType) setBusinessType(matched.businessType);
+      if (matched.location && location === 'Kenya') setLocation(matched.location);
+      if (matched.branchName && branchName === 'Main') setBranchName(matched.branchName);
+      if (matched.kraPin && !kraPin) setKraPin(matched.kraPin);
+      if (matched.recoveryReason && !recoveryNotice) setRecoveryNotice(matched.recoveryReason);
+      if (matched.recoveryError && !wizardError) setWizardError(matched.recoveryError);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.uid]);
+
+  useEffect(() => {
+    if (!user) return;
+    saveOnboardingDraft({
+      uid: user.uid,
+      email: user.email || '',
+      fullName: ownerName,
+      businessName,
+      businessType,
+      phone,
+      location,
+      branchName,
+      kraPin,
+      recoveryReason: recoveryNotice,
+      recoveryError: wizardError || undefined,
+    });
+  }, [user, ownerName, businessName, businessType, phone, location, branchName, kraPin, recoveryNotice, wizardError]);
 
   const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -619,6 +649,10 @@ export const BusinessOnboardingWizard: React.FC = () => {
     setWizardError(null);
     if (!isOnline) {
       showToast('Connect to the internet to complete business setup.', 'error');
+      return;
+    }
+    if (!businessType) {
+      showToast('Please select your Business Type before launching.', 'error');
       return;
     }
     const parsed = businessOnboardingSchema.safeParse({
@@ -644,6 +678,9 @@ export const BusinessOnboardingWizard: React.FC = () => {
       return;
     }
 
+    const safeUid = user.uid.replace(/[^a-zA-Z0-9_-]/g, '');
+    const candidateBizId = `biz_${safeUid.slice(0, 28)}`;
+
     setLoading(true);
     try {
       await user.getIdToken(true);
@@ -659,9 +696,7 @@ export const BusinessOnboardingWizard: React.FC = () => {
         logoUrl,
         branchName: parsed.data.branchName,
       });
-      if (typeof window !== 'undefined') {
-        localStorage.removeItem(ONBOARDING_DRAFT_KEY);
-      }
+      clearOnboardingDraft(user.uid);
       setRecoveryNotice('');
       await reloadContext();
       showToast('Business created! Your 7-day free trial is active.', 'success');
@@ -671,9 +706,10 @@ export const BusinessOnboardingWizard: React.FC = () => {
         uiAllowed: true,
         actionLabel: 'create business',
         route: 'business-onboarding',
-        path: `businesses/biz_${user.uid.slice(0, 28)}`,
+        path: `businesses/${candidateBizId}`,
         uid: user.uid,
         member: { role: 'owner' },
+        business: { id: candidateBizId, name: parsed.data.name },
         fallbackMessage: mapAuthErrorToMessage(err, 'signup'),
       });
       setWizardError(errState);
@@ -776,10 +812,14 @@ export const BusinessOnboardingWizard: React.FC = () => {
                 Business Type
               </label>
               <select
+                required
                 value={businessType}
-                onChange={(e) => setBusinessType(e.target.value as BusinessType)}
+                onChange={(e) => setBusinessType(e.target.value as BusinessType | '')}
                 className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-sm text-slate-900 dark:text-white"
               >
+                <option value="" disabled>
+                  Select business type...
+                </option>
                 <option value="shop">Retail Shop / Duka / Minimart</option>
                 <option value="cyber">Cyber Cafe & Printing Hub</option>
                 <option value="supermarket">Supermarket / Wholesale</option>
